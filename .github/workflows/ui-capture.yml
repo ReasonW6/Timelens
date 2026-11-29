@@ -31,24 +31,44 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Synthetic dataset
-        shell: pwsh
+      - name: Build
         run: |
-          $data = Join-Path $env:RUNNER_TEMP 'timelens-data'
-          New-Item -ItemType Directory -Force $data | Out-Null
-          cargo run -p timelens-storage --example design_fixture -- $data
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build -p timelens-app
+          cargo build -p timelens-storage --example design_fixture
 
-      - name: Capture
+      # The runner's shell is elevated, and Timelens refuses to run elevated. runas
+      # /trustlevel starts a command with a standard-user token; it returns at once, so
+      # the wrapper writes its exit code to a file to wait for.
+      - name: Dataset and capture with standard privileges
         shell: pwsh
-        env:
-          TIMELENS_QA_HEADLESS: '1'
         run: |
-          $data = Join-Path $env:RUNNER_TEMP 'timelens-data'
-          $env:TIMELENS_QA_CAPTURE = Join-Path $env:RUNNER_TEMP 'qa'
-          cargo run -p timelens-app -- --data-dir $data
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $frames = Get-ChildItem $env:TIMELENS_QA_CAPTURE -Filter *.bmp
+          $temp = $env:RUNNER_TEMP
+          $data = Join-Path $temp 'timelens-data'
+          $qa = Join-Path $temp 'qa'
+          $log = Join-Path $temp 'standard.log'
+          $done = Join-Path $temp 'standard.exit'
+          $wrapper = Join-Path $temp 'standard.cmd'
+          $root = (Get-Location).Path
+          @(
+            '@echo off',
+            "cd /d `"$root`"",
+            'whoami /groups | findstr /i "Mandatory"',
+            "mkdir `"$data`"",
+            "target\debug\examples\design_fixture.exe `"$data`" || goto end",
+            'set TIMELENS_QA_HEADLESS=1',
+            "set TIMELENS_QA_CAPTURE=$qa",
+            "target\debug\timelens.exe --data-dir `"$data`"",
+            ':end',
+            "echo %errorlevel%> `"$done`""
+          ) | Set-Content -Encoding ascii $wrapper
+          runas /trustlevel:0x20000 "cmd /c $wrapper > $log 2>&1"
+          $deadline = (Get-Date).AddMinutes(10)
+          while (-not (Test-Path $done) -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
+          if (Test-Path $log) { Get-Content $log }
+          if (-not (Test-Path $done)) { Write-Error 'the standard-privilege run did not finish'; exit 1 }
+          $code = (Get-Content $done -Raw).Trim()
+          if ($code -ne '0') { Write-Error "the standard-privilege run exited with $code"; exit 1 }
+          $frames = Get-ChildItem $qa -Filter *.bmp -ErrorAction SilentlyContinue
           if (-not $frames) { Write-Error 'no frames were written'; exit 1 }
           Add-Type -AssemblyName System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
