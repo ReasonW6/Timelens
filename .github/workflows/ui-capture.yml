@@ -36,48 +36,58 @@ jobs:
           cargo build -p timelens-app
           cargo build -p timelens-storage --example design_fixture
 
-      # The runner's shell is elevated, and Timelens refuses to run elevated. runas
-      # /trustlevel starts a command with a standard-user token; it returns at once, so
-      # the wrapper writes its exit code to a file to wait for.
-      - name: Dataset and capture with standard privileges
+      # The runner signs in as an administrator with UAC off, so every process it starts
+      # is elevated, and Timelens refuses to run elevated (runas /trustlevel still gives
+      # an elevated token here). So the dataset and the capture run as a throwaway
+      # standard user created on this runner, from copies of the two programs.
+      - name: Dataset and capture as a standard user
         shell: pwsh
         run: |
-          $temp = $env:RUNNER_TEMP
-          $data = Join-Path $temp 'timelens-data'
-          $qa = Join-Path $temp 'qa'
-          $log = Join-Path $temp 'standard.log'
-          $done = Join-Path $temp 'standard.exit'
-          $wrapper = Join-Path $temp 'standard.cmd'
-          $root = (Get-Location).Path
+          $work = 'C:\qa'
+          $data = Join-Path $work 'data'
+          $frames = Join-Path $work 'frames'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          Copy-Item target\debug\timelens.exe, target\debug\examples\design_fixture.exe $work
+
+          $name = 'timelensqa'
+          $plain = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + 'a1!'
+          $secure = ConvertTo-SecureString $plain -AsPlainText -Force
+          New-LocalUser -Name $name -Password $secure -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Users -Member $name
+          icacls $work /grant "${name}:(OI)(CI)F" | Out-Null
+          $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $secure)
+
+          # The wrapper sets the environment itself: whether Start-Process passes this
+          # shell's environment to another user's process is not something to rely on,
+          # and Timelens finds its control directory through LOCALAPPDATA.
           @(
             '@echo off',
-            "cd /d `"$root`"",
-            'whoami /groups | findstr /i "Mandatory"',
-            "mkdir `"$data`"",
-            "target\debug\examples\design_fixture.exe `"$data`" || goto end",
+            "set LOCALAPPDATA=$work\local",
+            "mkdir `"$work\local`" `"$data`"",
+            "`"$work\design_fixture.exe`" `"$data`" || exit /b 1",
             'set TIMELENS_QA_HEADLESS=1',
-            "set TIMELENS_QA_CAPTURE=$qa",
-            "target\debug\timelens.exe --data-dir `"$data`"",
-            ':end',
-            "echo %errorlevel%> `"$done`""
-          ) | Set-Content -Encoding ascii $wrapper
-          runas /trustlevel:0x20000 "cmd /c $wrapper > $log 2>&1"
-          $deadline = (Get-Date).AddMinutes(10)
-          while (-not (Test-Path $done) -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
-          if (Test-Path $log) { Get-Content $log }
-          if (-not (Test-Path $done)) { Write-Error 'the standard-privilege run did not finish'; exit 1 }
-          $code = (Get-Content $done -Raw).Trim()
-          if ($code -ne '0') { Write-Error "the standard-privilege run exited with $code"; exit 1 }
-          $frames = Get-ChildItem $qa -Filter *.bmp -ErrorAction SilentlyContinue
-          if (-not $frames) { Write-Error 'no frames were written'; exit 1 }
+            "set TIMELENS_QA_CAPTURE=$frames",
+            "`"$work\timelens.exe`" --data-dir `"$data`"",
+            'exit /b %errorlevel%'
+          ) | Set-Content -Encoding ascii (Join-Path $work 'run.cmd')
+          $out = Join-Path $work 'run.out'
+          $err = Join-Path $work 'run.err'
+          $p = Start-Process -FilePath cmd.exe -ArgumentList '/c', (Join-Path $work 'run.cmd') `
+            -Credential $credential -LoadUserProfile -WorkingDirectory $work -Wait -PassThru `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+          Get-Content $out, $err -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { Write-Error "the standard-user run exited with $($p.ExitCode)"; exit 1 }
+
+          $bmps = Get-ChildItem $frames -Filter *.bmp -ErrorAction SilentlyContinue
+          if (-not $bmps) { Write-Error 'no frames were written'; exit 1 }
           Add-Type -AssemblyName System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
-          foreach ($f in $frames) {
+          foreach ($f in $bmps) {
             $img = [System.Drawing.Image]::FromFile($f.FullName)
             $img.Save((Join-Path (Resolve-Path shots) ($f.BaseName + '.png')), [System.Drawing.Imaging.ImageFormat]::Png)
             $img.Dispose()
           }
-          Write-Host "$($frames.Count) frames"
+          Write-Host "$($bmps.Count) frames"
 
       - uses: actions/upload-artifact@v4
         if: always()
