@@ -95,6 +95,7 @@ jobs:
           name: ui-capture
           path: shots
           if-no-files-found: ignore
+          retention-days: 3
 
       # The same PNGs, base64 in a collapsed log group, for readers that can reach the
       # job log but not the artifact storage. Lines: "PNG <name>", the data, "END PNG".
