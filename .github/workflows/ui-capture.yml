@@ -1,0 +1,67 @@
+# Renders the main pages with the debug build's visual QA (TIMELENS_QA_CAPTURE, headless:
+# software renderer, no window, tray or collector) over the synthetic design_fixture
+# dataset, and uploads the frames as PNGs. Build, lint and tests stay in ci.yml.
+name: UI capture
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ui-capture-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # SQLCipher's vendored OpenSSL needs a native Perl; Git for Windows' Perl is not enough.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+
+jobs:
+  capture:
+    name: Windows (headless capture)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Synthetic dataset
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'timelens-data'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          cargo run -p timelens-storage --example design_fixture -- $data
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Capture
+        shell: pwsh
+        env:
+          TIMELENS_QA_HEADLESS: '1'
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'timelens-data'
+          $env:TIMELENS_QA_CAPTURE = Join-Path $env:RUNNER_TEMP 'qa'
+          cargo run -p timelens-app -- --data-dir $data
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $frames = Get-ChildItem $env:TIMELENS_QA_CAPTURE -Filter *.bmp
+          if (-not $frames) { Write-Error 'no frames were written'; exit 1 }
+          Add-Type -AssemblyName System.Drawing
+          New-Item -ItemType Directory -Force shots | Out-Null
+          foreach ($f in $frames) {
+            $img = [System.Drawing.Image]::FromFile($f.FullName)
+            $img.Save((Join-Path (Resolve-Path shots) ($f.BaseName + '.png')), [System.Drawing.Imaging.ImageFormat]::Png)
+            $img.Dispose()
+          }
+          Write-Host "$($frames.Count) frames"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-capture
+          path: shots
+          if-no-files-found: ignore
