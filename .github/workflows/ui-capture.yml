@@ -95,3 +95,18 @@ jobs:
           name: ui-capture
           path: shots
           if-no-files-found: ignore
+
+      # The same PNGs, base64 in a collapsed log group, for readers that can reach the
+      # job log but not the artifact storage. Lines: "PNG <name>", the data, "END PNG".
+      - name: Screenshots in the log
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem shots -Filter *.png -ErrorAction SilentlyContinue) {
+            Write-Host "::group::$($f.Name)"
+            Write-Host "PNG $($f.Name)"
+            $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            for ($i = 0; $i -lt $b64.Length; $i += 4000) { Write-Host $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
+            Write-Host "END PNG"
+            Write-Host "::endgroup::"
+          }
