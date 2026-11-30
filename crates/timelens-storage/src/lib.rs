@@ -2313,7 +2313,9 @@ fn protect_data(plain: &[u8]) -> Result<Vec<u8>> {
 
 /// The calling thread's last Windows error code, read right after a failed call.
 fn last_os_error_code() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or_default()
+    io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or_default()
 }
 
 fn unprotect_data(protected: &[u8]) -> Result<Vec<u8>> {
