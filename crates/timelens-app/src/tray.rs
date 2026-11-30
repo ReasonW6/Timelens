@@ -546,6 +546,7 @@ pub fn install(
                             storage
                                 .lock()
                                 .map_err(|_| anyhow!("storage lock poisoned"))?
+                                .maintenance()
                                 .checkpoint()?;
                             Ok(())
                         });

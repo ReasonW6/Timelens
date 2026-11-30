@@ -441,7 +441,7 @@ mod tests {
         }
         s.connection.execute_batch("ROLLBACK;").unwrap();
         let policy = s.snapshots().policy().unwrap();
-        let collection = s.collection_policy().unwrap();
+        let collection = s.collection().policy().unwrap();
         fs::write(
             output,
             serde_json::to_vec_pretty(&serde_json::json!({
@@ -646,14 +646,14 @@ mod tests {
         check(&s, -1, 100);
         let a = "path:c:\\apps\\a.exe";
         let b = "path:c:\\apps\\b.exe";
-        s.set_application_merge(a, b, true).unwrap();
+        s.applications().set_merge(a, b, true).unwrap();
         assert_eq!(check(&s, -1, 200).applications.len(), 1);
-        s.set_application_merge(a, b, false).unwrap();
+        s.applications().set_merge(a, b, false).unwrap();
         check(&s, -1, 300);
-        s.delete_application_history(a).unwrap();
+        s.applications().delete_history(a).unwrap();
         assert!(s.timeline_cache.borrow().entries.is_empty());
         assert_eq!(check(&s, -1, 400).applications.len(), 1);
-        s.clear_all().unwrap();
+        s.maintenance().clear_all().unwrap();
         assert!(s.timeline_cache.borrow().entries.is_empty());
         assert!(check(&s, -1, 700).applications.is_empty());
     }
@@ -695,11 +695,12 @@ mod tests {
     #[test]
     fn retention_keeps_views_after_its_cutoff_and_discards_overlapping_ones() {
         let (_dir, s) = fixture();
-        s.set_retention_policy(RetentionPolicy {
-            days: Some(1),
-            ..s.retention_policy().unwrap()
-        })
-        .unwrap();
+        s.maintenance()
+            .set_retention_policy(RetentionPolicy {
+                days: Some(1),
+                ..s.maintenance().retention_policy().unwrap()
+            })
+            .unwrap();
         ingest(
             &s,
             1,
@@ -722,7 +723,7 @@ mod tests {
         check(&s, -1, 100);
         assert_eq!(check(&s, -2 * day, 100).keyboard_count, 5);
         // The cleanup deletes rows every minute; only views reaching its cutoff are stale.
-        s.apply_retention(BASE + 200).unwrap();
+        s.maintenance().apply_retention(BASE + 200).unwrap();
         let cache = s.timeline_cache.borrow();
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.entries[0].snapshot.range_started_utc_ms, BASE - 1);

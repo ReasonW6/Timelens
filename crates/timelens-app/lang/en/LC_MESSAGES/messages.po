@@ -1875,7 +1875,7 @@ msgstr "This category cannot take that name"
 
 #: storage_errors.rs
 msgid "目录不能为空"
-msgstr "The folder is empty"
+msgstr "Enter a folder"
 
 #: storage_errors.rs
 msgid "分类名称不能为空或过长"

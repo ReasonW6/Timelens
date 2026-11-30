@@ -574,7 +574,7 @@ fn update_and_refresh_snapshot_policy(
         update(&mut policy);
         storage.snapshots().set_policy(policy, unix_time_ms())?;
         snapshot::wake_scheduler();
-        storage.apply_retention(unix_time_ms())?;
+        storage.maintenance().apply_retention(unix_time_ms())?;
         Ok(())
     });
     if let Some(window) = weak.upgrade() {

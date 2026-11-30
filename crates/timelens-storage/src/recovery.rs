@@ -301,14 +301,14 @@ impl Storage {
         }
         // Exclusions may have been on an unreadable page. Review them before any
         // collection resumes.
-        let mut policy = repaired.collection_policy()?;
+        let mut policy = repaired.collection().policy()?;
         policy.paused = true;
-        repaired.set_collection_policy(policy)?;
+        repaired.collection().set_policy(policy)?;
         let mut snapshots = repaired.snapshots().policy()?;
         snapshots.enabled = false;
         repaired.snapshots().set_policy(snapshots, now)?;
-        repaired.verify_integrity()?;
-        repaired.checkpoint()?;
+        repaired.maintenance().verify_integrity()?;
+        repaired.maintenance().checkpoint()?;
         drop(repaired);
         if destination.exists() {
             fs::remove_dir(&destination)?;
@@ -351,7 +351,7 @@ mod tests {
                 "PRAGMA foreign_keys=OFF; DELETE FROM window_instances; PRAGMA foreign_keys=ON;",
             )
             .unwrap();
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         let before = fs::read(s.database_path()).unwrap();
         let key = fs::read(source.path().join(KEY_FILE)).unwrap();
         drop(s);
@@ -359,8 +359,8 @@ mod tests {
         let dest = parent.path().join("recovered");
         let (repaired, report) = Storage::recover_to_new_directory(source.path(), &dest).unwrap();
         assert!(report.discarded_rows > 0);
-        repaired.verify_integrity().unwrap();
-        assert!(repaired.collection_policy().unwrap().paused);
+        repaired.maintenance().verify_integrity().unwrap();
+        assert!(repaired.collection().policy().unwrap().paused);
         assert!(!repaired.snapshots().policy().unwrap().enabled);
         assert_eq!(fs::read(source.path().join(DATABASE_FILE)).unwrap(), before);
         assert_eq!(fs::read(source.path().join(KEY_FILE)).unwrap(), key);
@@ -395,7 +395,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         drop(s);
         let damaged = source.path().join("snapshots").join(name);
         let mut bytes = fs::read(&damaged).unwrap();
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn startup_recovers_interrupted_upgrade_before_inspecting_pending_upgrade() {
         let (source, s) = fixtures::storage();
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         drop(s);
         let db = source.path().join(DATABASE_FILE);
         let backup = source.path().join(BACKUP_FILE);
@@ -438,6 +438,7 @@ mod tests {
         assert!(!backup.exists());
         Storage::open(source.path())
             .unwrap()
+            .maintenance()
             .verify_integrity()
             .unwrap();
     }

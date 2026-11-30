@@ -130,31 +130,8 @@ impl Storage {
     pub fn data_directory(&self) -> &Path {
         &self.data_directory
     }
-    pub fn verify_integrity(&self) -> Result<()> {
-        let result = full_check(&self.connection);
-        if result.is_err() {
-            self.connection.quarantine();
-        }
-        result
-    }
     pub fn is_quarantined(&self) -> bool {
         self.connection.is_quarantined()
-    }
-    pub fn periodic_integrity_check(&self, now: i64) -> Result<()> {
-        self.ensure_writable()?;
-        let previous: i64 = self.connection.query_row(
-            "SELECT last_full_check_utc_ms FROM storage_checks WHERE id=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if now.saturating_sub(previous) >= 86_400_000 {
-            self.verify_integrity()?;
-            self.connection.execute(
-                "UPDATE storage_checks SET last_full_check_utc_ms=? WHERE id=1",
-                [now],
-            )?;
-        }
-        Ok(())
     }
     pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.is_quarantined() {
@@ -309,7 +286,7 @@ impl Storage {
         storage.reconcile_snapshot_files()?;
         storage.verify_snapshot_containers()?;
         full_check(&storage.connection)?;
-        storage.checkpoint()?;
+        storage.maintenance().checkpoint()?;
         Ok(PreparedRestore {
             storage,
             _directory: directory,
@@ -533,7 +510,7 @@ impl Backup<'_> {
             return Err(error);
         }
         let _durable = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
-        prepared.storage.checkpoint()?;
+        prepared.storage.maintenance().checkpoint()?;
         self.storage.connection.execute(
             "ATTACH DATABASE ? AS restore_source KEY ?",
             params![
@@ -577,9 +554,9 @@ impl Backup<'_> {
         }
         replace?;
         detach?;
-        self.storage.checkpoint()?;
+        self.storage.maintenance().checkpoint()?;
         self.storage.reconcile_snapshot_files()?;
-        self.storage.sync_collection_policy()?;
+        self.storage.collection().sync_policy()?;
         Ok(())
     }
 
@@ -666,6 +643,33 @@ impl Backup<'_> {
     }
 }
 
+impl Maintenance<'_> {
+    pub fn verify_integrity(&self) -> Result<()> {
+        let result = full_check(&self.storage.connection);
+        if result.is_err() {
+            self.storage.connection.quarantine();
+        }
+        result
+    }
+
+    pub fn periodic_integrity_check(&self, now: i64) -> Result<()> {
+        self.storage.ensure_writable()?;
+        let previous: i64 = self.storage.connection.query_row(
+            "SELECT last_full_check_utc_ms FROM storage_checks WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?;
+        if now.saturating_sub(previous) >= 86_400_000 {
+            self.verify_integrity()?;
+            self.storage.connection.execute(
+                "UPDATE storage_checks SET last_full_check_utc_ms=? WHERE id=1",
+                [now],
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,7 +742,7 @@ mod tests {
         );
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, true).unwrap();
-        target.verify_integrity().unwrap();
+        target.maintenance().verify_integrity().unwrap();
     }
     #[test]
     fn password_and_tampering_fail_before_replacement() {

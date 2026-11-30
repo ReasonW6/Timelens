@@ -134,7 +134,7 @@ fn update_rows(rows: &VecModel<CategoryItem>, items: Vec<CategoryItem>) {
 }
 
 fn show(storage: &Storage) -> Result<()> {
-    let items = storage.categories()?.iter().map(item).collect();
+    let items = storage.categories().list()?.iter().map(item).collect();
     ITEMS.with(|rows| update_rows(rows, items));
     Ok(())
 }
@@ -231,8 +231,8 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
                 return;
             };
             apply(&window, &storage, |storage| {
-                let text = checked_name(&text, &storage.categories()?, None)?;
-                storage.add_category(&text)?;
+                let text = checked_name(&text, &storage.categories().list()?, None)?;
+                storage.categories().add(&text)?;
                 window.global::<CategoryState>().set_new_name("".into());
                 Ok(Some(tr!("已新建分类「{}」", text)))
             });
@@ -246,7 +246,7 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
                 return;
             };
             apply(&window, &storage, |storage| {
-                let categories = storage.categories()?;
+                let categories = storage.categories().list()?;
                 let category = categories
                     .iter()
                     .find(|c| c.id == i64::from(id))
@@ -254,11 +254,11 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
                 Ok(match rename(&text, category, &categories)? {
                     Rename::Unchanged => None,
                     Rename::Default(own) => {
-                        storage.rename_category(category.id, "")?;
+                        storage.categories().rename(category.id, "")?;
                         Some(tr!("已恢复默认名称「{}」", own))
                     }
                     Rename::To(text) => {
-                        storage.rename_category(category.id, &text)?;
+                        storage.categories().rename(category.id, &text)?;
                         Some(tr!("已改名为「{}」", text))
                     }
                 })
@@ -274,12 +274,13 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
             };
             apply(&window, &storage, |storage| {
                 let removed = storage
-                    .categories()?
+                    .categories()
+                    .list()?
                     .iter()
                     .find(|c| c.id == i64::from(id))
                     .map(name)
                     .ok_or_else(|| anyhow!(tr!("这个分类已不存在")))?;
-                storage.delete_category(i64::from(id))?;
+                storage.categories().delete(i64::from(id))?;
                 Ok(Some(tr!("已删除分类「{}」", removed)))
             });
         });
@@ -292,7 +293,7 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
                 return;
             };
             apply(&window, &storage, |storage| {
-                storage.remove_category_folder(&folder)?;
+                storage.categories().remove_folder(&folder)?;
                 Ok(Some(tr!("已移除目录 {}", folder)))
             });
         });
@@ -327,7 +328,7 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
                 apply(&window, &storage, |storage| {
                     let folder = normalize_folder(&folder.to_string_lossy())
                         .ok_or_else(|| anyhow!(tr!("请选择一个目录")))?;
-                    let categories = storage.categories()?;
+                    let categories = storage.categories().list()?;
                     if let Some(owner) = categories.iter().find(|c| c.folders.contains(&folder)) {
                         return Err(if owner.id == i64::from(id) {
                             anyhow!(tr!("这个目录已经在「{}」里", name(owner)))
@@ -339,7 +340,7 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
                         .iter()
                         .find(|c| c.id == i64::from(id))
                         .ok_or_else(|| anyhow!(tr!("这个分类已不存在")))?;
-                    storage.add_category_folder(target.id, &folder)?;
+                    storage.categories().add_folder(target.id, &folder)?;
                     Ok(Some(tr!(
                         "已添加目录 {}，其中的应用会自动归入「{}」",
                         folder,

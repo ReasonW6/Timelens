@@ -125,7 +125,7 @@ impl Storage {
     }
     pub fn set_control_directory(&mut self, directory: &Path) -> Result<()> {
         self.control_directory = directory.to_path_buf();
-        self.sync_collection_policy()
+        self.collection().sync_policy()
     }
     pub fn validate_data_destination(path: &Path) -> Result<PathBuf> {
         validate_fixed_directory(path)
@@ -184,11 +184,11 @@ impl Storage {
         publish: impl FnOnce(&Path) -> Result<()>,
         progress: &mut dyn FnMut(RelocationStep, u64, u64),
     ) -> Result<u64> {
-        self.checkpoint()?;
+        self.maintenance().checkpoint()?;
         // Only referenced containers are copied and later removed here, so an old
         // file a postponed deletion cleanup still holds would stay behind for good.
         self.settle_snapshot_files()?;
-        self.verify_integrity()?;
+        self.maintenance().verify_integrity()?;
         let stage = tempfile::Builder::new()
             .prefix("timelens-move-")
             .tempdir_in(destination)?;
@@ -232,7 +232,7 @@ impl Storage {
         }
         {
             let staged = Storage::open(stage.path())?;
-            staged.verify_integrity()?;
+            staged.maintenance().verify_integrity()?;
             let ids=staged.connection.prepare("SELECT MIN(s.slot_id) FROM snapshot_slots s JOIN snapshot_slot_days d USING(slot_id) WHERE s.blob_id IS NOT NULL GROUP BY d.local_day,s.blob_id")?.query_map([],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let count = ids.len() as u64;
             progress(RelocationStep::Verifying, 0, count.max(1));
@@ -240,13 +240,13 @@ impl Storage {
                 staged.snapshots().load_image(id)?;
                 progress(RelocationStep::Verifying, index as u64 + 1, count);
             }
-            staged.checkpoint()?;
+            staged.maintenance().checkpoint()?;
         }
         progress(RelocationStep::Switching, 0, 1);
         adopt_stage(stage.path(), destination)?;
         let mut replacement = Storage::open(destination)?;
         replacement.set_control_directory(&self.control_directory)?;
-        replacement.checkpoint()?;
+        replacement.maintenance().checkpoint()?;
         if let Err(error) = publish(destination) {
             return Err(StorageError::Refused(Refusal::SwitchIncomplete {
                 verified_copy: destination.to_path_buf(),
@@ -353,7 +353,7 @@ mod tests {
         let (source, mut storage) = fixtures::storage();
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("new-dataset");
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let key = fs::read(source.path().join(KEY_FILE)).unwrap();
         assert!(
             storage
@@ -366,8 +366,12 @@ mod tests {
         );
         assert_eq!(storage.data_directory(), source.path());
         assert_eq!(fs::read(source.path().join(KEY_FILE)).unwrap(), key);
-        storage.verify_integrity().unwrap();
-        Storage::open(&target).unwrap().verify_integrity().unwrap();
+        storage.maintenance().verify_integrity().unwrap();
+        Storage::open(&target)
+            .unwrap()
+            .maintenance()
+            .verify_integrity()
+            .unwrap();
     }
     #[test]
     fn relocation_fills_an_existing_empty_directory_without_leaving_its_stage() {
@@ -387,7 +391,7 @@ mod tests {
             0
         );
         assert_eq!(storage.data_directory(), target);
-        storage.verify_integrity().unwrap();
+        storage.maintenance().verify_integrity().unwrap();
         // Progress starts with the check, copies every byte, and ends switched.
         assert_eq!(steps.first(), Some(&(RelocationStep::Checking, 0, 1)));
         assert!(
@@ -430,7 +434,7 @@ mod tests {
             storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap(),
             0
         );
-        storage.verify_integrity().unwrap();
+        storage.maintenance().verify_integrity().unwrap();
         let error = storage
             .relocate(&parent.path().join("Other"), |_| Ok(()), |_, _, _| {})
             .unwrap_err();

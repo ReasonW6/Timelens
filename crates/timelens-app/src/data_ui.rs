@@ -464,7 +464,7 @@ pub fn install(
                         })
                     }
                     8 => crate::snapshot::run_heavy_task(|| {
-                        lock(&storage)?.verify_integrity()?;
+                        lock(&storage)?.maintenance().verify_integrity()?;
                         Ok(Update::Checked(tr!(
                             "上次检查：{} · 通过",
                             chrono::Local::now().format("%H:%M")

@@ -103,11 +103,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut snapshots = storage.snapshots().policy()?;
     snapshots.enabled = false;
     storage.snapshots().set_policy(snapshots, now)?;
-    let mut policy = storage.collection_policy()?;
+    let mut policy = storage.collection().policy()?;
     policy.paused = mode == "ui" || mode == "idle";
-    storage.set_collection_policy(policy)?;
-    storage.verify_integrity()?;
-    storage.checkpoint()?;
+    storage.collection().set_policy(policy)?;
+    storage.maintenance().verify_integrity()?;
+    storage.maintenance().checkpoint()?;
     println!(
         "synthetic dataset: {}\nrange {}..{}",
         directory.display(),

@@ -252,9 +252,9 @@ fn main() -> FixtureResult<()> {
     // Prepare all inputs before the first write, then recheck the caller's directory.
     empty_fixture_directory(&directory)?;
     let storage = Storage::open(&directory)?;
-    let mut policy = storage.collection_policy()?;
+    let mut policy = storage.collection().policy()?;
     policy.paused = true;
-    storage.set_collection_policy(policy)?;
+    storage.collection().set_policy(policy)?;
     let mut snapshot_policy = storage.snapshots().policy()?;
     snapshot_policy.enabled = false;
     storage
@@ -266,13 +266,12 @@ fn main() -> FixtureResult<()> {
         events,
     })?;
     // Categories as a user might set them, with the browser left in none.
-    let presets = storage.categories()?;
+    let presets = storage.categories().list()?;
     for (app, preset) in apps.iter().zip(["work", "study", "", "tools"]) {
         if let Some(category) = presets.iter().find(|c| c.preset.as_deref() == Some(preset)) {
-            storage.set_application_category(
-                &app.identity,
-                CategoryChoice::Manual(Some(category.id)),
-            )?;
+            storage
+                .categories()
+                .set_for_application(&app.identity, CategoryChoice::Manual(Some(category.id)))?;
         }
     }
 
@@ -309,8 +308,8 @@ fn main() -> FixtureResult<()> {
     {
         return Err("stored data does not match the synthetic day".into());
     }
-    storage.verify_integrity()?;
-    storage.checkpoint()?;
+    storage.maintenance().verify_integrity()?;
+    storage.maintenance().checkpoint()?;
 
     let metadata = json!({
         "synthetic": true,
@@ -610,11 +609,12 @@ fn verify_fixture(
     let (covered_ms, _) = storage.timeline().coverage(start, end)?;
     if covered_ms != 523 * MINUTE_MS as u64
         || storage
+            .timeline()
             .system_totals(start, end)?
             .get("desktop_idle")
             .copied()
             != Some(199 * MINUTE_MS as u64)
-        || !storage.collection_policy()?.paused
+        || !storage.collection().policy()?.paused
         || storage.snapshots().policy()?.enabled
     {
         return Err("fixture coverage or disabled collection state is incorrect".into());

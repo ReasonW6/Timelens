@@ -308,7 +308,7 @@ impl Storage {
             left_click_count: nonnegative_u64(input_totals.1),
             middle_click_count: nonnegative_u64(input_totals.2),
             right_click_count: nonnegative_u64(input_totals.3),
-            recent_input_minutes: self.stored_input_minutes_near(unix_time_ms())?,
+            recent_input_minutes: self.input().stored_minutes_near(unix_time_ms())?,
             monitoring_gaps: gaps,
         })
     }

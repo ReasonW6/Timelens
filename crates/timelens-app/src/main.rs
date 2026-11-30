@@ -215,6 +215,7 @@ fn run() -> Result<()> {
     storage.set_control_directory(&control_directory)?;
     let data_directory = storage.data_directory().to_path_buf();
     let retention = storage
+        .maintenance()
         .apply_retention(unix_time_ms())
         .context("failed to apply the configured retention policy")?;
     if retention.activity_items > 0 || retention.input_items > 0 || retention.snapshot_items > 0 {
@@ -284,8 +285,8 @@ fn run() -> Result<()> {
         loop {
             let _ = snapshot::run_heavy_task(|| {
                 let s = lock_storage(&maintenance_storage)?;
-                s.periodic_integrity_check(unix_time_ms())?;
-                s.apply_retention(unix_time_ms())?;
+                s.maintenance().periodic_integrity_check(unix_time_ms())?;
+                s.maintenance().apply_retention(unix_time_ms())?;
                 Ok(())
             });
             thread::sleep(Duration::from_secs(60));

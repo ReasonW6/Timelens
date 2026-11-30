@@ -15,7 +15,7 @@ pub(crate) fn text(refusal: &Refusal) -> String {
     match refusal {
         Refusal::DistinctApplicationsRequired => tr!("请选择两个不同应用").to_owned(),
         Refusal::CategoryNameUnavailable => tr!("这个分类不能使用这个名称").to_owned(),
-        Refusal::EmptyFolder => tr!("目录不能为空").to_owned(),
+        Refusal::FolderRequired => tr!("目录不能为空").to_owned(),
         Refusal::CategoryNameInvalid => tr!("分类名称不能为空或过长").to_owned(),
         Refusal::Quarantined => {
             tr!("检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。").to_owned()

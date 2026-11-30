@@ -111,175 +111,6 @@ impl Rules {
 }
 
 impl Storage {
-    /// Every category in order, with its folders.
-    pub fn categories(&self) -> Result<Vec<Category>> {
-        let mut folders = BTreeMap::<i64, Vec<String>>::new();
-        let mut statement = self.connection.prepare(
-            "SELECT category_id, folder FROM application_category_folders ORDER BY folder",
-        )?;
-        for row in statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? {
-            let (id, folder) = row?;
-            folders.entry(id).or_default().push(folder);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT category_id, preset, name, color FROM application_categories
-             ORDER BY position, category_id",
-        )?;
-        let rows = statement.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (id, preset, name, color) = row?;
-            Ok(Category {
-                id,
-                preset,
-                name,
-                color: u32::try_from(color).unwrap_or_default(),
-                folders: folders.remove(&id).unwrap_or_default(),
-            })
-        })
-        .collect()
-    }
-
-    /// Add a category after the others, in the first color none wears yet.
-    pub fn add_category(&self, name: &str) -> Result<i64> {
-        let name = category_name(name)?;
-        let used = self
-            .categories()?
-            .into_iter()
-            .map(|c| c.color)
-            .collect::<BTreeSet<_>>();
-        let color = (0..CATEGORY_COLORS)
-            .find(|color| !used.contains(color))
-            .unwrap_or(used.len() as u32 % CATEGORY_COLORS);
-        self.connection.execute(
-            "INSERT INTO application_categories(name, color, position)
-             SELECT ?1, ?2, COALESCE(MAX(position), -1) + 1 FROM application_categories",
-            params![name, color],
-        )?;
-        Ok(self.connection.last_insert_rowid())
-    }
-
-    /// Rename a category; a preset given no name takes its own back.
-    pub fn rename_category(&self, id: i64, name: &str) -> Result<()> {
-        let name = match category_name(name) {
-            Ok(name) => Some(name),
-            Err(_) if name.trim().is_empty() => None,
-            Err(error) => return Err(error),
-        };
-        let changed = self.connection.execute(
-            "UPDATE application_categories SET name = ?2
-             WHERE category_id = ?1 AND (?2 IS NOT NULL OR preset IS NOT NULL)",
-            params![id, name],
-        )?;
-        if changed == 0 {
-            return Err(StorageError::Refused(Refusal::CategoryNameUnavailable));
-        }
-        Ok(())
-    }
-
-    /// Delete a category. Its folder rules go with it, and applications put in
-    /// it by hand are decided by folder again, with every application merged
-    /// with them, so no older choice of a member takes its place.
-    pub fn delete_category(&self, id: i64) -> Result<()> {
-        let rules = self.category_rules()?;
-        let mut cleared = BTreeSet::new();
-        for (identity, (category, _)) in &rules.manual {
-            if *category != Some(id) || cleared.contains(identity) {
-                continue;
-            }
-            let members = merge_group(identity, &rules.edges);
-            // Only a group showing this category changes; one whose newer
-            // choice is another keeps it.
-            if rules.manual_choice(&members) == Some(Some(id)) {
-                cleared.extend(members);
-            }
-        }
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        for member in &cleared {
-            tx.execute(
-                "DELETE FROM application_category_assignments WHERE application_identity = ?1",
-                [member],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM application_categories WHERE category_id = ?1",
-            [id],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Let applications under `folder` fall into a category. A folder belongs
-    /// to one category only.
-    pub fn add_category_folder(&self, id: i64, folder: &str) -> Result<()> {
-        let folder =
-            normalize_folder(folder).ok_or_else(|| StorageError::Refused(Refusal::EmptyFolder))?;
-        self.connection.execute(
-            "INSERT INTO application_category_folders(folder, category_id) VALUES (?1, ?2)",
-            params![folder, id],
-        )?;
-        Ok(())
-    }
-
-    pub fn remove_category_folder(&self, folder: &str) -> Result<()> {
-        if let Some(folder) = normalize_folder(folder) {
-            self.connection.execute(
-                "DELETE FROM application_category_folders WHERE folder = ?1",
-                [folder],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Choose the category of an application and those merged with it.
-    pub fn set_application_category(&self, identity: &str, choice: CategoryChoice) -> Result<()> {
-        let members = self.merged_members(identity)?;
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        for member in &members {
-            match choice {
-                CategoryChoice::Auto => tx.execute(
-                    "DELETE FROM application_category_assignments WHERE application_identity = ?1",
-                    [member],
-                )?,
-                CategoryChoice::Manual(category) => tx.execute(
-                    "INSERT OR REPLACE INTO application_category_assignments
-                     (application_identity, category_id, assigned_utc_ms) VALUES (?1, ?2, ?3)",
-                    params![member, category, unix_time_ms()],
-                )?,
-            };
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The category an application and those merged with it fall into.
-    pub fn application_category(&self, identity: &str) -> Result<ApplicationCategory> {
-        let edges = self.merge_edges()?;
-        let members = merge_group(identity, &edges);
-        Ok(self
-            .category_rules_for(edges, Some(&members))?
-            .decide(identity))
-    }
-
-    /// The category of each application given, by its merge group's root as
-    /// the statistics name it.
-    pub fn application_categories<'a>(
-        &self,
-        identities: impl IntoIterator<Item = &'a str>,
-    ) -> Result<BTreeMap<String, Option<i64>>> {
-        let rules = self.category_rules()?;
-        Ok(identities
-            .into_iter()
-            .map(|identity| (identity.to_owned(), rules.decide(identity).category))
-            .collect())
-    }
-
     fn category_rules(&self) -> Result<Rules> {
         self.category_rules_for(self.merge_edges()?, None)
     }
@@ -352,6 +183,202 @@ impl Storage {
             paths,
         })
     }
+}
+
+/// A category name as kept: trimmed, not empty, not too long.
+fn category_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > CATEGORY_NAME_LIMIT {
+        return Err(StorageError::Refused(Refusal::CategoryNameInvalid));
+    }
+    Ok(name.to_owned())
+}
+
+/// The same time as `intervals`, in order with overlaps joined.
+fn union_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.sort_unstable();
+    let mut joined: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (started, ended) in intervals {
+        match joined.last_mut() {
+            Some(last) if started <= last.1 => last.1 = last.1.max(ended),
+            _ => joined.push((started, ended)),
+        }
+    }
+    joined
+}
+
+impl Categories<'_> {
+    /// Every category in order, with its folders.
+    pub fn list(&self) -> Result<Vec<Category>> {
+        let mut folders = BTreeMap::<i64, Vec<String>>::new();
+        let mut statement = self.storage.connection.prepare(
+            "SELECT category_id, folder FROM application_category_folders ORDER BY folder",
+        )?;
+        for row in statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? {
+            let (id, folder) = row?;
+            folders.entry(id).or_default().push(folder);
+        }
+        let mut statement = self.storage.connection.prepare(
+            "SELECT category_id, preset, name, color FROM application_categories
+             ORDER BY position, category_id",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, preset, name, color) = row?;
+            Ok(Category {
+                id,
+                preset,
+                name,
+                color: u32::try_from(color).unwrap_or_default(),
+                folders: folders.remove(&id).unwrap_or_default(),
+            })
+        })
+        .collect()
+    }
+
+    /// Add a category after the others, in the first color none wears yet.
+    pub fn add(&self, name: &str) -> Result<i64> {
+        let name = category_name(name)?;
+        let used = self
+            .list()?
+            .into_iter()
+            .map(|c| c.color)
+            .collect::<BTreeSet<_>>();
+        let color = (0..CATEGORY_COLORS)
+            .find(|color| !used.contains(color))
+            .unwrap_or(used.len() as u32 % CATEGORY_COLORS);
+        self.storage.connection.execute(
+            "INSERT INTO application_categories(name, color, position)
+             SELECT ?1, ?2, COALESCE(MAX(position), -1) + 1 FROM application_categories",
+            params![name, color],
+        )?;
+        Ok(self.storage.connection.last_insert_rowid())
+    }
+
+    /// Rename a category; a preset given no name takes its own back.
+    pub fn rename(&self, id: i64, name: &str) -> Result<()> {
+        let name = match category_name(name) {
+            Ok(name) => Some(name),
+            Err(_) if name.trim().is_empty() => None,
+            Err(error) => return Err(error),
+        };
+        let changed = self.storage.connection.execute(
+            "UPDATE application_categories SET name = ?2
+             WHERE category_id = ?1 AND (?2 IS NOT NULL OR preset IS NOT NULL)",
+            params![id, name],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::Refused(Refusal::CategoryNameUnavailable));
+        }
+        Ok(())
+    }
+
+    /// Delete a category. Its folder rules go with it, and applications put in
+    /// it by hand are decided by folder again, with every application merged
+    /// with them, so no older choice of a member takes its place.
+    pub fn delete(&self, id: i64) -> Result<()> {
+        let rules = self.storage.category_rules()?;
+        let mut cleared = BTreeSet::new();
+        for (identity, (category, _)) in &rules.manual {
+            if *category != Some(id) || cleared.contains(identity) {
+                continue;
+            }
+            let members = merge_group(identity, &rules.edges);
+            // Only a group showing this category changes; one whose newer
+            // choice is another keeps it.
+            if rules.manual_choice(&members) == Some(Some(id)) {
+                cleared.extend(members);
+            }
+        }
+        let tx =
+            Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
+        for member in &cleared {
+            tx.execute(
+                "DELETE FROM application_category_assignments WHERE application_identity = ?1",
+                [member],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM application_categories WHERE category_id = ?1",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Let applications under `folder` fall into a category. A folder belongs
+    /// to one category only.
+    pub fn add_folder(&self, id: i64, folder: &str) -> Result<()> {
+        let folder = normalize_folder(folder)
+            .ok_or_else(|| StorageError::Refused(Refusal::FolderRequired))?;
+        self.storage.connection.execute(
+            "INSERT INTO application_category_folders(folder, category_id) VALUES (?1, ?2)",
+            params![folder, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_folder(&self, folder: &str) -> Result<()> {
+        if let Some(folder) = normalize_folder(folder) {
+            self.storage.connection.execute(
+                "DELETE FROM application_category_folders WHERE folder = ?1",
+                [folder],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The category an application and those merged with it fall into.
+    pub fn of_application(&self, identity: &str) -> Result<ApplicationCategory> {
+        let edges = self.storage.merge_edges()?;
+        let members = merge_group(identity, &edges);
+        Ok(self
+            .storage
+            .category_rules_for(edges, Some(&members))?
+            .decide(identity))
+    }
+
+    /// The category of each application given, by its merge group's root as
+    /// the statistics name it.
+    pub fn of_applications<'a>(
+        &self,
+        identities: impl IntoIterator<Item = &'a str>,
+    ) -> Result<BTreeMap<String, Option<i64>>> {
+        let rules = self.storage.category_rules()?;
+        Ok(identities
+            .into_iter()
+            .map(|identity| (identity.to_owned(), rules.decide(identity).category))
+            .collect())
+    }
+
+    /// Choose the category of an application and those merged with it.
+    pub fn set_for_application(&self, identity: &str, choice: CategoryChoice) -> Result<()> {
+        let members = self.storage.applications().merged_members(identity)?;
+        let tx =
+            Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
+        for member in &members {
+            match choice {
+                CategoryChoice::Auto => tx.execute(
+                    "DELETE FROM application_category_assignments WHERE application_identity = ?1",
+                    [member],
+                )?,
+                CategoryChoice::Manual(category) => tx.execute(
+                    "INSERT OR REPLACE INTO application_category_assignments
+                     (application_identity, category_id, assigned_utc_ms) VALUES (?1, ?2, ?3)",
+                    params![member, category, unix_time_ms()],
+                )?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
 
     /// When each application had the focus within `start..end`, clipped to
     /// it, by its merge group's root. Like the application totals, an
@@ -363,10 +390,10 @@ impl Storage {
         if end <= start {
             return Ok(spans);
         }
-        let hidden = self.system_component_identities()?;
-        let edges = self.merge_edges()?;
+        let hidden = self.storage.system_component_identities()?;
+        let edges = self.storage.merge_edges()?;
         let mut roots = BTreeMap::<String, String>::new();
-        let mut statement = self.connection.prepare(
+        let mut statement = self.storage.connection.prepare(
             "SELECT instances.application_identity, states.started_utc_ms,
                     COALESCE(states.ended_utc_ms, ?2)
              FROM window_state_intervals AS states
@@ -409,28 +436,6 @@ impl Storage {
     }
 }
 
-/// A category name as kept: trimmed, not empty, not too long.
-fn category_name(name: &str) -> Result<String> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > CATEGORY_NAME_LIMIT {
-        return Err(StorageError::Refused(Refusal::CategoryNameInvalid));
-    }
-    Ok(name.to_owned())
-}
-
-/// The same time as `intervals`, in order with overlaps joined.
-fn union_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
-    intervals.sort_unstable();
-    let mut joined: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
-    for (started, ended) in intervals {
-        match joined.last_mut() {
-            Some(last) if started <= last.1 => last.1 = last.1.max(ended),
-            _ => joined.push((started, ended)),
-        }
-    }
-    joined
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,7 +445,7 @@ mod tests {
     #[test]
     fn datasets_start_with_five_presets_in_their_own_colors() {
         let (_dir, s) = fixtures::storage();
-        let categories = s.categories().unwrap();
+        let categories = s.categories().list().unwrap();
         assert_eq!(
             categories
                 .iter()
@@ -457,15 +462,16 @@ mod tests {
                 .iter()
                 .all(|c| c.name.is_none() && c.folders.is_empty())
         );
-        let added = s.add_category("  Games ").unwrap();
-        let games = s.categories().unwrap().pop().unwrap();
+        let added = s.categories().add("  Games ").unwrap();
+        let games = s.categories().list().unwrap().pop().unwrap();
         assert_eq!(
             (games.id, games.name.as_deref(), games.color),
             (added, Some("Games"), 5)
         );
-        assert!(s.add_category("   ").is_err());
+        assert!(s.categories().add("   ").is_err());
         assert!(
-            s.add_category(&"x".repeat(CATEGORY_NAME_LIMIT + 1))
+            s.categories()
+                .add(&"x".repeat(CATEGORY_NAME_LIMIT + 1))
                 .is_err()
         );
     }
@@ -473,26 +479,29 @@ mod tests {
     #[test]
     fn renaming_keeps_a_preset_able_to_take_its_own_name_back() {
         let (_dir, s) = fixtures::storage();
-        let work = s.categories().unwrap()[0].id;
-        s.rename_category(work, "Job").unwrap();
-        assert_eq!(s.categories().unwrap()[0].name.as_deref(), Some("Job"));
-        s.rename_category(work, " ").unwrap();
-        assert_eq!(s.categories().unwrap()[0].name, None);
-        let own = s.add_category("Mine").unwrap();
-        assert!(s.rename_category(own, "").is_err());
+        let work = s.categories().list().unwrap()[0].id;
+        s.categories().rename(work, "Job").unwrap();
+        assert_eq!(
+            s.categories().list().unwrap()[0].name.as_deref(),
+            Some("Job")
+        );
+        s.categories().rename(work, " ").unwrap();
+        assert_eq!(s.categories().list().unwrap()[0].name, None);
+        let own = s.categories().add("Mine").unwrap();
+        assert!(s.categories().rename(own, "").is_err());
     }
 
     #[test]
     fn a_choice_by_hand_wins_over_the_longest_matching_folder() {
         let (_dir, s) = fixtures::storage();
         let [work, study, play, ..] = ids(&s);
-        let decided = |s: &Storage| s.application_category(EDITOR).unwrap();
+        let decided = |s: &Storage| s.categories().of_application(EDITOR).unwrap();
         assert_eq!(decided(&s).category, None);
         // A folder only holds what lies inside it.
-        s.add_category_folder(study, "C:/priv").unwrap();
+        s.categories().add_folder(study, "C:/priv").unwrap();
         assert_eq!(decided(&s).category, None);
-        s.add_category_folder(work, "C:\\").unwrap();
-        s.add_category_folder(play, "c:\\Private\\").unwrap();
+        s.categories().add_folder(work, "C:\\").unwrap();
+        s.categories().add_folder(play, "c:\\Private\\").unwrap();
         assert_eq!(
             decided(&s),
             ApplicationCategory {
@@ -502,18 +511,21 @@ mod tests {
             }
         );
         // One folder, one category.
-        assert!(s.add_category_folder(work, "c:\\private").is_err());
-        s.set_application_category(EDITOR, CategoryChoice::Manual(Some(study)))
+        assert!(s.categories().add_folder(work, "c:\\private").is_err());
+        s.categories()
+            .set_for_application(EDITOR, CategoryChoice::Manual(Some(study)))
             .unwrap();
         assert_eq!(decided(&s).category, Some(study));
-        s.set_application_category(EDITOR, CategoryChoice::Manual(None))
+        s.categories()
+            .set_for_application(EDITOR, CategoryChoice::Manual(None))
             .unwrap();
         assert_eq!(decided(&s).category, None);
         assert_eq!(decided(&s).choice, CategoryChoice::Manual(None));
-        s.set_application_category(EDITOR, CategoryChoice::Auto)
+        s.categories()
+            .set_for_application(EDITOR, CategoryChoice::Auto)
             .unwrap();
         assert_eq!(decided(&s).category, Some(play));
-        s.remove_category_folder("C:\\Private").unwrap();
+        s.categories().remove_folder("C:\\Private").unwrap();
         assert_eq!(decided(&s).category, Some(work));
     }
 
@@ -521,18 +533,22 @@ mod tests {
     fn deleting_a_category_takes_its_folders_and_choices_with_it() {
         let (_dir, s) = fixtures::storage();
         let [work, study, ..] = ids(&s);
-        s.add_category_folder(work, "c:\\private").unwrap();
-        s.set_application_category(EDITOR, CategoryChoice::Manual(Some(study)))
+        s.categories().add_folder(work, "c:\\private").unwrap();
+        s.categories()
+            .set_for_application(EDITOR, CategoryChoice::Manual(Some(study)))
             .unwrap();
-        s.delete_category(study).unwrap();
-        let decided = s.application_category(EDITOR).unwrap();
+        s.categories().delete(study).unwrap();
+        let decided = s.categories().of_application(EDITOR).unwrap();
         assert_eq!(
             (decided.category, decided.choice),
             (Some(work), CategoryChoice::Auto)
         );
-        s.delete_category(work).unwrap();
-        assert_eq!(s.application_category(EDITOR).unwrap().category, None);
-        assert_eq!(s.categories().unwrap().len(), 3);
+        s.categories().delete(work).unwrap();
+        assert_eq!(
+            s.categories().of_application(EDITOR).unwrap().category,
+            None
+        );
+        assert_eq!(s.categories().list().unwrap().len(), 3);
     }
 
     #[test]
@@ -540,33 +556,41 @@ mod tests {
         let (_dir, s) = fixtures::storage();
         let [work, study, ..] = ids(&s);
         let other = "path:c:\\other\\editor.exe";
-        s.set_application_category(other, CategoryChoice::Manual(Some(work)))
+        s.categories()
+            .set_for_application(other, CategoryChoice::Manual(Some(work)))
             .unwrap();
-        s.set_application_merge(EDITOR, other, true).unwrap();
-        assert_eq!(s.application_category(EDITOR).unwrap().category, Some(work));
-        s.set_application_category(EDITOR, CategoryChoice::Manual(Some(study)))
+        s.applications().set_merge(EDITOR, other, true).unwrap();
+        assert_eq!(
+            s.categories().of_application(EDITOR).unwrap().category,
+            Some(work)
+        );
+        s.categories()
+            .set_for_application(EDITOR, CategoryChoice::Manual(Some(study)))
             .unwrap();
         assert_eq!(
-            s.application_categories([EDITOR, other]).unwrap(),
+            s.categories().of_applications([EDITOR, other]).unwrap(),
             BTreeMap::from([(EDITOR.into(), Some(study)), (other.into(), Some(study))])
         );
-        s.delete_application_history(EDITOR).unwrap();
-        s.set_application_merge(EDITOR, other, false).unwrap();
-        assert_eq!(s.application_category(EDITOR).unwrap().category, None);
+        s.applications().delete_history(EDITOR).unwrap();
+        s.applications().set_merge(EDITOR, other, false).unwrap();
+        assert_eq!(
+            s.categories().of_application(EDITOR).unwrap().category,
+            None
+        );
     }
 
     #[test]
     fn focused_spans_are_clipped_joined_and_never_past_now() {
         let (_dir, s) = fixtures::storage();
         assert_eq!(
-            s.focused_spans(2000, 5000).unwrap(),
+            s.categories().focused_spans(2000, 5000).unwrap(),
             FocusSpans::from([(EDITOR.into(), vec![(2000, 5000)])])
         );
         assert_eq!(
-            s.focused_spans(0, i64::MAX).unwrap(),
+            s.categories().focused_spans(0, i64::MAX).unwrap(),
             FocusSpans::from([(EDITOR.into(), vec![(1000, 6000)])])
         );
-        assert!(s.focused_spans(6000, 9000).unwrap().is_empty());
+        assert!(s.categories().focused_spans(6000, 9000).unwrap().is_empty());
         assert_eq!(
             union_intervals(vec![(5, 9), (1, 3), (2, 4), (9, 10)]),
             [(1, 4), (5, 10)]
@@ -589,32 +613,35 @@ mod tests {
         // Each chose apart before they were merged; the later choice shows.
         chose(EDITOR, study, 1);
         chose(other, work, 2);
-        s.set_application_merge(EDITOR, other, true).unwrap();
-        s.add_category_folder(play, "c:\\private").unwrap();
-        assert_eq!(s.application_category(EDITOR).unwrap().category, Some(work));
-        s.delete_category(work).unwrap();
-        let decided = s.application_category(EDITOR).unwrap();
+        s.applications().set_merge(EDITOR, other, true).unwrap();
+        s.categories().add_folder(play, "c:\\private").unwrap();
+        assert_eq!(
+            s.categories().of_application(EDITOR).unwrap().category,
+            Some(work)
+        );
+        s.categories().delete(work).unwrap();
+        let decided = s.categories().of_application(EDITOR).unwrap();
         assert_eq!(
             (decided.category, decided.choice),
             (Some(play), CategoryChoice::Auto)
         );
         // Split again, neither brings back its older choice.
-        s.set_application_merge(EDITOR, other, false).unwrap();
+        s.applications().set_merge(EDITOR, other, false).unwrap();
         assert_eq!(
-            s.application_category(EDITOR).unwrap().choice,
+            s.categories().of_application(EDITOR).unwrap().choice,
             CategoryChoice::Auto
         );
         assert_eq!(
-            s.application_category(other).unwrap().choice,
+            s.categories().of_application(other).unwrap().choice,
             CategoryChoice::Auto
         );
         // A group whose newer choice is another category keeps it.
         chose(EDITOR, study, 3);
         chose(other, social, 4);
-        s.set_application_merge(EDITOR, other, true).unwrap();
-        s.delete_category(study).unwrap();
+        s.applications().set_merge(EDITOR, other, true).unwrap();
+        s.categories().delete(study).unwrap();
         assert_eq!(
-            s.application_category(EDITOR).unwrap().category,
+            s.categories().of_application(EDITOR).unwrap().category,
             Some(social)
         );
     }
@@ -623,14 +650,15 @@ mod tests {
     fn categories_outlive_clearing_and_return_with_backups_and_recovery() {
         let (source, s) = fixtures::storage();
         let [work, study, play, ..] = ids(&s);
-        s.rename_category(work, "Job").unwrap();
-        s.add_category_folder(play, "c:\\private").unwrap();
-        s.set_application_category(EDITOR, CategoryChoice::Manual(Some(work)))
+        s.categories().rename(work, "Job").unwrap();
+        s.categories().add_folder(play, "c:\\private").unwrap();
+        s.categories()
+            .set_for_application(EDITOR, CategoryChoice::Manual(Some(work)))
             .unwrap();
         // A deleted preset stays deleted.
-        s.delete_category(study).unwrap();
-        let categories = s.categories().unwrap();
-        let chosen = s.application_category(EDITOR).unwrap();
+        s.categories().delete(study).unwrap();
+        let categories = s.categories().list().unwrap();
+        let chosen = s.categories().of_application(EDITOR).unwrap();
 
         let folder = tempfile::tempdir().unwrap();
         let archive = folder.path().join("portable.zip");
@@ -647,21 +675,27 @@ mod tests {
         let target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, false).unwrap();
-        assert_eq!(target.categories().unwrap(), categories);
-        assert_eq!(target.application_category(EDITOR).unwrap(), chosen);
+        assert_eq!(target.categories().list().unwrap(), categories);
+        assert_eq!(target.categories().of_application(EDITOR).unwrap(), chosen);
 
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         let parent = tempfile::tempdir().unwrap();
         let destination = parent.path().join("recovered");
         drop(s);
         let (recovered, _) =
             Storage::recover_to_new_directory(source.path(), &destination).unwrap();
-        assert_eq!(recovered.categories().unwrap(), categories);
-        assert_eq!(recovered.application_category(EDITOR).unwrap(), chosen);
+        assert_eq!(recovered.categories().list().unwrap(), categories);
+        assert_eq!(
+            recovered.categories().of_application(EDITOR).unwrap(),
+            chosen
+        );
 
-        recovered.clear_all().unwrap();
-        assert_eq!(recovered.categories().unwrap(), categories);
-        assert_eq!(recovered.application_category(EDITOR).unwrap(), chosen);
+        recovered.maintenance().clear_all().unwrap();
+        assert_eq!(recovered.categories().list().unwrap(), categories);
+        assert_eq!(
+            recovered.categories().of_application(EDITOR).unwrap(),
+            chosen
+        );
     }
 
     #[test]
@@ -671,10 +705,10 @@ mod tests {
         let shell = "path:c:\\windows\\systemapps\\shell\\shellhost.exe";
         window(&s, 3, 2, other, 7000, 8000);
         window(&s, 5, 3, shell, 8000, 9000);
-        s.set_application_merge(EDITOR, other, true).unwrap();
+        s.applications().set_merge(EDITOR, other, true).unwrap();
         // The group goes by the first of its identities.
         assert_eq!(
-            s.focused_spans(0, 10_000).unwrap(),
+            s.categories().focused_spans(0, 10_000).unwrap(),
             FocusSpans::from([(other.into(), vec![(1000, 6000), (7000, 8000)])])
         );
     }
@@ -718,7 +752,7 @@ mod tests {
 
     /// The presets' ids, in order.
     fn ids(s: &Storage) -> [i64; 5] {
-        let categories = s.categories().unwrap();
+        let categories = s.categories().list().unwrap();
         std::array::from_fn(|i| categories[i].id)
     }
 }
