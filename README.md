@@ -99,6 +99,7 @@ By default Timelens captures the active display every 5 minutes, compresses it t
 | Scheduled snapshots, if enabled (stored encrypted) | Helper processes, services or tray-only programs that are not on the taskbar |
 
 - **Everything stays local**: the database is encrypted with SQLCipher, and its key is bound to the current Windows user via DPAPI. Timelens makes no network requests at all.
+- **What the encryption protects against**: other Windows accounts on the same PC, and offline copies of the disk or data folder (a lost drive, a copied backup folder) read without your Windows sign-in. It does not protect against malware or any other program already running under your own Windows account, or against an administrator of the PC: those can ask Windows to unwrap the key just as Timelens does.
 - **Missing means missing**: time that was not observed, purged, paused or excluded is always marked as such — never guessed or filled in.
 - **Your data is portable**: portable ZIP backups can be password-protected. When uninstalling you can choose to keep or delete your data.
 - **Diagnostic logs stay local too**: errors and crashes are written to `timelens.log` and `collector.log` in `%LOCALAPPDATA%\Timelens`, each kept under 1 MiB. They hold error messages only, never window titles, typed text or snapshot images, and nothing is sent anywhere; attach them to a bug report if you like.
