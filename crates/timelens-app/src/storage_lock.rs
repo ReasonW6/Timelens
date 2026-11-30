@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use anyhow::{Result, anyhow, bail};
 use timelens_storage::Storage;
 
-/// Lock storage, waiting for any long task that holds it. Worker threads use
-/// this; the UI thread uses `try_lock_storage` instead.
+/// Lock storage, waiting until any long task that holds it lets go. Worker
+/// threads use this, and so do a few one-off UI actions; the UI thread's
+/// periodic refresh uses `try_lock_storage` instead.
 pub(crate) fn lock_storage(storage: &Arc<Mutex<Storage>>) -> Result<MutexGuard<'_, Storage>> {
     storage.lock().map_err(|_| anyhow!("storage lock poisoned"))
 }

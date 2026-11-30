@@ -194,7 +194,6 @@ impl UiTick {
     }
 
     fn show_collector(&mut self, window: &AppWindow) {
-        let resetting = collector_link::collector_reset_active(&self.control_directory);
         while let Ok(status) = self.collector_statuses.try_recv() {
             match status {
                 CollectorStatus::Connected(message) => {
@@ -202,7 +201,7 @@ impl UiTick {
                     window.set_collector_status(message.into());
                 }
                 CollectorStatus::Failed(error) => {
-                    if resetting {
+                    if collector_link::collector_reset_active(&self.control_directory) {
                         window.set_collector_status(tr!("正在安全暂停采集器…").into());
                     } else {
                         window.set_collector_status(tr!("握手失败：{}", error).into());
@@ -213,7 +212,7 @@ impl UiTick {
         window.set_collector_state(collector_link::collector_state(
             self.started.elapsed(),
             self.collector_seen.map(|seen| seen.elapsed()),
-            resetting,
+            collector_link::collector_reset_active(&self.control_directory),
         ));
     }
 

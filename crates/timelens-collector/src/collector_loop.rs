@@ -47,9 +47,6 @@ pub(crate) struct CollectorLoop {
     data_directory: PathBuf,
     reset_request_path: PathBuf,
     reset_paused_path: PathBuf,
-    observer: timelens_observer::WindowObserver,
-    monitor: WinEventMonitor,
-    input_monitor: InputMonitor,
     spool: Arc<Mutex<PendingSpool>>,
     delivery_wake: mpsc::Sender<()>,
     delivery_faults: DeliveryFaults,
@@ -65,6 +62,12 @@ pub(crate) struct CollectorLoop {
     input: InputAggregator,
     identities: input_identity::InputIdentities,
     last_reconcile: timelens_observer::PollInterval,
+    // Fields drop in declaration order. These three come last, in the reverse of
+    // the order they were created, so that the observer's COM apartment is the
+    // last thing released, as it was when they were locals of one function.
+    input_monitor: InputMonitor,
+    monitor: WinEventMonitor,
+    observer: timelens_observer::WindowObserver,
 }
 
 impl CollectorLoop {

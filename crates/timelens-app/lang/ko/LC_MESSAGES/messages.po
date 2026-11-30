@@ -7,12 +7,12 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid " · {} 个时段没有拍摄"
 msgid_plural " · {} 个时段没有拍摄"
 msgstr[0] " · {}개 슬롯 촬영 안 됨"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid " · 显示最近 {} 条"
 msgstr " · 최근 {}개 표시"
 
@@ -24,7 +24,7 @@ msgstr "%-m월 %-d일"
 msgid "%-m月%-d日 "
 msgstr "%-m월 %-d일 "
 
-#: main.rs timeline_ui.rs
+#: labels.rs timeline_ui.rs
 msgid "%-m月%-d日 %H:%M"
 msgstr "%-m월 %-d일 %H:%M"
 
@@ -32,11 +32,11 @@ msgstr "%-m월 %-d일 %H:%M"
 msgid "%-m月%-d日 {}"
 msgstr "%-m월 %-d일 ({})"
 
-#: history.rs main.rs timeline_ui.rs timeline_view.rs
+#: history.rs maintenance_ui.rs timeline_ui.rs timeline_view.rs
 msgid "%Y年%-m月%-d日"
 msgstr "%Y년 %-m월 %-d일"
 
-#: main.rs
+#: labels.rs
 msgid "%Y年%-m月%-d日 %H:%M"
 msgstr "%Y년 %-m월 %-d일 %H:%M"
 
@@ -44,11 +44,11 @@ msgstr "%Y년 %-m월 %-d일 %H:%M"
 msgid "%Y年%-m月%-d日 {}"
 msgstr "%Y년 %-m월 %-d일 ({})"
 
-#: main.rs
+#: apps_ui.rs
 msgid "0 次"
 msgstr "0회"
 
-#: main.rs
+#: apps_ui.rs
 msgid "0 秒"
 msgstr "0초"
 
@@ -92,7 +92,7 @@ msgstr "Timelens 시작 작업 경로가 올바르지 않습니다"
 msgid "Timelens 备份"
 msgstr "Timelens 백업"
 
-#: data_ui.rs main.rs
+#: data_ui.rs snapshot_ui.rs
 msgid "Timelens 快照"
 msgstr "Timelens 스냅샷"
 
@@ -149,19 +149,19 @@ msgid "{} {} 次"
 msgid_plural "{} {} 次"
 msgstr[0] "{} {}회"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} · {} 次"
 msgstr "{} · {}회"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} · 当前允许"
 msgstr "{} · 현재 허용"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} · 当前已排除"
 msgstr "{} · 현재 제외됨"
 
-#: main.rs
+#: labels.rs
 msgid "{} · 每 {} 分钟 · {} · {} / {}"
 msgstr "{} · {}분마다 · {} · {} / {}"
 
@@ -178,7 +178,7 @@ msgstr[0] "앱 {}개"
 msgid "{} 全天"
 msgstr "{} 하루 종일"
 
-#: main.rs
+#: labels.rs
 msgid "{} 天"
 msgid_plural "{} 天"
 msgstr[0] "{}일"
@@ -187,16 +187,16 @@ msgstr[0] "{}일"
 msgid "{} 已存在且不是空文件夹。Timelens 不会合并或覆盖已有数据，请换一个位置"
 msgstr "{}이(가) 이미 있으며 빈 폴더가 아닙니다. Timelens는 기존 데이터를 병합하거나 덮어쓰지 않습니다. 다른 위치를 고르세요"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} 张快照"
 msgid_plural "{} 张快照"
 msgstr[0] "스냅샷 {}장"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} 期间的 {} 个时段没有拍摄：{}"
 msgstr "{} 동안 {}개 슬롯 촬영 안 됨: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "{} 次"
 msgid_plural "{} 次"
 msgstr[0] "{}회"
@@ -218,27 +218,27 @@ msgstr "{}, {}"
 msgid "{}、{} 等 {} 个"
 msgstr "{}, {} 등 {}개"
 
-#: main.rs
+#: labels.rs
 msgid "{}。数据库超过 {} 时，从最早的一天开始清理。"
 msgstr "{}. 데이터베이스가 {}을(를) 넘으면 가장 오래된 날부터 정리합니다."
 
-#: main.rs
+#: labels.rs
 msgid "{}分"
 msgstr "{}분"
 
-#: main.rs
+#: labels.rs
 msgid "{}分{}秒"
 msgstr "{}분 {}초"
 
-#: main.rs
+#: labels.rs
 msgid "{}小时"
 msgstr "{}시간"
 
-#: main.rs
+#: labels.rs
 msgid "{}小时{}分"
 msgstr "{}시간 {}분"
 
-#: main.rs
+#: labels.rs
 msgid "{}秒"
 msgstr "{}초"
 
@@ -295,7 +295,7 @@ msgstr "같은 앱끼리는 병합하지 않습니다. 다른 앱을 선택하�
 msgid "不记录活动"
 msgstr "활동 기록 안 함"
 
-#: history.rs main.rs
+#: history.rs labels.rs
 msgid "不记录的应用"
 msgstr "기록하지 않는 앱"
 
@@ -319,7 +319,7 @@ msgstr "앱과 수집기의 자동 시작 상태가 다릅니다. 스위치를 �
 msgid "主题设置未能保存：{}"
 msgstr "테마 설정을 저장하지 못했습니다: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "之后"
 msgstr "이후"
 
@@ -331,15 +331,15 @@ msgstr "오늘"
 msgid "今天 · "
 msgstr "오늘 · "
 
-#: main.rs
+#: apps_ui.rs
 msgid "仍打开"
 msgstr "아직 열림"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "从左侧选择一张快照预览"
 msgstr "왼쪽에서 스냅샷을 선택해 미리 보기"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "会话断开"
 msgstr "세션 끊김"
 
@@ -355,28 +355,28 @@ msgstr "백업 저장"
 msgid "保存失败"
 msgstr "저장 실패"
 
-#: main.rs
+#: labels.rs
 msgid "保留 {} 天"
 msgid_plural "保留 {} 天"
 msgstr[0] "{}일 보관"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "保留策略失败：{}"
 msgstr "보관 정책 실패: {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "保留策略已更新；清理快照 {} 项、活动 {} 项、输入 {} 项"
 msgstr "보관 정책을 업데이트했습니다. 스냅샷 {}개, 활동 {}개, 입력 {}개 정리"
 
-#: main.rs
+#: labels.rs
 msgid "保留策略已清理"
 msgstr "보관 정책으로 정리됨"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "先在主界面选择应用"
 msgstr "먼저 기본 화면에서 앱을 선택하세요"
 
-#: main.rs
+#: labels.rs
 msgid "全部显示器"
 msgstr "모든 디스플레이"
 
@@ -400,7 +400,7 @@ msgstr "전환이 완료되지 않아 원래 데이터를 계속 씁니다. 검�
 msgid "切换记录状态失败"
 msgstr "기록 상태 전환 실패"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "列表刷新失败：{}"
 msgstr "목록 새로 고침 실패: {}"
 
@@ -408,7 +408,7 @@ msgstr "목록 새로 고침 실패: {}"
 msgid "删除数据前必须先停止采集器"
 msgstr "데이터를 삭제하기 전에 수집기를 멈춰야 합니다"
 
-#: history.rs main.rs timeline_ui.rs
+#: history.rs timeline_ui.rs ui_tick.rs
 msgid "刷新失败：{}"
 msgstr "새로 고침 실패: {}"
 
@@ -425,11 +425,11 @@ msgstr[0] "원래 위치의 파일 {}개를 삭제하지 못했습니다. 나중
 msgid "原位置的数据已清理，记录已恢复。"
 msgstr "원래 위치의 데이터를 정리했고 기록을 재개했습니다."
 
-#: history.rs main.rs
+#: history.rs snapshot_ui.rs
 msgid "原因未知"
 msgstr "원인 미상"
 
-#: main.rs
+#: ui_tick.rs
 msgid "发现数据损坏，已停止写入。请进入恢复界面，保留原件并恢复到新目录。"
 msgstr "손상된 데이터를 발견해 쓰기를 멈췄습니다. 복구 화면에서 원본을 두고 새 폴더로 복구하세요."
 
@@ -442,12 +442,12 @@ msgid "另有 {} 次按键不在这张键盘图上，例如 Home、Delete 等编
 msgid_plural "另有 {} 次按键不在这张键盘图上，例如 Home、Delete 等编辑键或输入法切换键。"
 msgstr[0] "이 키보드 그림에 없는 키 입력이 {}회 더 있습니다. 예: Home, Delete 같은 편집 키나 입력기 전환 키."
 
-#: main.rs
+#: apps_ui.rs
 msgid "另有 {} 段未列出"
 msgid_plural "另有 {} 段未列出"
 msgstr[0] "{}개 구간 더 있음"
 
-#: main.rs
+#: labels.rs
 msgid "可用空间低于 2 GB"
 msgstr "여유 공간이 2GB 미만입니다"
 
@@ -527,7 +527,7 @@ msgstr "일치 {}"
 msgid "图片哈希无效"
 msgstr "이미지 해시가 잘못되었습니다"
 
-#: main.rs
+#: labels.rs
 msgid "图片损坏，无法恢复"
 msgstr "이미지가 손상되어 복구할 수 없습니다"
 
@@ -556,7 +556,7 @@ msgstr "백업을 복원하고 검증했습니다."
 msgid "备份数据库版本无效"
 msgstr "백업 데이터베이스 버전이 잘못되었습니다"
 
-#: main.rs
+#: labels.rs
 msgid "备份未包含图片"
 msgstr "백업에 이미지가 없습니다"
 
@@ -572,11 +572,11 @@ msgstr "백업 경로가 잘못되었습니다"
 msgid "存储锁不可用"
 msgstr "저장소 잠금 사용 불가"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "安全桌面"
 msgstr "보안 데스크톱"
 
-#: main.rs
+#: labels.rs
 msgid "安全桌面/UAC"
 msgstr "보안 데스크톱/UAC"
 
@@ -596,7 +596,7 @@ msgstr "무결성 및 외래 키 검사 통과"
 msgid "导出 Timelens 文件"
 msgstr "Timelens 파일 내보내기"
 
-#: main.rs
+#: apps_ui.rs
 msgid "导出失败：{}"
 msgstr "내보내기 실패: {}"
 
@@ -613,23 +613,23 @@ msgid "将删除「{}」的 {} 个窗口实例。"
 msgid_plural "将删除「{}」的 {} 个窗口实例。"
 msgstr[0] "'{}'의 창 인스턴스 {}개를 삭제합니다."
 
-#: main.rs
+#: apps_ui.rs
 msgid "尚无应用数据"
 msgstr "아직 앱 데이터가 없습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "屏 {}"
 msgstr "화면 {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已从快照排除名单恢复所选应用"
 msgstr "선택한 앱을 스냅샷 제외 목록에서 뺐습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已保存 · {}"
 msgstr "저장됨 · {}"
 
-#: main.rs
+#: labels.rs
 msgid "已停用"
 msgstr "꺼짐"
 
@@ -637,7 +637,7 @@ msgstr "꺼짐"
 msgid "已关闭开机自启动"
 msgstr "로그인 시 시작을 껐습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已删除 {} 张快照，释放 {}"
 msgid_plural "已删除 {} 张快照，释放 {}"
 msgstr[0] "스냅샷 {}장을 삭제해 {}을(를) 확보했습니다"
@@ -646,11 +646,11 @@ msgstr[0] "스냅샷 {}장을 삭제해 {}을(를) 확보했습니다"
 msgid "已删除「{}」的历史"
 msgstr "'{}'의 기록을 삭제했습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已删除所选快照"
 msgstr "선택한 스냅샷을 삭제했습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已删除所选快照；旧加密数据稍后清理：{}"
 msgstr "선택한 스냅샷을 삭제했습니다. 이전 암호화 데이터는 나중에 정리합니다: {}"
 
@@ -662,11 +662,11 @@ msgstr "관리자 확인을 취소해 로그인 시 시작 설정은 그대로�
 msgid "已合并「{}」，原始记录不改写"
 msgstr "'{}'를 병합했습니다. 원래 기록은 바뀌지 않습니다"
 
-#: main.rs
+#: labels.rs
 msgid "已启用"
 msgstr "켜짐"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已将所选应用加入独立快照排除名单"
 msgstr "선택한 앱을 스냅샷 제외 목록에 추가했습니다"
 
@@ -682,20 +682,20 @@ msgstr "로그인 시 시작을 켰습니다"
 msgid "已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。"
 msgstr "{}행을 복구했습니다. 알려진 잘못된 기록 {}행, 완전히 읽지 못했던 테이블 {}개, 누락된 이미지 {}장. 수집과 스냅샷은 일시 중지되었으니 먼저 제외 규칙을 확인하세요."
 
-#: main.rs
+#: labels.rs
 msgid "已手动删除"
 msgstr "직접 삭제함"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已拍摄 {} 的快照"
 msgstr "{} 스냅샷을 찍었습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已拍摄 {} 的快照 {} 张；{} 块屏幕没有拍摄：{}"
 msgid_plural "已拍摄 {} 的快照 {} 张；{} 块屏幕没有拍摄：{}"
 msgstr[0] "{} 스냅샷 {}장을 찍었습니다. 화면 {}개 촬영 안 됨: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已拍摄 {} 的快照，共 {} 张"
 msgstr "{} 스냅샷을 모두 {}장 찍었습니다"
 
@@ -703,7 +703,7 @@ msgstr "{} 스냅샷을 모두 {}장 찍었습니다"
 msgid "已显示保留期内的全部记录"
 msgstr "보관 기간 안의 기록을 모두 표시했습니다"
 
-#: collection_ui.rs history.rs main.rs tray.rs
+#: collection_ui.rs history.rs labels.rs tray.rs
 msgid "已暂停记录"
 msgstr "기록 일시 중지됨"
 
@@ -715,21 +715,21 @@ msgstr "기록 일시 중지됨 · {}"
 msgid "已更新「{}」的规则，立即生效，不影响已有记录"
 msgstr "'{}'의 규칙을 업데이트했습니다. 바로 적용되며 기존 기록에는 영향이 없습니다"
 
-#: main.rs
+#: apps_ui.rs
 msgid "已清理 {} 段"
 msgid_plural "已清理 {} 段"
 msgstr[0] "{}개 구간을 정리했습니다"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "已清空 {} 行本地数据并轮换数据密钥"
 msgid_plural "已清空 {} 行本地数据并轮换数据密钥"
 msgstr[0] "로컬 데이터 {}행을 지우고 데이터 키를 교체했습니다"
 
-#: main.rs
+#: timeline_ui.rs
 msgid "已用 {} · 最早可回看到 {}"
 msgstr "{} 사용 · {}까지 볼 수 있음"
 
-#: main.rs
+#: timeline_ui.rs
 msgid "已用 {} · 还没有活动记录"
 msgstr "{} 사용 · 아직 활동 기록 없음"
 
@@ -745,7 +745,7 @@ msgstr "병합을 해제하고 병합 전 규칙으로 되돌렸습니다"
 msgid "已设置的数据位置不可用：{}。请连接原磁盘或进入恢复界面。"
 msgstr "설정된 데이터 위치에 접근 불가: {}. 원래 디스크를 연결하거나 복구 화면을 여세요."
 
-#: main.rs
+#: collector_link.rs
 msgid "已验证采集器 · PID {} · {}"
 msgstr "검증된 수집기 · PID {} · {}"
 
@@ -757,7 +757,7 @@ msgstr "응용 프로그램"
 msgid "开机自启动仅在安装版中可用"
 msgstr "로그인 시 시작은 설치 버전에서만 쓸 수 있습니다"
 
-#: main.rs
+#: labels.rs
 msgid "当前显示器"
 msgstr "현재 디스플레이"
 
@@ -777,11 +777,11 @@ msgstr "스냅샷 픽셀을 검증할 수 없습니다"
 msgid "快照像素校验失败"
 msgstr "스냅샷 픽셀 검증 실패"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照列表刷新失败：{}"
 msgstr "스냅샷 목록 새로 고침 실패: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照删除失败：{}"
 msgstr "스냅샷 삭제 실패: {}"
 
@@ -793,11 +793,11 @@ msgstr "스냅샷 해시가 잘못되었습니다"
 msgid "快照已导出到 {}"
 msgstr "스냅샷 내보낸 위치: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照策略失败：{}"
 msgstr "스냅샷 정책 실패: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照策略已更新；固定周期从现在重新开始"
 msgstr "스냅샷 정책을 업데이트했습니다. 주기는 지금부터 다시 시작합니다"
 
@@ -805,7 +805,7 @@ msgstr "스냅샷 정책을 업데이트했습니다. 주기는 지금부터 다
 msgid "快照记录无效"
 msgstr "스냅샷 기록이 잘못되었습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照设置刷新失败：{}"
 msgstr "스냅샷 설정 새로 고침 실패: {}"
 
@@ -845,7 +845,7 @@ msgstr "선택한 시간대는 사용 불가"
 msgid "所选时段还没有开始，请选择当前时刻之前的开始时间"
 msgstr "선택한 시간대가 아직 시작되지 않았습니다. 지금보다 이른 시작 시간을 고르세요"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "所选记录没有可删除的图片"
 msgstr "선택한 기록에는 삭제할 이미지가 없습니다"
 
@@ -853,12 +853,12 @@ msgstr "선택한 기록에는 삭제할 이미지가 없습니다"
 msgid "打开 Timelens"
 msgstr "Timelens 열기"
 
-#: main.rs
+#: apps_ui.rs
 msgid "打开 {} · 显示 {} · {} 个窗口"
 msgid_plural "打开 {} · 显示 {} · {} 个窗口"
 msgstr[0] "열림 {} · 표시 {} · 창 {}개"
 
-#: main.rs
+#: apps_ui.rs
 msgid "打开 {} · 显示 {} · 后台 {}"
 msgstr "열림 {} · 표시 {} · 백그라운드 {}"
 
@@ -870,27 +870,27 @@ msgstr "창 열기 실패: {}"
 msgid "托盘锁不可用"
 msgstr "트레이 잠금 사용 불가"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "批量删除失败：{}"
 msgstr "일괄 삭제 실패: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "拍摄失败：{}"
 msgstr "촬영 실패: {}"
 
-#: main.rs
+#: labels.rs
 msgid "捕获失败"
 msgstr "캡처 실패"
 
-#: main.rs
+#: labels.rs
 msgid "损坏恢复时丢失"
 msgstr "손상 복구 중 유실"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "排除设置失败：{}"
 msgstr "제외 설정 실패: {}"
 
-#: main.rs
+#: ui_tick.rs
 msgid "握手失败：{}"
 msgstr "핸드셰이크 실패: {}"
 
@@ -914,7 +914,7 @@ msgstr "데이터 위치 설정 형식이 잘못되었습니다"
 msgid "数据位置设置过大"
 msgstr "데이터 위치 설정이 너무 큽니다"
 
-#: main.rs
+#: ui_tick.rs
 msgid "数据已变更，请重新选择快照"
 msgstr "데이터가 바뀌었습니다. 스냅샷을 다시 선택하세요"
 
@@ -930,7 +930,7 @@ msgstr "데이터베이스 참조 무결성 검사 실패"
 msgid "数据库版本与备份清单不一致"
 msgstr "데이터베이스 버전이 백업 목록과 다릅니다"
 
-#: main.rs
+#: collector_link.rs
 msgid "数据库状态写入失败：{}"
 msgstr "데이터베이스 상태 쓰기 실패: {}"
 
@@ -1018,7 +1018,7 @@ msgstr "원래 데이터베이스 구조를 읽을 수 없습니다"
 msgid "无法进入恢复：{}"
 msgstr "복구를 시작할 수 없습니다: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "无法选择位置：{}"
 msgstr "위치를 선택할 수 없습니다: {}"
 
@@ -1034,7 +1034,7 @@ msgstr "날짜는 오늘 이후면 안 됩니다"
 msgid "日期未知"
 msgstr "날짜 미상"
 
-#: main.rs timeline_ui.rs
+#: labels.rs timeline_ui.rs
 msgid "时间不可用"
 msgstr "시간 정보 없음"
 
@@ -1046,7 +1046,7 @@ msgstr "시간 미상"
 msgid "明天 {} 自动继续"
 msgstr "내일 {}에 자동 재개"
 
-#: main.rs
+#: apps_ui.rs
 msgid "明确缺口 {} 段"
 msgid_plural "明确缺口 {} 段"
 msgstr[0] "모니터링 공백 {}개"
@@ -1103,7 +1103,7 @@ msgstr "기록 일시 중지"
 msgid "更改开机自启动失败（{}），请确认 Timelens 安装完整后重试"
 msgstr "로그인 시 시작 변경 실패({}). Timelens가 제대로 설치되었는지 확인한 뒤 다시 시도하세요"
 
-#: main.rs
+#: apps_ui.rs
 msgid "更早"
 msgstr "이전"
 
@@ -1142,7 +1142,7 @@ msgstr "Timelens 시작 작업이 없습니다. 설치 버전을 사용하세요
 msgid "未找到 Timelens 采集器启动任务，请重新安装"
 msgstr "Timelens 수집기 시작 작업이 없습니다. 다시 설치하세요"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "未知原因"
 msgstr "원인 미상"
 
@@ -1154,7 +1154,7 @@ msgstr "미확인 복구 작업"
 msgid "未知操作"
 msgstr "미확인 작업"
 
-#: main.rs
+#: apps_ui.rs
 msgid "未观察 {}"
 msgstr "관찰 안 됨 {}"
 
@@ -1167,7 +1167,7 @@ msgid "校验通过 · 备份创建于 {} · {} 个文件 · {}。\n来源：{}"
 msgid_plural "校验通过 · 备份创建于 {} · {} 个文件 · {}。\n来源：{}"
 msgstr[0] "검증 통과 · 백업 생성 {} · 파일 {}개 · {}.\n원본: {}"
 
-#: collection_ui.rs main.rs
+#: collection_ui.rs labels.rs
 msgid "桌面空闲"
 msgstr "데스크톱 유휴"
 
@@ -1191,11 +1191,11 @@ msgstr "새 위치로 전환하는 중…"
 msgid "正在复制 {} / {}"
 msgstr "복사 중 {} / {}"
 
-#: main.rs
+#: ui_tick.rs
 msgid "正在安全暂停采集器…"
 msgstr "수집기를 안전하게 일시 중지하는 중…"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "正在打开…"
 msgstr "여는 중…"
 
@@ -1203,7 +1203,7 @@ msgstr "여는 중…"
 msgid "正在搜索最近一个月… 已查 {}/{} 天，找到 {} 段"
 msgstr "최근 한 달 검색 중… {}/{}일 확인, {}개 찾음"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "正在暂停采集器并轮换全部数据密钥…"
 msgstr "수집기를 멈추고 모든 데이터 키를 교체하는 중…"
 
@@ -1223,19 +1223,19 @@ msgstr "기록 중"
 msgid "正在读取启动设置…"
 msgstr "시작 설정을 읽는 중…"
 
-#: main.rs
+#: labels.rs
 msgid "永久"
 msgstr "영구"
 
-#: main.rs
+#: labels.rs
 msgid "永久保留"
 msgstr "영구 보관"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "没有拍摄：{}"
 msgstr "촬영 안 됨: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "没有缺失数据"
 msgstr "누락된 데이터 없음"
 
@@ -1251,15 +1251,15 @@ msgstr "활동 제외"
 msgid "清单与 ZIP 内容不一致"
 msgstr "목록과 ZIP 내용이 다릅니다"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "清理失败：{}"
 msgstr "정리 실패: {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "清理完成：快照 {} 项、活动 {} 项、输入 {} 项、释放 {}"
 msgstr "정리 완료: 스냅샷 {}개, 활동 {}개, 입력 {}개, {} 확보"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "清空失败：{}"
 msgstr "지우기 실패: {}"
 
@@ -1267,7 +1267,7 @@ msgstr "지우기 실패: {}"
 msgid "独立密码不能为空或超过 1024 字节"
 msgstr "암호는 비어 있거나 1024바이트를 넘으면 안 됩니다"
 
-#: main.rs
+#: apps_ui.rs
 msgid "现在"
 msgstr "지금"
 
@@ -1275,7 +1275,7 @@ msgstr "지금"
 msgid "用户关闭了数据恢复窗口；原件仍保留"
 msgstr "데이터 복구 창을 닫았습니다. 원본은 남아 있습니다"
 
-#: main.rs
+#: labels.rs
 msgid "用户已删除"
 msgstr "사용자가 삭제함"
 
@@ -1307,7 +1307,7 @@ msgstr "내일까지"
 msgid "睡眠"
 msgstr "절전"
 
-#: main.rs
+#: labels.rs
 msgid "睡眠/恢复"
 msgstr "절전/재개"
 
@@ -1319,15 +1319,15 @@ msgstr "디스크 루트 경로가 잘못되었습니다"
 msgid "空闲"
 msgstr "유휴"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "空间上限保存失败：{}"
 msgstr "용량 한도 저장 실패: {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "空间上限已改为 {}"
 msgstr "용량 한도를 {}(으)로 바꿨습니다"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "空间上限已改为 {}；清理活动 {} 项、输入 {} 项"
 msgstr "용량 한도를 {}(으)로 바꿨습니다. 활동 {}개, 입력 {}개 정리"
 
@@ -1359,7 +1359,7 @@ msgstr "관리자 확인을 기다리는 중…"
 msgid "系统托盘初始化失败"
 msgstr "시스템 트레이 초기화 실패"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "系统时间跳变"
 msgstr "시스템 시간 변경"
 
@@ -1371,7 +1371,7 @@ msgstr "시스템 정상 종료"
 msgid "结束时间需要晚于开始时间"
 msgstr "종료 시간은 시작 시간보다 늦어야 합니다"
 
-#: main.rs
+#: apps_ui.rs
 msgid "统计已导出到 {}"
 msgstr "통계 내보낸 위치: {}"
 
@@ -1379,7 +1379,7 @@ msgstr "통계 내보낸 위치: {}"
 msgid "继续记录"
 msgstr "기록 재개"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "缺失 · {}"
 msgstr "누락 · {}"
 
@@ -1396,7 +1396,7 @@ msgid "记录中断 {} 次"
 msgid_plural "记录中断 {} 次"
 msgstr[0] "기록 중단 {}회"
 
-#: history.rs main.rs
+#: history.rs labels.rs
 msgid "记录过多，部分丢失"
 msgstr "기록이 너무 많아 일부 유실"
 
@@ -1404,7 +1404,7 @@ msgstr "기록이 너무 많아 일부 유실"
 msgid "语言设置未能保存：{}"
 msgstr "언어 설정을 저장하지 못했습니다: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "请先在主界面选择一个应用"
 msgstr "먼저 기본 화면에서 앱을 하나 선택하세요"
 
@@ -1488,7 +1488,7 @@ msgstr "기록 읽기 실패: {}"
 msgid "读取各应用的时间失败：{}"
 msgstr "앱별 시간 읽기 실패: {}"
 
-#: main.rs
+#: ui_tick.rs
 msgid "读取应用统计失败：{}"
 msgstr "앱 통계 읽기 실패: {}"
 
@@ -1500,11 +1500,11 @@ msgstr "통계 읽기 실패: {}"
 msgid "读取规则失败：{}"
 msgstr "규칙 읽기 실패: {}"
 
-#: main.rs
+#: labels.rs
 msgid "超过保留期，已清理"
 msgstr "보관 기간이 지나 정리됨"
 
-#: main.rs
+#: labels.rs
 msgid "超过空间上限，已清理"
 msgstr "용량 한도를 넘어 정리됨"
 
@@ -1512,7 +1512,7 @@ msgstr "용량 한도를 넘어 정리됨"
 msgid "载入更早的记录"
 msgstr "이전 기록 불러오기"
 
-#: main.rs
+#: labels.rs
 msgid "输入计数溢出"
 msgstr "입력 횟수 넘침"
 
@@ -1521,7 +1521,7 @@ msgid "还剩 {} 分钟"
 msgid_plural "还剩 {} 分钟"
 msgstr[0] "{}분 남음"
 
-#: main.rs
+#: apps_ui.rs
 msgid "还没有可导出的记录"
 msgstr "아직 내보낼 기록이 없습니다"
 
@@ -1533,15 +1533,15 @@ msgstr "이 날은 첫 기록보다 이전입니다"
 msgid "这一天没有记录"
 msgstr "이 날은 기록이 없습니다"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "这个时段没有拍摄：{}"
 msgstr "이 슬롯은 촬영 안 됨: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "这段时间没有快照"
 msgstr "이 기간에는 스냅샷이 없습니다"
 
-#: main.rs
+#: labels.rs
 msgid "远程会话"
 msgstr "원격 세션"
 
@@ -1561,7 +1561,7 @@ msgstr "종료가 완료되지 않음: {}"
 msgid "退出（停止记录）…"
 msgstr "종료(기록 중지)…"
 
-#: main.rs
+#: timeline_ui.rs
 msgid "选中 {} · {} 个应用"
 msgid_plural "选中 {} · {} 个应用"
 msgstr[0] "선택 {} · 앱 {}개"
@@ -1598,7 +1598,7 @@ msgstr "수집기가 멈추지 못했습니다. 다시 시도하세요"
 msgid "采集器未运行"
 msgstr "수집기가 실행 중이 아닙니다"
 
-#: main.rs
+#: labels.rs
 msgid "采集器没有运行记录"
 msgstr "수집기 실행 기록 없음"
 
@@ -1606,15 +1606,15 @@ msgstr "수집기 실행 기록 없음"
 msgid "采集器目录不可用"
 msgstr "수집기 폴더 사용 불가"
 
-#: main.rs
+#: labels.rs
 msgid "采集器重启"
 msgstr "수집기 재시작"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "锁屏"
 msgstr "잠금"
 
-#: main.rs
+#: apps_ui.rs
 msgid "键盘 0 · 鼠标 0"
 msgstr "키보드 0 · 마우스 0"
 
@@ -1622,11 +1622,11 @@ msgstr "키보드 0 · 마우스 0"
 msgid "键盘 {} · 左键 {} · 中键 {} · 右键 {}"
 msgstr "키보드 {} · 왼쪽 {} · 가운데 {} · 오른쪽 {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "键盘 {} · 鼠标 {}"
 msgstr "키보드 {} · 마우스 {}"
 
-#: main.rs
+#: labels.rs
 msgid "隐私排除"
 msgstr "개인정보 제외"
 
@@ -1634,7 +1634,7 @@ msgstr "개인정보 제외"
 msgid "需要将数据结构从版本 {} 升级到 {}。这会重建快照与缺失记录的约束，保留全部记录。升级期间会锁定数据库，并建立临时加密安全副本；检查成功后删除副本，失败自动回滚。"
 msgstr "데이터 구조를 버전 {}에서 {}(으)로 업그레이드해야 합니다. 스냅샷과 누락 기록의 제약 조건을 다시 만들며 모든 기록은 그대로 둡니다. 업그레이드 중에는 데이터베이스를 잠그고 임시 암호화 안전 사본을 만듭니다. 검사를 통과하면 사본을 지우고, 실패하면 자동으로 되돌립니다."
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "预览失败：{}"
 msgstr "미리 보기 실패: {}"
 
@@ -1642,7 +1642,7 @@ msgstr "미리 보기 실패: {}"
 msgid "，其中 {} 没有聚焦记录"
 msgstr ", 그중 {}은(는) 포커스 없음"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "；旧加密数据稍后清理：{}"
 msgstr ". 이전 암호화 데이터는 나중에 정리합니다: {}"
 
@@ -1666,7 +1666,7 @@ msgstr "'{}'의 이번 기록을 삭제했습니다"
 msgid "这段时间没有可删除的记录"
 msgstr "이 시간대에는 삭제할 기록이 없습니다"
 
-#: main.rs
+#: apps_ui.rs
 msgid "另有 {} 个打开不到 {} 秒的应用未显示"
 msgid_plural "另有 {} 个打开不到 {} 秒的应用未显示"
 msgstr[0] "그 밖에 앱 {}개(열린 시간 {}초 미만)는 표시하지 않습니다"

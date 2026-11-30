@@ -99,8 +99,7 @@ fn rerender_shown(
 /// How often the application totals are gathered while their list is on screen:
 /// often while the range runs with the clock, rarely otherwise.
 pub(crate) const LIVE_REFRESH: Duration = Duration::from_secs(2);
-
-pub(crate) const SETTLED_REFRESH: Duration = Duration::from_secs(30);
+const SETTLED_REFRESH: Duration = Duration::from_secs(30);
 
 /// The scope the statistics page asks for.
 pub(crate) fn apps_scope(window: &AppWindow, state: &UiState) -> AppsScope {
@@ -184,11 +183,7 @@ pub(crate) fn request_apps(
 
 /// The range a scope covers now; all records start with the first one, and
 /// with none recorded yet there is no range.
-pub(crate) fn stats_range(
-    storage: &Storage,
-    scope: AppsScope,
-    now: i64,
-) -> Result<Option<(i64, i64)>> {
+fn stats_range(storage: &Storage, scope: AppsScope, now: i64) -> Result<Option<(i64, i64)>> {
     Ok(match scope {
         AppsScope::All => storage
             .earliest_activity_utc_ms()?
@@ -226,7 +221,7 @@ pub(crate) fn poll_apps(window: &AppWindow, ui_state: &Rc<RefCell<UiState>>) -> 
 }
 
 /// The application totals: everything recorded, or the chosen range.
-pub(crate) fn render_apps(
+fn render_apps(
     window: &AppWindow,
     ui_state: &Rc<RefCell<UiState>>,
     snapshot: &TimelineSnapshot,
@@ -338,11 +333,11 @@ pub(crate) fn render_apps(
 }
 
 /// Windows shown before the list is expanded.
-pub(crate) const WINDOWS_SHOWN: usize = 8;
+const WINDOWS_SHOWN: usize = 8;
 
 /// Show one application's totals; its activity bar spans `range_start` to the
 /// end of the snapshot.
-pub(crate) fn render_application(
+fn render_application(
     window: &AppWindow,
     application: Option<&TimelineApplication>,
     snapshot: &TimelineSnapshot,
@@ -468,7 +463,7 @@ pub(crate) fn render_application(
 }
 
 /// How much of the chosen range was observed, and the stretches it is missing.
-pub(crate) fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
+fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
     let Some((range_ms, covered_ms, gaps)) = coverage else {
         window.set_apps_coverage("".into());
         window.set_apps_gaps(ModelRc::default());
