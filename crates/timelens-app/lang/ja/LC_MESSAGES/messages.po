@@ -1887,3 +1887,19 @@ msgstr "バックアップファイルの検証に失敗しました"
 #: storage_errors.rs
 msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "切り替えは未完了で、元のデータを使い続けます。検証済みのコピーの場所: {}。{}"
+
+#: storage_errors.rs
+msgid "没有权限写入数据位置记录。"
+msgstr "データの場所の記録を書き込む権限がありません。"
+
+#: storage_errors.rs
+msgid "数据位置记录正被其他程序占用。"
+msgstr "データの場所の記録を別のプログラムが使用しています。"
+
+#: storage_errors.rs
+msgid "磁盘空间不足。"
+msgstr "ディスクの空き容量が足りません。"
+
+#: storage_errors.rs
+msgid "无法更新数据位置记录。"
+msgstr "データの場所の記録を更新できませんでした。"

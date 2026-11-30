@@ -21,7 +21,7 @@ pub use categories::{
 };
 pub use portable::{BackupInfo, BackupOptions, ExportFormat, PreparedRestore};
 pub use recovery::RecoveryReport;
-pub use refusal::{Refusal, set_refusal_text};
+pub use refusal::{Refusal, SwitchFailure, set_refusal_text};
 pub use relocation::RelocationStep;
 pub use timeline_series::TimelineSeries;
 pub use views::{

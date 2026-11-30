@@ -1916,3 +1916,19 @@ msgstr "Backup file verification failed"
 #: storage_errors.rs
 msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "Switch incomplete; the original data stays in use. The verified copy is at {}. {}"
+
+#: storage_errors.rs
+msgid "没有权限写入数据位置记录。"
+msgstr "Windows denied writing the data location record."
+
+#: storage_errors.rs
+msgid "数据位置记录正被其他程序占用。"
+msgstr "Another program is using the data location record."
+
+#: storage_errors.rs
+msgid "磁盘空间不足。"
+msgstr "The disk is full."
+
+#: storage_errors.rs
+msgid "无法更新数据位置记录。"
+msgstr "Couldn't update the data location record."

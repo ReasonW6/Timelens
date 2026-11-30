@@ -1887,3 +1887,19 @@ msgstr "備份檔案驗證失敗"
 #: storage_errors.rs
 msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "切換未完成，原資料仍在使用；已驗證的副本位於 {}。{}"
+
+#: storage_errors.rs
+msgid "没有权限写入数据位置记录。"
+msgstr "沒有權限寫入資料位置記錄。"
+
+#: storage_errors.rs
+msgid "数据位置记录正被其他程序占用。"
+msgstr "資料位置記錄正被其他程式佔用。"
+
+#: storage_errors.rs
+msgid "磁盘空间不足。"
+msgstr "磁碟空間不足。"
+
+#: storage_errors.rs
+msgid "无法更新数据位置记录。"
+msgstr "無法更新資料位置記錄。"

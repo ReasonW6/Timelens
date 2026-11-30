@@ -8,7 +8,8 @@
 //! split today; check the variant before treating a refusal as retryable.
 //!
 //! Storage names the reason; the interface words it in the current language
-//! through [`set_refusal_text`]. Without a translator, a refusal reads in English.
+//! through [`set_refusal_text`]. Without a translator (storage's own tests and
+//! examples), a refusal reads as its variant, so the wording lives in one place.
 
 use std::{fmt, path::PathBuf, sync::OnceLock};
 
@@ -127,8 +128,45 @@ pub enum Refusal {
     /// use. The verified copy remains at `verified_copy`.
     SwitchIncomplete {
         verified_copy: PathBuf,
-        cause: String,
+        cause: SwitchFailure,
     },
+}
+
+/// Why the data-location record could not be switched to the moved dataset,
+/// in categories the interface can word in every language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchFailure {
+    /// Windows denied writing the record in the control directory.
+    AccessDenied,
+    /// Another program had the record open.
+    InUse,
+    /// The disk holding the control directory is full.
+    DiskFull,
+    /// Anything else.
+    Other,
+}
+
+impl SwitchFailure {
+    /// The category of a failed write of the data-location record.
+    pub fn of(error: &crate::StorageError) -> Self {
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_DISK_FULL,
+        // ERROR_HANDLE_DISK_FULL.
+        const SHARING: i32 = 32;
+        const LOCK: i32 = 33;
+        const DISK_FULL: i32 = 112;
+        const HANDLE_DISK_FULL: i32 = 39;
+        let crate::StorageError::Io(error) = error else {
+            return Self::Other;
+        };
+        match (error.kind(), error.raw_os_error()) {
+            (std::io::ErrorKind::PermissionDenied, _) => Self::AccessDenied,
+            (_, Some(SHARING | LOCK)) => Self::InUse,
+            (std::io::ErrorKind::StorageFull, _) | (_, Some(DISK_FULL | HANDLE_DISK_FULL)) => {
+                Self::DiskFull
+            }
+            _ => Self::Other,
+        }
+    }
 }
 
 static TRANSLATOR: OnceLock<fn(&Refusal) -> String> = OnceLock::new();
@@ -138,97 +176,11 @@ pub fn set_refusal_text(translate: fn(&Refusal) -> String) {
     let _ = TRANSLATOR.set(translate);
 }
 
-impl Refusal {
-    /// The refusal in English, as it reads without a translator.
-    pub fn english(&self) -> String {
-        let text = match self {
-            Self::DistinctApplicationsRequired => "Choose two different apps",
-            Self::CategoryNameUnavailable => "This category cannot take that name",
-            Self::FolderRequired => "Enter a folder",
-            Self::CategoryNameInvalid => "The category name is empty or too long",
-            Self::Quarantined => {
-                "Damaged data detected; writing has stopped. Open recovery, keep the original, then recover to a new folder."
-            }
-            Self::DatabaseIntegrityFailed => "Database integrity check failed",
-            Self::DatabaseReferencesFailed => "Database referential integrity check failed",
-            Self::BackupSchemaVersionInvalid => "Invalid backup database version",
-            Self::BackupSchemaUnknown => "The backup has an unknown or modified database schema",
-            Self::BackupPasswordInvalid => "The password can't be empty or longer than 1024 bytes",
-            Self::DestinationFileExists => "The file already exists; choose a new name",
-            Self::BackupPathInvalid => "The backup path is invalid",
-            Self::ArchiveTooManyFiles => "The ZIP has too many files",
-            Self::ArchiveUnexpectedPath => "The ZIP has duplicate, out-of-bounds or unknown paths",
-            Self::ArchiveSizeOverflow => "The ZIP size overflows",
-            Self::ArchiveTooLarge => "The ZIP unpacks to more than the limit",
-            Self::BackupManifestUnreadable => "Invalid backup manifest, or the password is wrong",
-            Self::BackupFormatIncompatible => "Incompatible backup format version",
-            Self::BackupManifestMismatch => "The manifest doesn't match the ZIP contents",
-            Self::BackupSchemaMismatch => "The database version doesn't match the backup manifest",
-            Self::BackupImageCountMismatch => "Image count doesn't match the database",
-            Self::SnapshotPixelsTooLarge => "Snapshot pixels exceed the size limit",
-            Self::SnapshotPixelsCorrupt => "Snapshot pixel verification failed",
-            Self::ImageHashInvalid => "Invalid image hash",
-            Self::ReplaceNeedsConfirmation => {
-                "Replacing a dataset that has data needs confirmation; you can export a safety backup first"
-            }
-            Self::RestoreCopyIncomplete => "The restored snapshot containers are incomplete",
-            Self::BackupFileTooLarge => "A backup file exceeds the size limit",
-            Self::BackupFileExpandsTooFar => "A backup file unpacks to more than the limit",
-            Self::BackupFileMissing => "The backup is missing a required file",
-            Self::BackupFileCorrupt => "Backup file verification failed",
-            Self::RecoveryDirectoryOverlaps => {
-                "The recovery folder must be separate from the original data folder"
-            }
-            Self::RecoveryDirectoryNotEmpty => "Choose a new, empty recovery folder",
-            Self::RecoveryDirectoryInvalid => "Invalid recovery folder",
-            Self::SourceSchemaUnreadable => "Cannot read the original database schema",
-            Self::RecoveryUnknownTable => "Recovery references include an unknown table",
-            Self::RecoveryReferenceNotFound => "Cannot locate the damaged reference records",
-            Self::RecoveryReferenceUnrepairable => "Recovery references cannot be repaired",
-            Self::SnapshotRecordInvalid => "Invalid snapshot record",
-            Self::SnapshotHashInvalid => "Invalid snapshot hash",
-            Self::SnapshotPixelsUnverifiable => "Snapshot pixels cannot be verified",
-            Self::DestinationNotAbsolute => "Choose an absolute path on a local fixed disk",
-            Self::DestinationParentUnavailable => "Target parent folder unavailable",
-            Self::DestinationThroughLink => {
-                "The data location can't go through symbolic links, junctions or cloud placeholder folders"
-            }
-            Self::DestinationNotDirectory => "The data location must be a folder",
-            Self::DestinationOnNetwork => "Network data folders are not supported",
-            Self::DestinationRootInvalid => "Invalid disk root path",
-            Self::DestinationNotFixedDisk => "The data folder must be on a local fixed disk",
-            Self::DestinationInCloudFolder => "The data folder can't be in a cloud-synced folder",
-            Self::DestinationInCloudRoot => "The target is inside a registered cloud sync root",
-            Self::DestinationUnresolvable => "The data path cannot be normalized",
-            Self::DestinationOverlaps => {
-                "The old and new data folders can't be the same or contain each other"
-            }
-            Self::DestinationNotEmpty => {
-                "The target folder must be empty; V1 doesn't merge datasets"
-            }
-            Self::DestinationNotWritable => {
-                "Cannot create a folder here. Choose a location you can write to, or create an empty folder first and then move"
-            }
-            Self::DatasetSnapshotPathInvalid => "Invalid dataset snapshot path",
-            Self::SwitchIncomplete {
-                verified_copy,
-                cause,
-            } => {
-                return format!(
-                    "Switch incomplete; the original data stays in use. The verified copy is at {}. {cause}",
-                    verified_copy.display()
-                );
-            }
-        };
-        text.to_owned()
-    }
-}
-
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match TRANSLATOR.get() {
             Some(translate) => f.write_str(&translate(self)),
-            None => f.write_str(&self.english()),
+            None => write!(f, "{self:?}"),
         }
     }
 }

@@ -250,7 +250,7 @@ impl Storage {
         if let Err(error) = publish(destination) {
             return Err(StorageError::Refused(Refusal::SwitchIncomplete {
                 verified_copy: destination.to_path_buf(),
-                cause: error.to_string(),
+                cause: SwitchFailure::of(&error),
             }));
         }
         let old = std::mem::replace(self, replacement);
