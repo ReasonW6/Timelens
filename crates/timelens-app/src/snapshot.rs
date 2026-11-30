@@ -40,9 +40,9 @@ use windows::{
             },
             Gdi::{
                 BI_RGB, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-                HGDIOBJ, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
-                ReleaseDC, SRCCOPY, SelectObject,
+                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
+                GetDIBits, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+                MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::FileSystem::GetDiskFreeSpaceExW,
@@ -1074,7 +1074,11 @@ fn overlay_cursor(image: &mut RgbaImage, desktop_rect: &RECT) -> Result<()> {
     // SAFETY: `dc` and `bitmap` are live; the previous object is selected back below.
     let old = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
     let byte_count = width as usize * height as usize * 4;
-    // SAFETY: The successful CreateDIBSection made `bits` point at `width * height` 32-bit pixels, which stay allocated until the bitmap is deleted below.
+    // SAFETY: CreateDIBSection succeeded, so `bits` points at the DIB's pixels, owned
+    // by `bitmap` until it is deleted below. At 32 bits per pixel every row is
+    // already DWORD-aligned, so the top-down DIB is exactly `width * height * 4`
+    // bytes with no row padding. Nothing has drawn into it yet, and this slice is
+    // last used before DrawIconEx writes the same memory through `dc`.
     let dib = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, byte_count) };
     for (source, destination) in image.as_raw().chunks_exact(4).zip(dib.chunks_exact_mut(4)) {
         destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
@@ -1097,11 +1101,18 @@ fn overlay_cursor(image: &mut RgbaImage, desktop_rect: &RECT) -> Result<()> {
         let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmColor.0)) };
     }
     if draw_result.is_ok() {
+        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have
+        // batched, so the DIB's memory holds the cursor before it is read below.
+        let _ = unsafe { GdiFlush() };
+        // SAFETY: The same `byte_count` bytes as above, still owned by `bitmap`, which
+        // is deleted only after this read. GDI has finished writing (flushed above),
+        // and no mutable reference to the memory is alive any more.
+        let dib = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_count) };
         for (source, destination) in dib.chunks_exact(4).zip(image.as_mut().chunks_exact_mut(4)) {
             destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
         }
     }
-    // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once; `dib` is not used afterwards.
+    // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once; no slice over the DIB outlives this point.
     unsafe {
         SelectObject(dc, old);
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
