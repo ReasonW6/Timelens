@@ -1,0 +1,466 @@
+//! The collection loop: observe windows and input, turn them into events, and queue
+//! them in the spool for the delivery worker.
+
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use timelens_ipc::{
+    COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, COLLECTOR_STOP_REQUEST_FILE,
+    CollectorEvent, MonitoringGap, MonitoringGapReason, SingleInstanceGuard,
+    TrayTransition as ProtocolTrayTransition, TrayTransitionKind as ProtocolTrayTransitionKind,
+    WindowTransition as ProtocolWindowTransition,
+    WindowTransitionKind as ProtocolWindowTransitionKind, collector_event, new_collector_run_id,
+};
+use timelens_observer::{InputMonitor, TrayPresence, WinEventMonitor, WindowObservation};
+
+use crate::{
+    CORE_NAMES, CurrentSnapshot, DeliveryFaults, InputAggregator, LocalTimeFacts, MINUTE_MS,
+    RECONCILE_INTERVAL, RESET_POLL_INTERVAL, RESET_REQUEST_TIMEOUT, acknowledge_collector_reset,
+    collection, continue_run_clock, delivery_fault_pending, event_wait, input_identity, live,
+    local_time_facts, observer_tray_seed, protocol_window, publish_collection, queue_events,
+    queue_restart_snapshot, repair_delivery_fault, save_tray_state, spawn_delivery_worker,
+    spool::PendingSpool, unix_time_ms, window_identities,
+};
+
+/// How long a stopping collector waits for the core to take what is still spooled.
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Which open windows and tray applications a new run starts from, should queuing
+/// overflow the spool.
+#[derive(Clone, Copy)]
+enum Snapshot {
+    /// What collection currently shows.
+    Current,
+    /// Nothing: the run is ending, or it has not observed anything yet.
+    Empty,
+}
+
+/// Everything the collection loop keeps between steps. Each step of a pass is one
+/// method; [`CollectorLoop::run`] only puts them in order.
+pub(crate) struct CollectorLoop {
+    data_directory: PathBuf,
+    reset_request_path: PathBuf,
+    reset_paused_path: PathBuf,
+    observer: timelens_observer::WindowObserver,
+    monitor: WinEventMonitor,
+    input_monitor: InputMonitor,
+    spool: Arc<Mutex<PendingSpool>>,
+    delivery_wake: mpsc::Sender<()>,
+    delivery_faults: DeliveryFaults,
+    live: live::LivePreview,
+    collector_run_id: Vec<u8>,
+    next_sequence: u64,
+    /// What the observer last reported, before the collection policy applies.
+    raw: Arc<Vec<WindowObservation>>,
+    raw_tray: Arc<Vec<TrayPresence>>,
+    /// The latest time this run has reported; its timestamps never go backwards.
+    last_now: i64,
+    filter: collection::Filter,
+    input: InputAggregator,
+    identities: input_identity::InputIdentities,
+    last_reconcile: timelens_observer::PollInterval,
+}
+
+impl CollectorLoop {
+    /// Opens the observers and the spool, starts delivery, and queues the windows
+    /// and tray applications open at start.
+    pub(crate) fn start(pipe_name: &str, data_directory: PathBuf) -> Result<Self> {
+        let mut observer = timelens_observer::WindowObserver::new()?;
+        let monitor = WinEventMonitor::new()?;
+        let input_monitor = InputMonitor::new()?;
+        let reset_request_path = data_directory.join(COLLECTOR_RESET_REQUEST_FILE);
+        let reset_paused_path = data_directory.join(COLLECTOR_RESET_PAUSED_FILE);
+        if reset_paused_path.exists() && !reset_request_path.exists() {
+            fs::remove_file(&reset_paused_path)?;
+        }
+        let pending = PendingSpool::open_or_quarantine(&data_directory)?;
+        // Same fallback as `Filter`: an unreadable policy collects nothing rather than
+        // stopping the collector.
+        let policy = timelens_ipc::privacy::Policy::load(&data_directory).unwrap_or_else(|error| {
+            eprintln!("collection policy is unreadable; collection stays paused: {error:#}");
+            timelens_ipc::privacy::Policy {
+                paused: true,
+                ..Default::default()
+            }
+        });
+        let saved_tray = pending.load_tray_state().unwrap_or_else(|error| {
+            eprintln!("collector tray restart state is unreadable; starting without it: {error:#}");
+            Vec::new()
+        });
+        let seeds = saved_tray
+            .into_iter()
+            .filter(|t| !policy.paused && !policy.activity.contains(&t.application_identity))
+            .filter_map(|transition| {
+                observer_tray_seed(transition)
+                    .inspect_err(|error| eprintln!("skipping a saved tray application: {error:#}"))
+                    .ok()
+            });
+        observer.seed_tray_presence(seeds);
+        let spool = Arc::new(Mutex::new(pending));
+        let (delivery_wake, delivery_faults) = spawn_delivery_worker(
+            pipe_name.to_owned(),
+            spool.clone(),
+            reset_request_path.clone(),
+            reset_paused_path.clone(),
+        );
+        let live = live::LivePreview::spawn(pipe_name.to_owned(), CORE_NAMES);
+        let collector_run_id = new_collector_run_id()?;
+        let raw = observer.reconcile_transitions()?.current;
+        let raw_tray = observer.current_tray_presence();
+        let (now, mono) = observer.timestamp();
+        let filter = collection::Filter::new(&data_directory, now, mono);
+        let identities = window_identities(&raw);
+        let mut collector = Self {
+            data_directory,
+            reset_request_path,
+            reset_paused_path,
+            observer,
+            monitor,
+            input_monitor,
+            spool,
+            delivery_wake,
+            delivery_faults,
+            live,
+            collector_run_id,
+            next_sequence: 1,
+            raw,
+            raw_tray,
+            last_now: now,
+            filter,
+            input: InputAggregator::default(),
+            identities,
+            last_reconcile: timelens_observer::PollInterval::new(RECONCILE_INTERVAL),
+        };
+        collector.publish(now, mono)?;
+        Ok(collector)
+    }
+
+    /// Collects until the core asks the collector to stop.
+    pub(crate) fn run(mut self) -> Result<()> {
+        loop {
+            self.repair_delivery()?;
+            if self.take_stop_request()? {
+                return self.stop();
+            }
+            if self.reset_request_path.exists() {
+                self.pause_for_reset()?;
+                continue;
+            }
+            let (observed_now, mono) = self.wait_and_observe()?;
+            let now = self.follow_clock(observed_now, mono)?;
+            self.last_now = now;
+            self.publish(now, mono)?;
+            self.count_input(now, mono)?;
+        }
+    }
+
+    /// Repairs a fault the delivery worker reported, starting a new run if the
+    /// current one was abandoned.
+    fn repair_delivery(&mut self) -> Result<()> {
+        if !delivery_fault_pending(&self.delivery_faults) {
+            return Ok(());
+        }
+        if repair_delivery_fault(&self.spool, &self.delivery_faults, &self.collector_run_id)? {
+            // The core closes the abandoned run and records the missing span as a
+            // collector-restart gap when the new run's first batch arrives.
+            let (now, mono) = self.observer.timestamp();
+            self.last_now = now;
+            queue_restart_snapshot(
+                &self.spool,
+                &mut self.collector_run_id,
+                &mut self.next_sequence,
+                None,
+                now,
+                mono,
+                CurrentSnapshot {
+                    windows: &self.filter.windows,
+                    tray: &self.filter.tray,
+                },
+            )?;
+        }
+        let _ = self.delivery_wake.send(());
+        Ok(())
+    }
+
+    /// Whether the core asked the collector to stop; the request is consumed.
+    fn take_stop_request(&self) -> Result<bool> {
+        let stop = self.data_directory.join(COLLECTOR_STOP_REQUEST_FILE);
+        if !stop.is_file() {
+            return Ok(false);
+        }
+        fs::remove_file(stop)?;
+        Ok(true)
+    }
+
+    /// Ends the run: counts the last input, closes every open window and tray
+    /// application, then gives delivery a moment to empty the spool.
+    fn stop(mut self) -> Result<()> {
+        self.drain_input()?;
+        // Nothing after this point is counted, so release the input hooks now.
+        drop(self.input_monitor);
+        let (now, mono) = self.observer.timestamp();
+        // The final batch still belongs to this run, so it must not go backwards.
+        let now = now.max(self.last_now);
+        let mut events = self.input.take_completed(
+            now,
+            mono,
+            LocalTimeFacts {
+                minute_started_at_utc_ms: i64::MAX,
+                ..local_time_facts(now)?
+            },
+        );
+        events.extend(self.filter.windows.iter().map(|w| CollectorEvent {
+            observed_at_utc_ms: now,
+            monotonic_ms: mono,
+            body: Some(collector_event::Body::WindowTransition(
+                ProtocolWindowTransition {
+                    kind: ProtocolWindowTransitionKind::Closed as i32,
+                    window: Some(protocol_window(w)),
+                },
+            )),
+        }));
+        events.extend(self.filter.tray.iter().map(|p| CollectorEvent {
+            observed_at_utc_ms: now,
+            monotonic_ms: mono,
+            body: Some(collector_event::Body::TrayTransition(
+                ProtocolTrayTransition {
+                    kind: ProtocolTrayTransitionKind::Ended as i32,
+                    application_identity: p.application_identity.clone(),
+                    process_id: p.process_id,
+                    process_started_at_100ns: p.process_started_at_100ns,
+                },
+            )),
+        }));
+        events.push(system_interval("system_end", now, mono)?);
+        queue_events(
+            &self.spool,
+            &self.delivery_wake,
+            &mut self.collector_run_id,
+            &mut self.next_sequence,
+            &events,
+            CurrentSnapshot {
+                windows: &[],
+                tray: &[],
+            },
+        )?;
+        save_tray_state(&self.spool, &[])?;
+        let stopping = Instant::now();
+        while stopping.elapsed() < STOP_DRAIN_TIMEOUT && !lock(&self.spool)?.is_empty() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Holds still while the core clears data, then starts over with a new spool key
+    /// and a new run from what is open now.
+    fn pause_for_reset(&mut self) -> Result<()> {
+        acknowledge_collector_reset(&self.reset_paused_path)?;
+        let start = Instant::now();
+        while self.reset_request_path.exists() {
+            self.monitor.wait_for_change(RESET_POLL_INTERVAL);
+            let _ = self.input_monitor.drain();
+            // A core that went away mid-reset can no longer withdraw its request.
+            if start.elapsed() >= RESET_REQUEST_TIMEOUT
+                && let Ok(_absent_core) = SingleInstanceGuard::acquire_core()
+            {
+                fs::remove_file(&self.reset_request_path)?;
+                break;
+            }
+        }
+        lock(&self.spool)?.rotate_key()?;
+        self.start_run()?;
+        self.input = InputAggregator::default();
+        self.raw = self.observer.reconcile_transitions()?.current;
+        self.raw_tray = self.observer.current_tray_presence();
+        self.identities = window_identities(&self.raw);
+        let (now, mono) = self.observer.timestamp();
+        self.last_now = now;
+        self.filter = collection::Filter::new(&self.data_directory, now, mono);
+        self.publish(now, mono)?;
+        fs::remove_file(&self.reset_paused_path)?;
+        self.last_reconcile.mark(Instant::now());
+        Ok(())
+    }
+
+    /// Waits for window events, the next minute, a due reconcile or the live
+    /// preview's next frame, then updates what the observer shows. Returns the
+    /// observer's time afterwards.
+    fn wait_and_observe(&mut self) -> Result<(i64, u64)> {
+        let now = unix_time_ms();
+        let until_minute =
+            Duration::from_millis((MINUTE_MS - now.rem_euclid(MINUTE_MS)).max(1) as u64);
+        let waiting_at = Instant::now();
+        let tick = if self.live.wanted() {
+            live::WAKE_INTERVAL
+        } else {
+            Duration::from_secs(1)
+        };
+        let deadline = waiting_at
+            + until_minute
+                .min(self.last_reconcile.remaining(waiting_at))
+                .min(tick);
+        let monitor = &self.monitor;
+        let changes = event_wait::until(deadline, |remaining| monitor.wait_for_events(remaining));
+        self.filter.refresh(&self.data_directory);
+        if changes.reconcile || self.last_reconcile.is_due(Instant::now()) {
+            self.raw = self.observer.reconcile_transitions()?.current;
+            self.raw_tray = self.observer.current_tray_presence();
+            self.identities.reconcile(&self.raw);
+            self.last_reconcile.mark(Instant::now());
+        } else if !changes.events.is_empty() {
+            let result = self.observer.apply_window_events(changes)?;
+            self.identities.apply_transitions(&result.transitions);
+            self.raw = result.current;
+            self.raw_tray = self.observer.current_tray_presence();
+        }
+        Ok(self.observer.timestamp())
+    }
+
+    /// The time this pass reports at. A clock that moved back too far starts a new
+    /// run, since the core rejects a run whose timestamps go backwards.
+    fn follow_clock(&mut self, observed_now: i64, mono: u64) -> Result<i64> {
+        if let Some(now) = continue_run_clock(self.last_now, observed_now) {
+            return Ok(now);
+        }
+        eprintln!(
+            "system clock moved back {} ms; starting a new collector run",
+            self.last_now - observed_now
+        );
+        // Input counted so far is sealed into the old run first, at the last time
+        // that run reported.
+        let last_now = self.last_now;
+        self.drain_input()?;
+        let mut sealed = self.input.take_completed(
+            last_now,
+            mono,
+            LocalTimeFacts {
+                minute_started_at_utc_ms: i64::MAX,
+                ..local_time_facts(last_now)?
+            },
+        );
+        // End the old run where it last observed, even with no input pending,
+        // so the core does not count the rest of that run as unobserved.
+        sealed.push(self.filter.current_system_interval(
+            last_now,
+            mono,
+            local_time_facts(last_now)?.timezone_offset_minutes,
+        ));
+        self.queue(&sealed, Snapshot::Current)?;
+        self.input = InputAggregator::default();
+        self.start_run()?;
+        self.filter = collection::Filter::new(&self.data_directory, observed_now, mono);
+        self.queue(
+            &[system_interval("clock_discontinuity", observed_now, mono)?],
+            Snapshot::Empty,
+        )?;
+        Ok(observed_now)
+    }
+
+    /// Counts the input since the last pass, queues the minutes that ended and any
+    /// overflow gap, and feeds the live preview.
+    fn count_input(&mut self, now: i64, mono: u64) -> Result<()> {
+        let local = local_time_facts(now)?;
+        self.drain_input()?;
+        self.identities.settled();
+        if self.input.take_new_overflow() {
+            let gap = CollectorEvent {
+                observed_at_utc_ms: now,
+                monotonic_ms: mono,
+                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                    started_at_utc_ms: local.minute_started_at_utc_ms,
+                    reason: MonitoringGapReason::InputOverflow as i32,
+                })),
+            };
+            self.queue(&[gap], Snapshot::Current)?;
+        }
+        let completed = self.input.take_completed(now, mono, local);
+        if self.live.due() {
+            self.live.offer(self.input.live(local, self.live.keys()));
+        }
+        if !completed.is_empty() {
+            self.queue(&completed, Snapshot::Current)?;
+            self.identities = window_identities(&self.raw);
+        }
+        Ok(())
+    }
+
+    /// Adds the input counted since the last drain, under the current policy.
+    fn drain_input(&mut self) -> Result<()> {
+        self.input.add_private(
+            self.input_monitor.drain(),
+            &self.identities,
+            &self.filter.policy,
+            self.filter.blocked,
+        )
+    }
+
+    /// Queues the window and tray changes the current policy allows.
+    fn publish(&mut self, now: i64, mono: u64) -> Result<()> {
+        publish_collection(
+            &self.spool,
+            &self.delivery_wake,
+            &mut self.collector_run_id,
+            &mut self.next_sequence,
+            &mut self.filter,
+            &self.raw,
+            &self.raw_tray,
+            now,
+            mono,
+        )
+    }
+
+    fn queue(&mut self, events: &[CollectorEvent], snapshot: Snapshot) -> Result<()> {
+        let current = match snapshot {
+            Snapshot::Current => CurrentSnapshot {
+                windows: &self.filter.windows,
+                tray: &self.filter.tray,
+            },
+            Snapshot::Empty => CurrentSnapshot {
+                windows: &[],
+                tray: &[],
+            },
+        };
+        queue_events(
+            &self.spool,
+            &self.delivery_wake,
+            &mut self.collector_run_id,
+            &mut self.next_sequence,
+            events,
+            current,
+        )
+    }
+
+    fn start_run(&mut self) -> Result<()> {
+        self.collector_run_id = new_collector_run_id()?;
+        self.next_sequence = 1;
+        Ok(())
+    }
+}
+
+fn lock(spool: &Mutex<PendingSpool>) -> Result<std::sync::MutexGuard<'_, PendingSpool>> {
+    spool
+        .lock()
+        .map_err(|_| anyhow::anyhow!("spool lock poisoned"))
+}
+
+/// A zero-length system interval of `kind` at `now`.
+fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
+    Ok(CollectorEvent {
+        observed_at_utc_ms: now,
+        monotonic_ms: mono,
+        body: Some(collector_event::Body::SystemInterval(
+            timelens_ipc::SystemInterval {
+                kind: kind.into(),
+                started_utc_ms: now,
+                duration_ms: 0,
+                timezone_offset_minutes: local_time_facts(now)?.timezone_offset_minutes,
+            },
+        )),
+    })
+}

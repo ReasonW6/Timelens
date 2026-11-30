@@ -45,7 +45,7 @@ cargo test --workspace --release -- --test-threads=2
 
 进程模型（见 `docs/adr/0001`、`0002`、`0004`）：
 
-- **`timelens-app`（`Timelens.exe`，普通权限）**：托盘 + Slint UI + 唯一的 SQLite 写入者。`main.rs` 中 `Storage` 被包在 `Arc<Mutex<_>>` 里，由 UI 线程、命名管道服务线程（接收采集器批次并 `ingest_event_batch`）、快照调度线程和每分钟一次的维护线程（完整性检查 + 保留期清理）共享。耗时查询放到后台线程，经 `mpsc` 回到 UI 线程；窗口隐藏时通过 `ui_refresh.rs` 推迟刷新。
+- **`timelens-app`（`Timelens.exe`，普通权限）**：托盘 + Slint UI + 唯一的 SQLite 写入者。`main.rs` 中 `Storage` 被包在 `Arc<Mutex<_>>` 里，由 UI 线程、命名管道服务线程（`collector_link.rs`，接收采集器批次并 `ingest_event_batch`）、快照调度线程和每分钟一次的维护线程（完整性检查 + 保留期清理）共享。耗时查询放到后台线程，经 `mpsc` 回到 UI 线程；窗口隐藏时通过 `ui_refresh.rs` 推迟刷新。
 - **`timelens-collector`（`Timelens.Collector.exe`，提权登录任务）**：窄职责，**不得链接数据库、UI 或网络**。通过 `timelens-observer` 观察窗口与输入，把未确认的数据存在 32 MiB 带校验的环形 spool（`spool.rs`），溢出时保留最新数据并生成显式 Monitoring gap。`live.rs` 发送统计页的实时输入预览（票据 20），直接发给核心、不进 spool。
 - **控制目录 `%LOCALAPPDATA%\Timelens`**（`local_config.rs`）：放在加密数据集之外，存数据位置指针 `data-location.txt`，以及界面语言、界面缩放、暂停截止时间、主题等需要在恢复窗口或数据集不可用时也能读到的设置；诊断日志 `timelens.log`、`collector.log`（各 ≤1 MiB，只记错误信息）也在这里。新增此类设置时沿用这个模式，不要写进数据库。
 
@@ -55,7 +55,7 @@ cargo test --workspace --release -- --test-threads=2
 - `timelens-observer`：不读取窗口标题的窗口分类、应用身份解析、虚拟桌面查询和输入计数。
 - `timelens-storage`：DPAPI 封装数据密钥 + SQLCipher + WAL。迁移是 `lib.rs` 中按版本递增的 `MIGRATIONS` 数组（部分 SQL 通过 `include_str!` 引入 `*-schema.sql`），`LATEST_SCHEMA_VERSION` 需随之更新；迁移失败会从加密备份恢复。`timeline_cache.rs` 是纯内存的视图缓存（Projection，可丢弃重建）。其余：`collection.rs` 采集数据写入、`categories.rs` 应用分类与趋势用的聚焦区间、`milestone3.rs` 快照与数据覆盖、`snapshot_container.rs` 加密快照容器、`portable.rs` 便携备份、`recovery.rs` 损坏恢复、`relocation.rs` 数据迁移位置。
 
-UI：`build.rs` 用 `slint-build` 编译入口 `ui/app.slint`（导出 `AppWindow` 与恢复窗口 `RecoveryWindow`，主体在 `main-window.slint`），`main.rs` 通过 `slint::include_modules!()` 引入生成代码。各页面的 Rust 绑定分散在 `*_ui.rs`（`timeline_ui`、`collection_ui`、`data_ui`、`general_ui`，统计页趋势 `trend_ui`、分类设置 `categories_ui`）；首页连续时间线在 `history.rs`/`history_cache.rs`，统计页实时输入在 `live_input.rs`。
+UI：`build.rs` 用 `slint-build` 编译入口 `ui/app.slint`（导出 `AppWindow` 与恢复窗口 `RecoveryWindow`，主体在 `main-window.slint`），`main.rs` 通过 `slint::include_modules!()` 引入生成代码。`run_window` 只负责组装：各页面的 Rust 绑定分散在 `*_ui.rs`（`timeline_ui`、`collection_ui`、`data_ui`、`general_ui`，统计页应用列表 `apps_ui`、趋势 `trend_ui`、分类设置 `categories_ui`，快照 `snapshot_ui`，保留期与清理 `maintenance_ui`，状态栏 `status_ui`），共享的界面状态在 `state.rs`，文案格式化在 `labels.rs`，定时刷新在 `ui_tick.rs`；首页连续时间线在 `history.rs`/`history_cache.rs`，统计页实时输入在 `live_input.rs`。
 
 国际化（`i18n.rs`）：源文本是简体中文，另有 zh-TW、en、ja、ko 四种翻译，放在 `crates/timelens-app/lang/<语言>/LC_MESSAGES/`。`.slint` 中的 `@tr(...)` 对应 `timelens-app.po`（由 `slint-build` 打包），Rust 中的 `tr!`/`trn!` 对应 `messages.po`（由 `build.rs` 生成查找表）。新增或改动任何界面文案都要在四种语言的对应 `.po` 中补齐，占位符保持一致，否则测试 `every_shown_text_is_translated_with_the_same_arguments` 会失败。安装器文案在 `installer/Timelens.iss` 的 `[CustomMessages]` 中，同样覆盖五种语言。
 

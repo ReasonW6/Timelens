@@ -1,9 +1,10 @@
 //! Native presentation wiring. Storage remains the source of every displayed fact.
 use crate::i18n::{tr, trn};
 use crate::{
-    AppWindow, CollectionState, DataState, UiState, refresh_timeline, timeline_view, ui_model,
-    unix_time_ms,
+    AppWindow, CollectionState, DataState, UiState, app_icon, format_bytes, format_duration,
+    retention_label, storage_lock::try_lock_storage, timeline_view, ui_model, unix_time_ms,
 };
+use anyhow::Result;
 use chrono::{Datelike, Local, TimeZone};
 use slint::{ComponentHandle, Model};
 use std::{
@@ -14,7 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use timelens_storage::{Storage, TimelineSnapshot};
+use timelens_storage::{RetentionPolicy, Storage, TimelineSnapshot};
 
 pub fn today_state() -> UiState {
     state_for_day(unix_time_ms(), 0).unwrap_or_else(|| UiState::recent_hours(24))
@@ -54,6 +55,21 @@ pub fn install(
     state: Rc<RefCell<UiState>>,
     busy: Arc<AtomicBool>,
 ) {
+    {
+        let weak = window.as_weak();
+        let storage = Arc::clone(&storage);
+        let state = Rc::clone(&state);
+        let busy = Arc::clone(&busy);
+        window.on_horizon_selected(move |hours| {
+            if busy.load(Ordering::Acquire) || hours <= 0 {
+                return;
+            }
+            *state.borrow_mut() = UiState::recent_hours(i64::from(hours));
+            if let Some(window) = weak.upgrade() {
+                refresh(&window, &storage, &state);
+            }
+        });
+    }
     let weak = window.as_weak();
     window.on_app_search_changed(move || {
         if let Some(w) = weak.upgrade() {
@@ -264,10 +280,98 @@ fn local_time_range(
     Ok((start, end))
 }
 
-fn refresh(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &Rc<RefCell<UiState>>) {
+/// Refreshes the timeline, reporting a failure in the action status.
+pub(crate) fn refresh(
+    window: &AppWindow,
+    storage: &Arc<Mutex<Storage>>,
+    state: &Rc<RefCell<UiState>>,
+) {
     if let Err(error) = refresh_timeline(window, storage, state) {
         window.set_action_status(tr!("刷新失败：{}", error).into());
     }
+}
+
+/// Returns `false` without changing the view when storage is busy.
+pub(crate) fn refresh_timeline(
+    window: &AppWindow,
+    storage: &Arc<Mutex<Storage>>,
+    ui_state: &Rc<RefCell<UiState>>,
+) -> Result<bool> {
+    let (range_started, range_ended) = {
+        let mut state = ui_state.borrow_mut();
+        if state.follow_now && state.calendar_day.is_some() {
+            state.range_ended_utc_ms = unix_time_ms().min(state.horizon_ended_utc_ms);
+            state.follow_now = state.range_ended_utc_ms < state.horizon_ended_utc_ms;
+        } else if state.follow_now {
+            let horizon_duration = state
+                .horizon_ended_utc_ms
+                .saturating_sub(state.horizon_started_utc_ms);
+            state.horizon_ended_utc_ms = unix_time_ms();
+            state.horizon_started_utc_ms =
+                state.horizon_ended_utc_ms.saturating_sub(horizon_duration);
+            state.range_started_utc_ms = state.horizon_started_utc_ms;
+            state.range_ended_utc_ms = state.horizon_ended_utc_ms;
+        }
+        (
+            state.range_started_utc_ms,
+            state.range_ended_utc_ms.min(unix_time_ms()),
+        )
+    };
+    let (snapshot, policy, paused, icon_sources, used, earliest) = {
+        let Some(storage) = try_lock_storage(storage)? else {
+            return Ok(false);
+        };
+        (
+            storage.timeline_snapshot(range_started, range_ended)?,
+            storage.retention_policy()?,
+            storage.collection_policy()?.paused,
+            storage.application_icon_sources()?,
+            storage.retained_bytes()?,
+            storage.earliest_activity_utc_ms()?,
+        )
+    };
+    app_icon::register_sources(icon_sources);
+    window.set_retention_used_mib(i32::try_from(used.div_ceil(1024 * 1024)).unwrap_or(i32::MAX));
+    window.set_retention_usage(
+        match earliest.and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single()) {
+            Some(first) => tr!(
+                "已用 {} · 最早可回看到 {}",
+                format_bytes(used),
+                first.format("%Y-%m-%d")
+            ),
+            None => tr!("已用 {} · 还没有活动记录", format_bytes(used)),
+        }
+        .into(),
+    );
+    window.global::<CollectionState>().set_paused(paused);
+    render_snapshot(window, ui_state, snapshot, policy);
+    Ok(true)
+}
+
+/// Shows a gathered timeline and the retention policy beside it.
+fn render_snapshot(
+    window: &AppWindow,
+    ui_state: &Rc<RefCell<UiState>>,
+    snapshot: TimelineSnapshot,
+    policy: RetentionPolicy,
+) {
+    let range_ms = snapshot
+        .range_ended_utc_ms
+        .saturating_sub(snapshot.range_started_utc_ms)
+        .max(1);
+    window.set_range_label(
+        trn!(
+            snapshot.applications.len(),
+            "选中 {} · {} 个应用",
+            format_duration(range_ms as u64),
+            snapshot.applications.len()
+        )
+        .into(),
+    );
+    window.set_retention_value(retention_label(policy).into());
+    window.set_retention_mib(i32::try_from(policy.max_bytes / (1024 * 1024)).unwrap_or(i32::MAX));
+    window.set_retention_days(policy.days.unwrap_or(0) as i32);
+    render(window, ui_state, &snapshot);
 }
 
 fn local_label(timestamp: i64, format: &str) -> String {

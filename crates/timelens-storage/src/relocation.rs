@@ -336,7 +336,7 @@ impl Storage {
             COLLECTOR_TRAY_STATE_FILE,
             COLLECTOR_RESET_REQUEST_FILE,
             COLLECTOR_RESET_PAUSED_FILE,
-            "collector-stop.request",
+            timelens_ipc::COLLECTOR_STOP_REQUEST_FILE,
         ] {
             remove_file_if_present(&directory.join(name))?;
         }
