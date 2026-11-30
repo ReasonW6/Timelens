@@ -61,7 +61,8 @@ pub(crate) fn load_thumbnails(
                 let image = storage
                     .lock()
                     .map_err(|_| anyhow!("storage lock poisoned"))?
-                    .load_snapshot_image(slot_id)?;
+                    .snapshots()
+                    .load_image(slot_id)?;
                 snapshot::decode_thumbnail(&image.webp).map(Some)
             });
             match pixels {

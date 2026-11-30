@@ -107,7 +107,7 @@ fn ingest_if_not_resetting(
             "collector delivery is paused for clear all".to_owned(),
         ));
     }
-    storage.ingest_event_batch(batch).map(|_| ())
+    storage.ingest().event_batch(batch).map(|_| ())
 }
 
 /// A batch that contradicts durable state can never be stored by resending it, so

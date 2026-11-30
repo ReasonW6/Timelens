@@ -162,96 +162,6 @@ impl Storage {
         }
         Ok(())
     }
-    pub fn export_backup(
-        &self,
-        destination: &Path,
-        options: BackupOptions<'_>,
-    ) -> Result<BackupInfo> {
-        if options
-            .password
-            .is_some_and(|p| p.is_empty() || p.len() > 1024)
-        {
-            return Err(StorageError::Refused(Refusal::BackupPasswordInvalid));
-        }
-        if destination.exists() {
-            return Err(StorageError::Refused(Refusal::DestinationFileExists));
-        }
-        let parent = destination
-            .parent()
-            .ok_or_else(|| StorageError::Refused(Refusal::BackupPathInvalid))?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        let mut archive = ZipWriter::new(temp.as_file_mut());
-        let mut info = BackupInfo {
-            format_version: FORMAT,
-            schema_version: LATEST_SCHEMA_VERSION,
-            created_utc_ms: unix_time_ms(),
-            includes_snapshots: options.include_snapshots,
-            files: vec![],
-        };
-        let mut add = |name: &str, bytes: &[u8]| -> Result<()> {
-            let mut entry =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            if let Some(password) = options.password {
-                entry = entry.with_aes_encryption(AesMode::Aes256, password);
-            }
-            archive.start_file(name, entry)?;
-            archive.write_all(bytes)?;
-            info.files.push(BackupEntry {
-                name: name.into(),
-                bytes: bytes.len() as u64,
-                sha256: hex::encode(sha256(bytes)?),
-            });
-            Ok(())
-        };
-        self.connection.execute_batch(
-            "ATTACH DATABASE ':memory:' AS portable KEY ''; PRAGMA portable.journal_mode=MEMORY;",
-        )?;
-        let build: Result<()> = (|| {
-            self.connection
-                .query_row("SELECT sqlcipher_export('portable')", [], |_| Ok(()))?;
-            self.connection.pragma_update(
-                Some("portable"),
-                "user_version",
-                LATEST_SCHEMA_VERSION,
-            )?;
-            sanitize(&self.connection, "portable", options.include_snapshots)?;
-            // Container keys and offsets are local storage details. A portable
-            // archive contains original WebP bytes and stable local-day metadata.
-            self.connection.execute_batch("DELETE FROM portable.snapshot_container_records; DELETE FROM portable.snapshot_containers;")?;
-            if options.include_snapshots {
-                let copies=self.connection.prepare("SELECT s.blob_id,MIN(s.slot_id) FROM snapshot_slots s LEFT JOIN snapshot_slot_days d USING(slot_id) WHERE s.blob_id IS NOT NULL GROUP BY s.blob_id,d.local_day ORDER BY s.blob_id,d.local_day")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                // Each day keeps its own copy of a shared image; any authenticated
-                // copy exports it.
-                for copies in copies.chunk_by(|a, b| a.0 == b.0) {
-                    let image = copies[1..].iter().fold(
-                        self.load_snapshot_image(copies[0].1),
-                        |image, &(_, slot)| image.or_else(|_| self.load_snapshot_image(slot)),
-                    )?;
-                    let bytes = Zeroizing::new(image.webp);
-                    add(&format!("snapshots/{}.webp", copies[0].0), &bytes)?;
-                }
-            }
-            let data = self.connection.serialize("portable")?;
-            add("database.sqlite3", &data)?;
-            Ok(())
-        })();
-        let detach = self.connection.execute_batch("DETACH DATABASE portable");
-        build?;
-        detach?;
-        let manifest = json(&info)?;
-        let mut entry =
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        if let Some(password) = options.password {
-            entry = entry.with_aes_encryption(AesMode::Aes256, password);
-        }
-        archive.start_file("manifest.json", entry)?;
-        archive.write_all(&manifest)?;
-        archive.finish()?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(destination)
-            .map_err(|e| StorageError::Io(e.error))?;
-        Ok(info)
-    }
 
     /// All validation happens before this returns. Stage contents are encrypted with
     /// a new DPAPI-protected key; the plaintext archive database stays in RAM.
@@ -406,19 +316,155 @@ impl Storage {
             info,
         })
     }
+}
+
+fn csv_cell(mut value: String) -> String {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        value.insert(0, '\'');
+    }
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+fn read_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    password: Option<&str>,
+    cap: u64,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let entry = archive.by_name_decrypt(name, password.unwrap_or("").as_bytes())?;
+    if entry.size() > cap {
+        return Err(StorageError::Refused(Refusal::BackupFileTooLarge));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(entry.size() as usize));
+    entry.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(StorageError::Refused(Refusal::BackupFileExpandsTooFar));
+    }
+    Ok(bytes)
+}
+fn verified_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    password: Option<&str>,
+    cap: u64,
+    entries: &BTreeMap<String, &BackupEntry>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let expected = entries
+        .get(name)
+        .ok_or_else(|| StorageError::Refused(Refusal::BackupFileMissing))?;
+    let bytes = read_entry(archive, name, password, cap)?;
+    if bytes.len() as u64 != expected.bytes || hex::encode(sha256(&bytes)?) != expected.sha256 {
+        return Err(StorageError::Refused(Refusal::BackupFileCorrupt));
+    }
+    Ok(bytes)
+}
+
+impl Backup<'_> {
+    pub fn export(&self, destination: &Path, options: BackupOptions<'_>) -> Result<BackupInfo> {
+        if options
+            .password
+            .is_some_and(|p| p.is_empty() || p.len() > 1024)
+        {
+            return Err(StorageError::Refused(Refusal::BackupPasswordInvalid));
+        }
+        if destination.exists() {
+            return Err(StorageError::Refused(Refusal::DestinationFileExists));
+        }
+        let parent = destination
+            .parent()
+            .ok_or_else(|| StorageError::Refused(Refusal::BackupPathInvalid))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut archive = ZipWriter::new(temp.as_file_mut());
+        let mut info = BackupInfo {
+            format_version: FORMAT,
+            schema_version: LATEST_SCHEMA_VERSION,
+            created_utc_ms: unix_time_ms(),
+            includes_snapshots: options.include_snapshots,
+            files: vec![],
+        };
+        let mut add = |name: &str, bytes: &[u8]| -> Result<()> {
+            let mut entry =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            if let Some(password) = options.password {
+                entry = entry.with_aes_encryption(AesMode::Aes256, password);
+            }
+            archive.start_file(name, entry)?;
+            archive.write_all(bytes)?;
+            info.files.push(BackupEntry {
+                name: name.into(),
+                bytes: bytes.len() as u64,
+                sha256: hex::encode(sha256(bytes)?),
+            });
+            Ok(())
+        };
+        self.storage.connection.execute_batch(
+            "ATTACH DATABASE ':memory:' AS portable KEY ''; PRAGMA portable.journal_mode=MEMORY;",
+        )?;
+        let build: Result<()> = (|| {
+            self.storage
+                .connection
+                .query_row("SELECT sqlcipher_export('portable')", [], |_| Ok(()))?;
+            self.storage.connection.pragma_update(
+                Some("portable"),
+                "user_version",
+                LATEST_SCHEMA_VERSION,
+            )?;
+            sanitize(
+                &self.storage.connection,
+                "portable",
+                options.include_snapshots,
+            )?;
+            // Container keys and offsets are local storage details. A portable
+            // archive contains original WebP bytes and stable local-day metadata.
+            self.storage.connection.execute_batch("DELETE FROM portable.snapshot_container_records; DELETE FROM portable.snapshot_containers;")?;
+            if options.include_snapshots {
+                let copies=self.storage.connection.prepare("SELECT s.blob_id,MIN(s.slot_id) FROM snapshot_slots s LEFT JOIN snapshot_slot_days d USING(slot_id) WHERE s.blob_id IS NOT NULL GROUP BY s.blob_id,d.local_day ORDER BY s.blob_id,d.local_day")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                // Each day keeps its own copy of a shared image; any authenticated
+                // copy exports it.
+                for copies in copies.chunk_by(|a, b| a.0 == b.0) {
+                    let image = copies[1..].iter().fold(
+                        self.storage.snapshots().load_image(copies[0].1),
+                        |image, &(_, slot)| {
+                            image.or_else(|_| self.storage.snapshots().load_image(slot))
+                        },
+                    )?;
+                    let bytes = Zeroizing::new(image.webp);
+                    add(&format!("snapshots/{}.webp", copies[0].0), &bytes)?;
+                }
+            }
+            let data = self.storage.connection.serialize("portable")?;
+            add("database.sqlite3", &data)?;
+            Ok(())
+        })();
+        let detach = self
+            .storage
+            .connection
+            .execute_batch("DETACH DATABASE portable");
+        build?;
+        detach?;
+        let manifest = json(&info)?;
+        let mut entry =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        if let Some(password) = options.password {
+            entry = entry.with_aes_encryption(AesMode::Aes256, password);
+        }
+        archive.start_file("manifest.json", entry)?;
+        archive.write_all(&manifest)?;
+        archive.finish()?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(destination)
+            .map_err(|e| StorageError::Io(e.error))?;
+        Ok(info)
+    }
 
     /// Caller must suspend the collector, and hold the shared storage
     /// lock. No original database copy is made or retained.
-    pub fn replace_from_backup(
-        &self,
-        prepared: PreparedRestore,
-        confirm_replace: bool,
-    ) -> Result<()> {
-        self.timeline_cache
+    pub fn replace(&self, prepared: PreparedRestore, confirm_replace: bool) -> Result<()> {
+        self.storage
+            .timeline_cache
             .borrow_mut()
-            .clear(self.connection.total_changes());
-        self.ensure_writable()?;
-        let populated: bool = self.connection.query_row(
+            .clear(self.storage.connection.total_changes());
+        self.storage.ensure_writable()?;
+        let populated: bool = self.storage.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM collector_runs UNION ALL SELECT 1 FROM snapshot_slots)",
             [],
             |r| r.get(0),
@@ -428,7 +474,7 @@ impl Storage {
         }
         prepared.storage.verify_snapshot_containers()?;
         let stage_key = load_key(&prepared.storage.key_path)?;
-        fs::create_dir_all(self.snapshot_directory())?;
+        fs::create_dir_all(self.storage.snapshot_directory())?;
         let containers = prepared
             .storage
             .connection
@@ -445,7 +491,7 @@ impl Storage {
         let install: Result<()> = (|| {
             for (day, old_name, expected_bytes) in containers {
                 let name = random_snapshot_file_name()?.replace(".tlsnap", ".tlsday");
-                let path = self.snapshot_directory().join(&name);
+                let path = self.storage.snapshot_directory().join(&name);
                 let mut target = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -472,7 +518,7 @@ impl Storage {
                 )?;
                 snapshot_container::read_payload(
                     &prepared.storage.connection,
-                    &self.snapshot_directory(),
+                    &self.storage.snapshot_directory(),
                     &prepared.storage.key_path,
                     blob,
                     Some(id),
@@ -486,18 +532,23 @@ impl Storage {
             }
             return Err(error);
         }
-        let _durable = snapshot_container::SnapshotWrite::new(&self.connection)?;
+        let _durable = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         prepared.storage.checkpoint()?;
-        self.connection.execute(
+        self.storage.connection.execute(
             "ATTACH DATABASE ? AS restore_source KEY ?",
             params![
                 prepared.storage.database_path.to_string_lossy(),
                 format!("x'{}'", hex::encode(&*stage_key))
             ],
         )?;
-        self.connection.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        self.storage
+            .connection
+            .execute_batch("PRAGMA foreign_keys=OFF;")?;
         let replace: Result<()> = (|| {
-            let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Exclusive)?;
+            let tx = Transaction::new_unchecked(
+                &self.storage.connection,
+                TransactionBehavior::Exclusive,
+            )?;
             let tables = table_names(&tx)?;
             // Cascades are off only while the exclusive, all-table replacement runs.
             // Validate every foreign key explicitly before commit, including cycles.
@@ -518,16 +569,17 @@ impl Storage {
             Ok(())
         })();
         let detach = self
+            .storage
             .connection
             .execute_batch("PRAGMA foreign_keys=ON; DETACH DATABASE restore_source");
         if replace.is_err() {
-            let _ = self.reconcile_snapshot_files();
+            let _ = self.storage.reconcile_snapshot_files();
         }
         replace?;
         detach?;
-        self.checkpoint()?;
-        self.reconcile_snapshot_files()?;
-        self.sync_collection_policy()?;
+        self.storage.checkpoint()?;
+        self.storage.reconcile_snapshot_files()?;
+        self.storage.sync_collection_policy()?;
         Ok(())
     }
 
@@ -540,8 +592,8 @@ impl Storage {
         destination: &Path,
         format: ExportFormat,
     ) -> Result<()> {
-        let timeline = self.timeline_snapshot(range.0, range.1)?;
-        let (covered_ms, gaps) = self.data_coverage(range.0, range.1)?;
+        let timeline = self.storage.timeline().between(range.0, range.1)?;
+        let (covered_ms, gaps) = self.storage.timeline().coverage(range.0, range.1)?;
         let apps=timeline.applications.iter().map(|app|{
             serde_json::json!({"name":app.display_name,"opened_ms":app.opened_ms,"displayed_ms":app.displayed_ms,"focused_ms":app.focused_ms,"background_ms":app.background_ms,"windows":app.window_count,"keyboard":app.keyboard_count,"left_clicks":app.left_click_count,"middle_clicks":app.middle_click_count,"right_clicks":app.right_click_count})
         }).collect::<Vec<_>>();
@@ -614,46 +666,6 @@ impl Storage {
     }
 }
 
-fn csv_cell(mut value: String) -> String {
-    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        value.insert(0, '\'');
-    }
-    format!("\"{}\"", value.replace('"', "\"\""))
-}
-fn read_entry<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    name: &str,
-    password: Option<&str>,
-    cap: u64,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let entry = archive.by_name_decrypt(name, password.unwrap_or("").as_bytes())?;
-    if entry.size() > cap {
-        return Err(StorageError::Refused(Refusal::BackupFileTooLarge));
-    }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(entry.size() as usize));
-    entry.take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(StorageError::Refused(Refusal::BackupFileExpandsTooFar));
-    }
-    Ok(bytes)
-}
-fn verified_entry<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    name: &str,
-    password: Option<&str>,
-    cap: u64,
-    entries: &BTreeMap<String, &BackupEntry>,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let expected = entries
-        .get(name)
-        .ok_or_else(|| StorageError::Refused(Refusal::BackupFileMissing))?;
-    let bytes = read_entry(archive, name, password, cap)?;
-    if bytes.len() as u64 != expected.bytes || hex::encode(sha256(&bytes)?) != expected.sha256 {
-        return Err(StorageError::Refused(Refusal::BackupFileCorrupt));
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,7 +675,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let archive = folder.path().join("portable.zip");
         source
-            .export_backup(
+            .backup()
+            .export(
                 &archive,
                 BackupOptions {
                     include_snapshots: false,
@@ -673,6 +686,7 @@ mod tests {
             .unwrap();
         let exported = folder.path().join("statistics.json");
         source
+            .backup()
             .export_range((1000, 6000), 7000, &exported, ExportFormat::Json)
             .unwrap();
         let text = fs::read_to_string(exported).unwrap();
@@ -680,12 +694,13 @@ mod tests {
         assert!(!text.contains("private"));
         let csv = folder.path().join("statistics.csv");
         source
+            .backup()
             .export_range((1000, 6000), 7000, &csv, ExportFormat::Csv)
             .unwrap();
         let text = fs::read_to_string(csv).unwrap();
         assert!(text.contains("covered_ms") && !text.contains("private"));
-        let (_, gaps) = source.data_coverage(1000, 6000).unwrap();
-        let apps = source.timeline_snapshot(1000, 6000).unwrap().applications;
+        let (_, gaps) = source.timeline().coverage(1000, 6000).unwrap();
+        let apps = source.timeline().between(1000, 6000).unwrap().applications;
         let rows = text.lines().collect::<Vec<_>>();
         assert_eq!(rows.len(), 2 + gaps.len() + apps.len());
         assert!(rows[1].starts_with("range,1000,6000,"));
@@ -699,10 +714,10 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         let target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
-        target.replace_from_backup(prepared, false).unwrap();
+        target.backup().replace(prepared, false).unwrap();
         assert_eq!(
-            target.timeline_snapshot(1000, 6000).unwrap().applications,
-            source.timeline_snapshot(1000, 6000).unwrap().applications
+            target.timeline().between(1000, 6000).unwrap().applications,
+            source.timeline().between(1000, 6000).unwrap().applications
         );
         assert_ne!(
             *load_key(&target.key_path).unwrap(),
@@ -714,15 +729,15 @@ mod tests {
                 .windows(10)
                 .any(|s| s == b"editor.exe")
         );
-        let before = target.timeline_snapshot(1000, 6000).unwrap().applications;
+        let before = target.timeline().between(1000, 6000).unwrap().applications;
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
-        assert!(target.replace_from_backup(prepared, false).is_err());
+        assert!(target.backup().replace(prepared, false).is_err());
         assert_eq!(
             before,
-            target.timeline_snapshot(1000, 6000).unwrap().applications
+            target.timeline().between(1000, 6000).unwrap().applications
         );
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
-        target.replace_from_backup(prepared, true).unwrap();
+        target.backup().replace(prepared, true).unwrap();
         target.verify_integrity().unwrap();
     }
     #[test]
@@ -731,7 +746,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("locked.zip");
         source
-            .export_backup(
+            .backup()
+            .export(
                 &path,
                 BackupOptions {
                     include_snapshots: true,
@@ -779,7 +795,8 @@ mod tests {
             orientation_degrees: 0,
         };
         let id = source
-            .store_snapshot(&SnapshotStoreRequest {
+            .snapshots()
+            .store(&SnapshotStoreRequest {
                 slot_started_utc_ms: 1000,
                 captured_at_utc_ms: 1000,
                 display,
@@ -792,7 +809,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let archive = folder.path().join("images.zip");
         source
-            .export_backup(
+            .backup()
+            .export(
                 &archive,
                 BackupOptions {
                     include_snapshots: true,
@@ -803,10 +821,10 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         let target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
-        target.replace_from_backup(prepared, false).unwrap();
+        target.backup().replace(prepared, false).unwrap();
         assert_eq!(
-            source.load_snapshot_image(id).unwrap().webp,
-            target.load_snapshot_image(id).unwrap().webp
+            source.snapshots().load_image(id).unwrap().webp,
+            target.snapshots().load_image(id).unwrap().webp
         );
     }
 }

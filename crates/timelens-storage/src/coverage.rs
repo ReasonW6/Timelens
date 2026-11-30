@@ -2,7 +2,7 @@
 
 use rusqlite::params;
 
-use super::{Result, Storage};
+use super::{Result, Timeline};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoverageGap {
@@ -12,10 +12,10 @@ pub struct CoverageGap {
     pub reason: String,
 }
 
-impl Storage {
+impl Timeline<'_> {
     /// How much of the range was observed, and every interval with missing data.
-    pub fn data_coverage(&self, start: i64, end: i64) -> Result<(u64, Vec<CoverageGap>)> {
-        let mut observed = self.connection.prepare("SELECT first_observed_utc_ms,last_observed_utc_ms FROM collector_runs WHERE first_observed_utc_ms<?2 AND last_observed_utc_ms>?1")?;
+    pub fn coverage(&self, start: i64, end: i64) -> Result<(u64, Vec<CoverageGap>)> {
+        let mut observed = self.storage.connection.prepare("SELECT first_observed_utc_ms,last_observed_utc_ms FROM collector_runs WHERE first_observed_utc_ms<?2 AND last_observed_utc_ms>?1")?;
         let mut intervals = observed
             .query_map(params![start, end], |r| {
                 Ok((r.get::<_, i64>(0)?.max(start), r.get::<_, i64>(1)?.min(end)))
@@ -53,7 +53,7 @@ impl Storage {
                 reason: "unobserved".into(),
             });
         }
-        let mut gaps = self.connection.prepare("SELECT data_class,started_utc_ms,ended_utc_ms,reason FROM data_availability WHERE started_utc_ms<?2 AND ended_utc_ms>?1")?;
+        let mut gaps = self.storage.connection.prepare("SELECT data_class,started_utc_ms,ended_utc_ms,reason FROM data_availability WHERE started_utc_ms<?2 AND ended_utc_ms>?1")?;
         for row in gaps.query_map(params![start, end], |r| {
             Ok(CoverageGap {
                 data_class: r.get(0)?,
@@ -64,7 +64,7 @@ impl Storage {
         })? {
             missing.push(row?);
         }
-        let mut system=self.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE kind IN ('global_pause','privacy_exclusion','session_disconnected','secure_desktop','clock_discontinuity') AND started_utc_ms<?2 AND ended_utc_ms>?1")?;
+        let mut system=self.storage.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE kind IN ('global_pause','privacy_exclusion','session_disconnected','secure_desktop','clock_discontinuity') AND started_utc_ms<?2 AND ended_utc_ms>?1")?;
         for row in system.query_map(params![start, end], |r| {
             Ok(CoverageGap {
                 data_class: "activity".into(),

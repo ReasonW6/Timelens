@@ -322,12 +322,12 @@ pub(crate) fn refresh_timeline(
             return Ok(false);
         };
         (
-            storage.timeline_snapshot(range_started, range_ended)?,
+            storage.timeline().between(range_started, range_ended)?,
             storage.retention_policy()?,
             storage.collection_policy()?.paused,
-            storage.application_icon_sources()?,
+            storage.timeline().icon_sources()?,
             storage.retained_bytes()?,
-            storage.earliest_activity_utc_ms()?,
+            storage.timeline().earliest_activity_utc_ms()?,
         )
     };
     app_icon::register_sources(icon_sources);

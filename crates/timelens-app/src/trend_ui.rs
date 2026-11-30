@@ -240,7 +240,11 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
 fn read(storage: &Storage, scope: AppsScope, now: i64) -> anyhow::Result<Read> {
     let stretch = match scope {
         AppsScope::All => {
-            let first = storage.earliest_activity_utc_ms()?.unwrap_or(now).min(now);
+            let first = storage
+                .timeline()
+                .earliest_activity_utc_ms()?
+                .unwrap_or(now)
+                .min(now);
             let end = now.max(first + 1);
             Stretch {
                 start: first,

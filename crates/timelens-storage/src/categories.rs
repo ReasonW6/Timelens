@@ -634,18 +634,19 @@ mod tests {
 
         let folder = tempfile::tempdir().unwrap();
         let archive = folder.path().join("portable.zip");
-        s.export_backup(
-            &archive,
-            BackupOptions {
-                include_snapshots: false,
-                password: None,
-            },
-        )
-        .unwrap();
+        s.backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
         let target = tempfile::tempdir().unwrap();
         let target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
-        target.replace_from_backup(prepared, false).unwrap();
+        target.backup().replace(prepared, false).unwrap();
         assert_eq!(target.categories().unwrap(), categories);
         assert_eq!(target.application_category(EDITOR).unwrap(), chosen);
 
@@ -703,15 +704,16 @@ mod tests {
                 }),
             })),
         };
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![1; 16],
-            first_sequence: sequence,
-            events: vec![
-                event(from, WindowTransitionKind::Opened),
-                event(to, WindowTransitionKind::Closed),
-            ],
-        })
-        .unwrap();
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![1; 16],
+                first_sequence: sequence,
+                events: vec![
+                    event(from, WindowTransitionKind::Opened),
+                    event(to, WindowTransitionKind::Closed),
+                ],
+            })
+            .unwrap();
     }
 
     /// The presets' ids, in order.

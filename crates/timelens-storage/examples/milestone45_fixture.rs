@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         });
     }
     events.sort_by_key(|event| event.observed_at_utc_ms);
-    storage.ingest_event_batch(&EventBatch {
+    storage.ingest().event_batch(&EventBatch {
         collector_run_id: vec![0x61; 16],
         first_sequence: 1,
         events,
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let mut encoded = Cursor::new(vec![]);
     image::DynamicImage::ImageRgb8(image).write_to(&mut encoded, image::ImageFormat::WebP)?;
-    storage.store_snapshot(&SnapshotStoreRequest {
+    storage.snapshots().store(&SnapshotStoreRequest {
         slot_started_utc_ms: end,
         captured_at_utc_ms: end,
         display: SnapshotDisplay {
@@ -100,9 +100,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         trigger: SnapshotTrigger::Manual,
         webp: encoded.into_inner(),
     })?;
-    let mut snapshots = storage.snapshot_policy()?;
+    let mut snapshots = storage.snapshots().policy()?;
     snapshots.enabled = false;
-    storage.set_snapshot_policy(snapshots, now)?;
+    storage.snapshots().set_policy(snapshots, now)?;
     let mut policy = storage.collection_policy()?;
     policy.paused = mode == "ui" || mode == "idle";
     storage.set_collection_policy(policy)?;

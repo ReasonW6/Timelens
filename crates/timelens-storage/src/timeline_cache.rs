@@ -139,95 +139,6 @@ impl Cached {
 }
 
 impl Storage {
-    /// Reuse completed application statistics, replacing only changed applications
-    /// and extending ongoing intervals. Late batches invalidate their identities.
-    pub fn timeline_snapshot_cached(&self, start: i64, end: i64) -> Result<Arc<TimelineSnapshot>> {
-        let changes = self.connection.total_changes();
-        let cached = {
-            let mut cache = self.timeline_cache.borrow_mut();
-            if cache.changes != changes {
-                // Any write outside ingestion, including delete/merge/restore or
-                // retention, invalidates the view rather than guessing its effect.
-                cache.clear(changes);
-            }
-            cache
-                .entries
-                .iter()
-                .position(|c| {
-                    c.snapshot.range_started_utc_ms == start
-                        && c.snapshot.range_ended_utc_ms <= end
-                        && end < c.next_boundary
-                })
-                .and_then(|i| cache.entries.remove(i))
-        };
-        // Merges change only with the data, so they are read again only then.
-        let cached = match cached {
-            Some(cached) if !cached.dirty.is_empty() || cached.totals_dirty => {
-                let edges = self.merge_edges()?;
-                (edges == cached.edges).then_some((cached, edges))
-            }
-            Some(cached) => {
-                let edges = cached.edges.clone();
-                Some((cached, edges))
-            }
-            None => None,
-        };
-        let mut cached = if let Some((mut cached, edges)) = cached {
-            cached.advance(end);
-            // With no dirty application the filtered query returns only the totals.
-            if !cached.dirty.is_empty() || cached.totals_dirty {
-                let mut roots = BTreeSet::new();
-                let mut sources = BTreeSet::new();
-                for id in &cached.dirty {
-                    let group = merge_group(id, &edges);
-                    roots.extend(group.first().cloned());
-                    sources.extend(group);
-                }
-                let filter = serde_json::to_string(&sources)
-                    .map_err(|e| StorageError::Integrity(e.to_string()))?;
-                let refreshed = self.timeline_snapshot_selected(start, end, Some(&filter))?;
-                let snapshot = Arc::make_mut(&mut cached.snapshot);
-                snapshot
-                    .applications
-                    .retain(|a| !roots.contains(&a.identity));
-                snapshot.applications.extend(refreshed.applications);
-                snapshot.keyboard_count = refreshed.keyboard_count;
-                snapshot.left_click_count = refreshed.left_click_count;
-                snapshot.middle_click_count = refreshed.middle_click_count;
-                snapshot.right_click_count = refreshed.right_click_count;
-                snapshot.recent_input_minutes = refreshed.recent_input_minutes;
-                snapshot.monitoring_gaps = refreshed.monitoring_gaps;
-                sort_applications(&mut snapshot.applications);
-                cached.dirty.clear();
-                cached.totals_dirty = false;
-                cached.next_boundary = self.timeline_next_boundary(end)?;
-            }
-            cached
-        } else {
-            // Regrouped applications are read whole again, as a first view is.
-            let snapshot = self.timeline_snapshot(start, end)?;
-            Cached {
-                edges: self.merge_edges()?,
-                projections: HashMap::new(),
-                next_boundary: self.timeline_next_boundary(end)?,
-                snapshot: Arc::new(snapshot),
-                dirty: BTreeSet::new(),
-                totals_dirty: false,
-            }
-        };
-        // Sorting can change a segment's index when two windows start together.
-        // Rebuild the tiny live projection without revisiting completed intervals.
-        cached.projections = self.timeline_projections(&cached.snapshot, &cached.edges)?;
-        let result = cached.snapshot.clone();
-        let mut cache = self.timeline_cache.borrow_mut();
-        cache.changes = changes;
-        cache.entries.push_back(cached);
-        while cache.entries.len() > 3 {
-            cache.entries.pop_front();
-        }
-        Ok(result)
-    }
-
     fn timeline_next_boundary(&self, end: i64) -> Result<i64> {
         Ok(self
             .connection
@@ -369,6 +280,101 @@ fn mark_segment(
     }
 }
 
+impl Timeline<'_> {
+    /// Reuse completed application statistics, replacing only changed applications
+    /// and extending ongoing intervals. Late batches invalidate their identities.
+    pub fn cached(&self, start: i64, end: i64) -> Result<Arc<TimelineSnapshot>> {
+        let changes = self.storage.connection.total_changes();
+        let cached = {
+            let mut cache = self.storage.timeline_cache.borrow_mut();
+            if cache.changes != changes {
+                // Any write outside ingestion, including delete/merge/restore or
+                // retention, invalidates the view rather than guessing its effect.
+                cache.clear(changes);
+            }
+            cache
+                .entries
+                .iter()
+                .position(|c| {
+                    c.snapshot.range_started_utc_ms == start
+                        && c.snapshot.range_ended_utc_ms <= end
+                        && end < c.next_boundary
+                })
+                .and_then(|i| cache.entries.remove(i))
+        };
+        // Merges change only with the data, so they are read again only then.
+        let cached = match cached {
+            Some(cached) if !cached.dirty.is_empty() || cached.totals_dirty => {
+                let edges = self.storage.merge_edges()?;
+                (edges == cached.edges).then_some((cached, edges))
+            }
+            Some(cached) => {
+                let edges = cached.edges.clone();
+                Some((cached, edges))
+            }
+            None => None,
+        };
+        let mut cached = if let Some((mut cached, edges)) = cached {
+            cached.advance(end);
+            // With no dirty application the filtered query returns only the totals.
+            if !cached.dirty.is_empty() || cached.totals_dirty {
+                let mut roots = BTreeSet::new();
+                let mut sources = BTreeSet::new();
+                for id in &cached.dirty {
+                    let group = merge_group(id, &edges);
+                    roots.extend(group.first().cloned());
+                    sources.extend(group);
+                }
+                let filter = serde_json::to_string(&sources)
+                    .map_err(|e| StorageError::Integrity(e.to_string()))?;
+                let refreshed =
+                    self.storage
+                        .timeline_snapshot_selected(start, end, Some(&filter))?;
+                let snapshot = Arc::make_mut(&mut cached.snapshot);
+                snapshot
+                    .applications
+                    .retain(|a| !roots.contains(&a.identity));
+                snapshot.applications.extend(refreshed.applications);
+                snapshot.keyboard_count = refreshed.keyboard_count;
+                snapshot.left_click_count = refreshed.left_click_count;
+                snapshot.middle_click_count = refreshed.middle_click_count;
+                snapshot.right_click_count = refreshed.right_click_count;
+                snapshot.recent_input_minutes = refreshed.recent_input_minutes;
+                snapshot.monitoring_gaps = refreshed.monitoring_gaps;
+                sort_applications(&mut snapshot.applications);
+                cached.dirty.clear();
+                cached.totals_dirty = false;
+                cached.next_boundary = self.storage.timeline_next_boundary(end)?;
+            }
+            cached
+        } else {
+            // Regrouped applications are read whole again, as a first view is.
+            let snapshot = self.between(start, end)?;
+            Cached {
+                edges: self.storage.merge_edges()?,
+                projections: HashMap::new(),
+                next_boundary: self.storage.timeline_next_boundary(end)?,
+                snapshot: Arc::new(snapshot),
+                dirty: BTreeSet::new(),
+                totals_dirty: false,
+            }
+        };
+        // Sorting can change a segment's index when two windows start together.
+        // Rebuild the tiny live projection without revisiting completed intervals.
+        cached.projections = self
+            .storage
+            .timeline_projections(&cached.snapshot, &cached.edges)?;
+        let result = cached.snapshot.clone();
+        let mut cache = self.storage.timeline_cache.borrow_mut();
+        cache.changes = changes;
+        cache.entries.push_back(cached);
+        while cache.entries.len() > 3 {
+            cache.entries.pop_front();
+        }
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,19 +428,19 @@ mod tests {
             let at = end + index * 2000;
             let cpu = process_cpu_seconds();
             let time = Instant::now();
-            let full = s.timeline_snapshot(start, at).unwrap();
+            let full = s.timeline().between(start, at).unwrap();
             full_ms += time.elapsed().as_secs_f64() * 1000.0;
             full_cpu += process_cpu_seconds() - cpu;
             let cpu = process_cpu_seconds();
             let time = Instant::now();
-            let cached = s.timeline_snapshot_cached(start, at).unwrap();
+            let cached = s.timeline().cached(start, at).unwrap();
             cached_ms += time.elapsed().as_secs_f64() * 1000.0;
             cached_cpu += process_cpu_seconds() - cpu;
             app_count = full.applications.len();
             assert!(*cached == full, "incremental frame {index} differs");
         }
         s.connection.execute_batch("ROLLBACK;").unwrap();
-        let policy = s.snapshot_policy().unwrap();
+        let policy = s.snapshots().policy().unwrap();
         let collection = s.collection_policy().unwrap();
         fs::write(
             output,
@@ -517,20 +523,19 @@ mod tests {
         }
     }
     fn ingest(s: &Storage, sequence: u64, events: Vec<CollectorEvent>) {
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![1; 16],
-            first_sequence: sequence,
-            events,
-        })
-        .unwrap();
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![1; 16],
+                first_sequence: sequence,
+                events,
+            })
+            .unwrap();
     }
     fn check(s: &Storage, start: i64, end: i64) -> Arc<TimelineSnapshot> {
-        let cached = s
-            .timeline_snapshot_cached(BASE + start, BASE + end)
-            .unwrap();
+        let cached = s.timeline().cached(BASE + start, BASE + end).unwrap();
         assert_eq!(
             *cached,
-            s.timeline_snapshot(BASE + start, BASE + end).unwrap()
+            s.timeline().between(BASE + start, BASE + end).unwrap()
         );
         cached
     }
@@ -780,19 +785,20 @@ mod tests {
         for end in [0, 1, 50, 100, 101, 70, 150] {
             check(&s, -1, end);
         }
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![2; 16],
-            first_sequence: 1,
-            events: vec![window(
-                2,
-                "b",
-                200,
-                WindowTransitionKind::Opened,
-                true,
-                true,
-            )],
-        })
-        .unwrap();
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![2; 16],
+                first_sequence: 1,
+                events: vec![window(
+                    2,
+                    "b",
+                    200,
+                    WindowTransitionKind::Opened,
+                    true,
+                    true,
+                )],
+            })
+            .unwrap();
         assert!(s.timeline_cache.borrow().entries.is_empty());
         check(&s, -1, 250);
     }

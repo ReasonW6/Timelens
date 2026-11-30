@@ -157,7 +157,7 @@ pub fn spawn_scheduler(storage: Arc<Mutex<Storage>>, data_directory: PathBuf) {
 
 pub fn capture_now(storage: &Arc<Mutex<Storage>>, data_directory: &Path) -> Result<CaptureSummary> {
     run_heavy_task(|| {
-        let policy = lock_storage(storage)?.snapshot_policy()?;
+        let policy = lock_storage(storage)?.snapshots().policy()?;
         let mut observer = WindowObserver::new().context("failed to initialize window observer")?;
         capture_slot(
             storage,
@@ -248,7 +248,7 @@ impl Scheduler {
 
     fn tick(&mut self) -> Result<()> {
         let now = unix_time_ms();
-        let policy = lock_storage(&self.storage)?.snapshot_policy()?;
+        let policy = lock_storage(&self.storage)?.snapshots().policy()?;
         if !policy.enabled {
             self.schedule_key = None;
             self.last_wall_utc_ms = now;
@@ -429,7 +429,7 @@ fn capture_slot(
             SnapshotMissingReason::CaptureFailed,
         );
     }
-    let exclusions = lock_storage(storage)?.snapshot_exclusions()?;
+    let exclusions = lock_storage(storage)?.snapshots().exclusions()?;
     let captured_at = unix_time_ms().max(slot_utc_ms);
     let mut summary = CaptureSummary {
         slot_utc_ms,
@@ -474,7 +474,7 @@ fn capture_slot(
                             (low.min(frame.channel_low), high.max(frame.channel_high))
                         }),
                 );
-                lock_storage(storage)?.store_snapshot(&request)?;
+                lock_storage(storage)?.snapshots().store(&request)?;
                 summary.stored += 1;
             }
             Err(error) => {
@@ -536,7 +536,8 @@ fn record_missing(
     let mut inserted = 0;
     for display in displays {
         if storage
-            .record_snapshot_missing(slot_utc_ms, display, trigger, reason)?
+            .snapshots()
+            .record_missing(slot_utc_ms, display, trigger, reason)?
             .is_some()
         {
             inserted += 1;

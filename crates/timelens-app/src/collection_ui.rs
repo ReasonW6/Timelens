@@ -142,7 +142,7 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
             "活动名单：{}\n输入名单：{}\n快照名单：{}",
             names(&p.activity),
             names(&p.input),
-            names(&s.snapshot_exclusions()?.into_iter().collect())
+            names(&s.snapshots().exclusions()?.into_iter().collect())
         )
         .into(),
     );
@@ -153,7 +153,7 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
 fn select(w: &AppWindow, d: &mut Data, s: &Storage, index: i32) -> Result<()> {
     let (id, name) = d.apps.get(index as usize).context(tr!("请选择应用"))?;
     let p = s.collection_policy()?;
-    let shots = s.snapshot_exclusions()?;
+    let shots = s.snapshots().exclusions()?;
     let members = s.merged_members(id)?;
     let any = |has: &dyn Fn(&String) -> bool| members.iter().any(has);
     d.shown = (
@@ -241,7 +241,7 @@ fn merge_preview(d: &Data, s: &Storage, first: i32, second: i32) -> Result<Strin
         .get(second as usize)
         .context(tr!("请选择另一个应用"))?;
     let p = s.collection_policy()?;
-    let shots = s.snapshot_exclusions()?;
+    let shots = s.snapshots().exclusions()?;
     let rule = |label: &str, has: &dyn Fn(&str) -> bool| match (has(a), has(b)) {
         (false, false) => format!("{label} ✗"),
         (true, true) => format!("{label} ✓"),
@@ -508,7 +508,7 @@ pub fn install(
                             }
                             if let Some(excluded) = rule_change(flags.3, shown.2) {
                                 for member in &members {
-                                    s.set_snapshot_excluded(
+                                    s.snapshots().set_excluded(
                                         member,
                                         excluded,
                                         crate::unix_time_ms(),
@@ -735,10 +735,13 @@ fn read_statistics(s: &Storage, ask: &StatisticsAsk) -> Result<Statistics> {
         Some(range) => range,
         None => {
             // System states may start before the first application window.
-            let first = [s.earliest_activity_utc_ms()?, s.earliest_system_utc_ms()?]
-                .into_iter()
-                .flatten()
-                .min();
+            let first = [
+                s.timeline().earliest_activity_utc_ms()?,
+                s.earliest_system_utc_ms()?,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             (first.unwrap_or(now), now)
         }
     };

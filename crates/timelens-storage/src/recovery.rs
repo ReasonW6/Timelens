@@ -304,9 +304,9 @@ impl Storage {
         let mut policy = repaired.collection_policy()?;
         policy.paused = true;
         repaired.set_collection_policy(policy)?;
-        let mut snapshots = repaired.snapshot_policy()?;
+        let mut snapshots = repaired.snapshots().policy()?;
         snapshots.enabled = false;
-        repaired.set_snapshot_policy(snapshots, now)?;
+        repaired.snapshots().set_policy(snapshots, now)?;
         repaired.verify_integrity()?;
         repaired.checkpoint()?;
         drop(repaired);
@@ -341,7 +341,7 @@ mod tests {
                 .is_err()
         );
         assert!(s.ensure_writable().is_err());
-        s.timeline_snapshot(1000, 6000).unwrap();
+        s.timeline().between(1000, 6000).unwrap();
     }
     #[test]
     fn recovery_keeps_original_and_removes_orphans_without_inventing_parents() {
@@ -361,7 +361,7 @@ mod tests {
         assert!(report.discarded_rows > 0);
         repaired.verify_integrity().unwrap();
         assert!(repaired.collection_policy().unwrap().paused);
-        assert!(!repaired.snapshot_policy().unwrap().enabled);
+        assert!(!repaired.snapshots().policy().unwrap().enabled);
         assert_eq!(fs::read(source.path().join(DATABASE_FILE)).unwrap(), before);
         assert_eq!(fs::read(source.path().join(KEY_FILE)).unwrap(), key);
         assert_ne!(fs::read(dest.join(KEY_FILE)).unwrap(), key);
@@ -406,8 +406,11 @@ mod tests {
             Storage::recover_to_new_directory(source.path(), &parent.path().join("recovered"))
                 .unwrap();
         assert_eq!(report.unavailable_images, 0);
-        assert_eq!(repaired.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(repaired.load_snapshot_image(second).unwrap().webp, a.webp);
+        assert_eq!(repaired.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(
+            repaired.snapshots().load_image(second).unwrap().webp,
+            a.webp
+        );
     }
     #[test]
     fn unreadable_header_does_not_replace_original_or_publish_target() {

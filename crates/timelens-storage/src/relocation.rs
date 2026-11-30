@@ -235,7 +235,7 @@ impl Storage {
             let count = ids.len() as u64;
             progress(RelocationStep::Verifying, 0, count.max(1));
             for (index, id) in ids.into_iter().enumerate() {
-                staged.load_snapshot_image(id)?;
+                staged.snapshots().load_image(id)?;
                 progress(RelocationStep::Verifying, index as u64 + 1, count);
             }
             staged.checkpoint()?;
@@ -465,7 +465,8 @@ mod tests {
     fn uninstall_removes_daily_snapshot_containers() {
         let (source, storage) = fixtures::storage();
         storage
-            .store_snapshot(&snapshot_container::tests::request(1_700_000_000_000, 10))
+            .snapshots()
+            .store(&snapshot_container::tests::request(1_700_000_000_000, 10))
             .unwrap();
         drop(storage);
         Storage::delete_owned_dataset(source.path()).unwrap();
@@ -476,8 +477,8 @@ mod tests {
         let (source, mut storage) = fixtures::storage();
         let a = snapshot_container::tests::request(1_700_000_000_000, 10);
         let b = snapshot_container::tests::request(a.slot_started_utc_ms + 1000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        storage.snapshots().store(&b).unwrap();
         storage
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
@@ -488,7 +489,7 @@ mod tests {
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
         assert!(matches!(
-            storage.delete_snapshot(first),
+            storage.snapshots().delete(first),
             Err(StorageError::SnapshotCleanupPending(_))
         ));
         drop(reader);

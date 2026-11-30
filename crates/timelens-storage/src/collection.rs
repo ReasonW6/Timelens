@@ -71,7 +71,7 @@ impl Storage {
     pub(crate) fn merge_edges(&self) -> Result<Vec<(String, String)>> {
         let mut edges = self.merge_links()?;
         let mut labels = BTreeMap::<String, Vec<String>>::new();
-        for source in self.application_icon_sources()? {
+        for source in self.timeline().icon_sources()? {
             if let Some(path) = source.executable_path {
                 let identity = format!("path:{}", path.replace('/', "\\").to_lowercase());
                 labels.entry(identity).or_default().push(source.identity);
@@ -108,17 +108,17 @@ impl Storage {
             let prior = MergeRules {
                 members: members.clone(),
                 policy: policy.clone(),
-                snapshots: self.snapshot_exclusions()?.into_iter().collect(),
+                snapshots: self.snapshots().exclusions()?.into_iter().collect(),
             };
             for list in [&mut policy.activity, &mut policy.input] {
                 if list.iter().any(|id| members.contains(id)) {
                     list.extend(members.iter().cloned());
                 }
             }
-            let snapshots = self.snapshot_exclusions()?;
+            let snapshots = self.snapshots().exclusions()?;
             if snapshots.iter().any(|id| members.contains(id)) {
                 for id in &members {
-                    self.set_snapshot_excluded(id, true, unix_time_ms())?;
+                    self.snapshots().set_excluded(id, true, unix_time_ms())?;
                 }
             }
             self.set_collection_policy(policy)?;
@@ -137,7 +137,8 @@ impl Storage {
             let prior: MergeRules =
                 serde_json::from_str(&raw).map_err(|e| StorageError::Integrity(e.to_string()))?;
             let mut policy = self.collection_policy()?;
-            let mut snapshots: BTreeSet<String> = self.snapshot_exclusions()?.into_iter().collect();
+            let mut snapshots: BTreeSet<String> =
+                self.snapshots().exclusions()?.into_iter().collect();
             for (current, original) in [
                 (&mut policy.activity, &prior.policy.activity),
                 (&mut policy.input, &prior.policy.input),
@@ -169,7 +170,8 @@ impl Storage {
                 }
             }
             for id in &prior.members {
-                self.set_snapshot_excluded(id, snapshots.contains(id), unix_time_ms())?;
+                self.snapshots()
+                    .set_excluded(id, snapshots.contains(id), unix_time_ms())?;
             }
             self.set_collection_policy(policy)?;
         }
@@ -314,7 +316,7 @@ impl Storage {
         let p = self.collection_policy()?;
         ids.extend(p.activity);
         ids.extend(p.input);
-        ids.extend(self.snapshot_exclusions()?);
+        ids.extend(self.snapshots().exclusions()?);
         ids.into_iter()
             .map(|id| Ok((id.clone(), self.application_display_name(&id)?)))
             .collect()
@@ -531,8 +533,8 @@ mod tests {
                 })),
             }],
         };
-        s.ingest_event_batch(&batch).unwrap();
-        s.ingest_event_batch(&batch).unwrap();
+        s.ingest().event_batch(&batch).unwrap();
+        s.ingest().event_batch(&batch).unwrap();
         assert_eq!(s.permanent_input_totals().unwrap(), [9, 2, 0, 0]);
         assert_eq!(
             s.input_totals_between("0000-00-00", "9999-99-99").unwrap(),
@@ -552,7 +554,7 @@ mod tests {
             m.focused_application_identity = Some("private".into());
         }
         invalid.first_sequence = 4;
-        assert!(s.ingest_event_batch(&invalid).is_err());
+        assert!(s.ingest().event_batch(&invalid).is_err());
     }
     #[test]
     fn input_totals_sum_minute_buckets_over_an_inclusive_date_range() {
@@ -646,24 +648,25 @@ mod tests {
                 }),
             })),
         };
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![2; 16],
-            first_sequence: 1,
-            events: vec![
-                event(2000, WindowTransitionKind::Opened),
-                event(5000, WindowTransitionKind::Closed),
-            ],
-        })
-        .unwrap();
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![2; 16],
+                first_sequence: 1,
+                events: vec![
+                    event(2000, WindowTransitionKind::Opened),
+                    event(5000, WindowTransitionKind::Closed),
+                ],
+            })
+            .unwrap();
         let mut policy = s.collection_policy().unwrap();
         policy.activity.insert(left.into());
         s.set_collection_policy(policy).unwrap();
-        s.set_snapshot_excluded(right, true, 7000).unwrap();
+        s.snapshots().set_excluded(right, true, 7000).unwrap();
         s.set_application_merge(left, right, true).unwrap();
         let p = s.collection_policy().unwrap();
         assert!(p.activity.contains(right));
         assert!(!p.input.contains(right));
-        let apps = s.timeline_snapshot(1000, 6000).unwrap().applications;
+        let apps = s.timeline().between(1000, 6000).unwrap().applications;
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].opened_ms, 5000);
         let mut p = s.collection_policy().unwrap();
@@ -674,9 +677,9 @@ mod tests {
         assert!(p.activity.contains(left));
         assert!(!p.activity.contains(right));
         assert!(p.input.contains(left) && p.input.contains(right));
-        assert_eq!(s.snapshot_exclusions().unwrap(), vec![right]);
+        assert_eq!(s.snapshots().exclusions().unwrap(), vec![right]);
         assert_eq!(
-            s.timeline_snapshot(1000, 6000).unwrap().applications.len(),
+            s.timeline().between(1000, 6000).unwrap().applications.len(),
             2
         );
     }
@@ -703,28 +706,29 @@ mod tests {
             })),
         };
         let editor = "C:\\Private\\Editor.exe";
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![2; 16],
-            first_sequence: 1,
-            events: vec![
-                event(
-                    5,
-                    "Vendor.Editor",
-                    editor,
-                    7000,
-                    WindowTransitionKind::Opened,
-                ),
-                event(
-                    5,
-                    "Vendor.Editor",
-                    editor,
-                    9000,
-                    WindowTransitionKind::Closed,
-                ),
-            ],
-        })
-        .unwrap();
-        let apps = s.timeline_snapshot(1, 10_000).unwrap().applications;
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![2; 16],
+                first_sequence: 1,
+                events: vec![
+                    event(
+                        5,
+                        "Vendor.Editor",
+                        editor,
+                        7000,
+                        WindowTransitionKind::Opened,
+                    ),
+                    event(
+                        5,
+                        "Vendor.Editor",
+                        editor,
+                        9000,
+                        WindowTransitionKind::Closed,
+                    ),
+                ],
+            })
+            .unwrap();
+        let apps = s.timeline().between(1, 10_000).unwrap().applications;
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].identity, "aumid:vendor.editor");
         assert_eq!(apps[0].window_count, 2);
@@ -737,20 +741,21 @@ mod tests {
             ])
         );
         // A second label on the same executable leaves the unlabeled windows apart.
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![2; 16],
-            first_sequence: 3,
-            events: vec![event(
-                6,
-                "Vendor.WebApp",
-                editor,
-                9500,
-                WindowTransitionKind::Opened,
-            )],
-        })
-        .unwrap();
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![2; 16],
+                first_sequence: 3,
+                events: vec![event(
+                    6,
+                    "Vendor.WebApp",
+                    editor,
+                    9500,
+                    WindowTransitionKind::Opened,
+                )],
+            })
+            .unwrap();
         assert_eq!(
-            s.timeline_snapshot(1, 10_000).unwrap().applications.len(),
+            s.timeline().between(1, 10_000).unwrap().applications.len(),
             3
         );
         assert!(s.merge_links().unwrap().is_empty());
@@ -761,7 +766,8 @@ mod tests {
         let (_dir, s) = fixtures::storage();
         let id = "path:c:\\private\\editor.exe";
         let opened = |s: &Storage| {
-            s.timeline_snapshot(1, 10_000)
+            s.timeline()
+                .between(1, 10_000)
                 .unwrap()
                 .applications
                 .first()
@@ -793,7 +799,7 @@ mod tests {
             2
         );
         assert_eq!(opened(&s), Some((4000, 4000)));
-        assert_eq!(s.data_coverage(5000, 7000).unwrap().0, 0);
+        assert_eq!(s.timeline().coverage(5000, 7000).unwrap().0, 0);
         // What lies wholly inside goes.
         s.delete_application_activity_between(id, 500, 8000)
             .unwrap();
@@ -838,14 +844,15 @@ mod tests {
             first_sequence,
             events,
         };
-        s.ingest_event_batch(&batch(
-            3,
-            vec![
-                window(9, 10_000, WindowTransitionKind::Opened, true),
-                input(60_000),
-            ],
-        ))
-        .unwrap();
+        s.ingest()
+            .event_batch(&batch(
+                3,
+                vec![
+                    window(9, 10_000, WindowTransitionKind::Opened, true),
+                    input(60_000),
+                ],
+            ))
+            .unwrap();
         // The open state and window are cut back to the end, the minute goes.
         assert_eq!(
             s.delete_application_activity_between(id, 5_000, 300_000)
@@ -853,17 +860,18 @@ mod tests {
             3
         );
         // The collector had more of the stretch on its way, then carried on.
-        s.ingest_event_batch(&batch(
-            5,
-            vec![
-                window(9, 130_000, WindowTransitionKind::Updated, false),
-                input(120_000),
-                window(9, 200_000, WindowTransitionKind::Closed, false),
-                window(10, 350_000, WindowTransitionKind::Opened, true),
-            ],
-        ))
-        .unwrap();
-        let apps = s.timeline_snapshot(1, 400_000).unwrap().applications;
+        s.ingest()
+            .event_batch(&batch(
+                5,
+                vec![
+                    window(9, 130_000, WindowTransitionKind::Updated, false),
+                    input(120_000),
+                    window(9, 200_000, WindowTransitionKind::Closed, false),
+                    window(10, 350_000, WindowTransitionKind::Opened, true),
+                ],
+            ))
+            .unwrap();
+        let apps = s.timeline().between(1, 400_000).unwrap().applications;
         let late = apps.iter().find(|app| app.identity == id).unwrap();
         assert_eq!((late.window_count, late.opened_ms), (1, 50_000));
         assert_eq!(
@@ -900,7 +908,8 @@ mod tests {
     fn windows_own_surfaces_recorded_before_are_not_shown() {
         let (_dir, s) = fixtures::storage();
         let shown = |s: &Storage| {
-            s.timeline_snapshot(1, 10_000)
+            s.timeline()
+                .between(1, 10_000)
                 .unwrap()
                 .applications
                 .into_iter()
@@ -910,10 +919,11 @@ mod tests {
         let before = shown(&s);
         // The lock screen, recorded by a collector that still took it for one.
         let aumid = "Microsoft.LockApp_cw5n1h2txyewy!WindowsDefaultLockScreen";
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![4; 16],
-            first_sequence: 1,
-            events: vec![CollectorEvent {
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![4; 16],
+                first_sequence: 1,
+                events: vec![CollectorEvent {
                 observed_at_utc_ms: 7000,
                 monotonic_ms: 7000,
                 body: Some(collector_event::Body::WindowTransition(WindowTransition {
@@ -935,8 +945,8 @@ mod tests {
                     }),
                 })),
             }],
-        })
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(shown(&s), before);
         assert!(!before.is_empty());
     }
@@ -950,13 +960,14 @@ mod tests {
         assert_eq!(s.application_deletion_impact(id).unwrap(), 1);
         s.delete_application_history(id).unwrap();
         assert!(
-            s.timeline_snapshot(1000, 6000)
+            s.timeline()
+                .between(1000, 6000)
                 .unwrap()
                 .applications
                 .is_empty()
         );
         assert!(s.collection_policy().unwrap().input.contains(id));
-        assert_eq!(s.data_coverage(1000, 6000).unwrap().0, 0);
+        assert_eq!(s.timeline().coverage(1000, 6000).unwrap().0, 0);
         s.verify_integrity().unwrap();
     }
     #[test]
@@ -972,12 +983,13 @@ mod tests {
                 timezone_offset_minutes: 480,
             })),
         };
-        s.ingest_event_batch(&EventBatch {
-            collector_run_id: vec![1; 16],
-            first_sequence: 3,
-            events: vec![event(6000, 7000), event(7000, 8000)],
-        })
-        .unwrap();
+        s.ingest()
+            .event_batch(&EventBatch {
+                collector_run_id: vec![1; 16],
+                first_sequence: 3,
+                events: vec![event(6000, 7000), event(7000, 8000)],
+            })
+            .unwrap();
         assert_eq!(s.system_totals(6500, 7500).unwrap()["global_pause"], 1000);
         assert_eq!(
             s.connection

@@ -255,10 +255,12 @@ fn main() -> FixtureResult<()> {
     let mut policy = storage.collection_policy()?;
     policy.paused = true;
     storage.set_collection_policy(policy)?;
-    let mut snapshot_policy = storage.snapshot_policy()?;
+    let mut snapshot_policy = storage.snapshots().policy()?;
     snapshot_policy.enabled = false;
-    storage.set_snapshot_policy(snapshot_policy, now.timestamp_millis())?;
-    storage.ingest_event_batch(&EventBatch {
+    storage
+        .snapshots()
+        .set_policy(snapshot_policy, now.timestamp_millis())?;
+    storage.ingest().event_batch(&EventBatch {
         collector_run_id: b"design-ui-qa-v01".to_vec(),
         first_sequence: 1,
         events,
@@ -275,7 +277,7 @@ fn main() -> FixtureResult<()> {
     }
 
     let captured_at = local_timestamp(day, 14, 30, 0)?;
-    let snapshot_id = storage.store_snapshot(&SnapshotStoreRequest {
+    let snapshot_id = storage.snapshots().store(&SnapshotStoreRequest {
         slot_started_utc_ms: captured_at,
         captured_at_utc_ms: captured_at,
         display: SnapshotDisplay {
@@ -300,10 +302,10 @@ fn main() -> FixtureResult<()> {
         gap_start,
         gap_end,
     )?;
-    let (covered_ms, _) = storage.data_coverage(start, end)?;
+    let (covered_ms, _) = storage.timeline().coverage(start, end)?;
     if covered_ms != 523 * MINUTE_MS as u64
-        || storage.count_snapshot_slots(start, end)?.0 != 1
-        || storage.timeline_snapshot(start, end)?.applications.len() != 4
+        || storage.snapshots().count_slots(start, end)?.0 != 1
+        || storage.timeline().between(start, end)?.applications.len() != 4
     {
         return Err("stored data does not match the synthetic day".into());
     }
@@ -545,7 +547,7 @@ fn verify_fixture(
     gap_start: i64,
     gap_end: i64,
 ) -> FixtureResult<()> {
-    let timeline = storage.timeline_snapshot(start, end)?;
+    let timeline = storage.timeline().between(start, end)?;
     if timeline.applications.len() != 4 {
         return Err("expected exactly four synthetic applications".into());
     }
@@ -605,7 +607,7 @@ fn verify_fixture(
     {
         return Err("expected the exact 13:00–13:17 activity and input gaps".into());
     }
-    let (covered_ms, _) = storage.data_coverage(start, end)?;
+    let (covered_ms, _) = storage.timeline().coverage(start, end)?;
     if covered_ms != 523 * MINUTE_MS as u64
         || storage
             .system_totals(start, end)?
@@ -613,7 +615,7 @@ fn verify_fixture(
             .copied()
             != Some(199 * MINUTE_MS as u64)
         || !storage.collection_policy()?.paused
-        || storage.snapshot_policy()?.enabled
+        || storage.snapshots().policy()?.enabled
     {
         return Err("fixture coverage or disabled collection state is incorrect".into());
     }

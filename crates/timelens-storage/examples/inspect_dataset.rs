@@ -32,11 +32,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let range_started_utc_ms =
         range_ended_utc_ms.saturating_sub(range_minutes.saturating_mul(60_000));
     let storage = Storage::open(&data_directory)?;
-    let snapshot_policy = storage.snapshot_policy()?;
-    let snapshot_exclusions = storage.snapshot_exclusions()?;
-    let timeline = storage.timeline_snapshot(range_started_utc_ms, range_ended_utc_ms)?;
+    let snapshot_policy = storage.snapshots().policy()?;
+    let snapshot_exclusions = storage.snapshots().exclusions()?;
+    let timeline = storage
+        .timeline()
+        .between(range_started_utc_ms, range_ended_utc_ms)?;
     let snapshot_slots =
-        storage.list_snapshot_slots(range_started_utc_ms, range_ended_utc_ms, 10_000)?;
+        storage
+            .snapshots()
+            .list_slots(range_started_utc_ms, range_ended_utc_ms, 10_000)?;
     let snapshot_successes = snapshot_slots.iter().filter(|slot| slot.success).count();
 
     println!("data_directory={}", data_directory.display());

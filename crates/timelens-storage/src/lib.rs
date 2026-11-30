@@ -4,14 +4,17 @@ mod categories;
 mod collection;
 mod coverage;
 mod crypto;
+mod ingest;
 mod portable;
 mod recovery;
 mod refusal;
 mod relocation;
 mod snapshot_container;
 mod snapshots;
+mod timeline;
 mod timeline_cache;
 mod timeline_series;
+mod views;
 pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
     FocusSpans, normalize_folder,
@@ -21,6 +24,7 @@ pub use recovery::RecoveryReport;
 pub use refusal::{Refusal, set_refusal_text};
 pub use relocation::RelocationStep;
 pub use timeline_series::TimelineSeries;
+pub use views::{Backup, Ingest, Snapshots, Timeline};
 
 pub use coverage::CoverageGap;
 pub use snapshots::{
@@ -370,159 +374,6 @@ impl Storage {
         Ok(())
     }
 
-    pub fn ingest_event_batch(&self, batch: &EventBatch) -> Result<WindowBatchOutcome> {
-        let before_changes = self.connection.total_changes();
-        let last_sequence = batch
-            .last_sequence()
-            .map_err(|error| StorageError::InvalidBatch(error.to_string()))?;
-        let first_event = batch
-            .events
-            .first()
-            .ok_or_else(|| StorageError::InvalidBatch("batch is empty".to_owned()))?;
-        validate_event_order(&batch.events)?;
-        let batch_checksum = i64::from(crc32fast::hash(&batch.encode_to_vec()));
-
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        if let Some((stored_last, stored_checksum)) = transaction
-            .query_row(
-                "SELECT last_sequence, batch_checksum FROM collector_batches
-                 WHERE run_id = ?1 AND first_sequence = ?2",
-                params![
-                    &batch.collector_run_id,
-                    to_i64(batch.first_sequence, "sequence")?
-                ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
-        {
-            if stored_last == to_i64(last_sequence, "sequence")?
-                && stored_checksum == batch_checksum
-            {
-                transaction.commit()?;
-                return Ok(WindowBatchOutcome::Duplicate);
-            }
-            return Err(StorageError::InvalidBatch(
-                "batch overlaps stored sequence numbers with different content".to_owned(),
-            ));
-        }
-
-        let prior_run = transaction
-            .query_row(
-                "SELECT last_sequence, last_observed_utc_ms, last_monotonic_ms
-                 FROM collector_runs WHERE run_id = ?1",
-                params![&batch.collector_run_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        match prior_run {
-            Some((prior_sequence, prior_utc_ms, prior_monotonic_ms)) => {
-                let expected = prior_sequence.checked_add(1).ok_or_else(|| {
-                    StorageError::InvalidBatch("stored sequence overflow".to_owned())
-                })?;
-                if to_i64(batch.first_sequence, "sequence")? != expected {
-                    return Err(StorageError::InvalidBatch(format!(
-                        "batch sequence is not contiguous; expected {expected}"
-                    )));
-                }
-                if first_event.observed_at_utc_ms < prior_utc_ms
-                    || to_i64(first_event.monotonic_ms, "monotonic timestamp")? < prior_monotonic_ms
-                {
-                    return Err(StorageError::InvalidBatch(
-                        "batch timestamps precede the prior durable event".to_owned(),
-                    ));
-                }
-            }
-            None => {
-                if batch.first_sequence != 1 {
-                    return Err(StorageError::InvalidBatch(
-                        "a new collector run must begin at sequence 1".to_owned(),
-                    ));
-                }
-                let has_explicit_gap = matches!(
-                    first_event.body,
-                    Some(collector_event::Body::MonitoringGap(_))
-                );
-                close_stale_runs(
-                    &transaction,
-                    first_event.observed_at_utc_ms,
-                    !has_explicit_gap,
-                )?;
-                transaction.execute(
-                    "INSERT INTO collector_runs (
-                        run_id, first_observed_utc_ms, last_observed_utc_ms,
-                        last_monotonic_ms, last_sequence
-                     ) VALUES (?1, ?2, ?2, ?3, 0)",
-                    params![
-                        &batch.collector_run_id,
-                        first_event.observed_at_utc_ms,
-                        to_i64(first_event.monotonic_ms, "monotonic timestamp")?
-                    ],
-                )?;
-            }
-        }
-
-        for (offset, event) in batch.events.iter().enumerate() {
-            let sequence = batch
-                .first_sequence
-                .checked_add(offset as u64)
-                .ok_or_else(|| StorageError::InvalidBatch("sequence overflow".to_owned()))?;
-            ingest_collector_event(&transaction, &batch.collector_run_id, sequence, event)?;
-        }
-
-        let last_event = batch.events.last().expect("non-empty batch checked above");
-        transaction.execute(
-            "UPDATE collector_runs SET
-                last_observed_utc_ms = ?2,
-                last_monotonic_ms = ?3,
-                last_sequence = ?4
-             WHERE run_id = ?1",
-            params![
-                &batch.collector_run_id,
-                last_event.observed_at_utc_ms,
-                to_i64(last_event.monotonic_ms, "monotonic timestamp")?,
-                to_i64(last_sequence, "sequence")?
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO collector_batches (
-                run_id, first_sequence, last_sequence, event_count,
-                batch_checksum, persisted_utc_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &batch.collector_run_id,
-                to_i64(batch.first_sequence, "sequence")?,
-                to_i64(last_sequence, "sequence")?,
-                batch.events.len() as i64,
-                batch_checksum,
-                unix_time_ms()
-            ],
-        )?;
-        transaction.commit()?;
-        self.timeline_cache.borrow_mut().ingested(
-            before_changes,
-            self.connection.total_changes(),
-            batch,
-            prior_run.is_none(),
-        );
-        Ok(WindowBatchOutcome::Stored)
-    }
-
-    /// When the earliest retained application window opened, if any.
-    pub fn earliest_activity_utc_ms(&self) -> Result<Option<i64>> {
-        Ok(self.connection.query_row(
-            "SELECT MIN(opened_utc_ms) FROM window_instances",
-            [],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Windows' own surfaces recorded before they were left out. Their history
     /// stays but is not shown, as they are not applications.
     fn system_component_identities(&self) -> Result<std::collections::BTreeSet<String>> {
@@ -542,347 +393,6 @@ impl Storage {
             }
         }
         Ok(hidden)
-    }
-
-    pub fn timeline_snapshot(
-        &self,
-        range_started_utc_ms: i64,
-        range_ended_utc_ms: i64,
-    ) -> Result<TimelineSnapshot> {
-        self.timeline_snapshot_selected(range_started_utc_ms, range_ended_utc_ms, None)
-    }
-
-    fn timeline_snapshot_selected(
-        &self,
-        range_started_utc_ms: i64,
-        range_ended_utc_ms: i64,
-        source_filter: Option<&str>,
-    ) -> Result<TimelineSnapshot> {
-        if range_started_utc_ms <= 0 || range_ended_utc_ms <= range_started_utc_ms {
-            return Err(StorageError::Integrity(
-                "timeline range is invalid".to_owned(),
-            ));
-        }
-        let mut applications = BTreeMap::<String, WorkingApplication>::new();
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT instance_id, application_identity, opened_utc_ms,
-                        COALESCE(closed_utc_ms, ?2)
-                 FROM window_instances
-                 WHERE opened_utc_ms < ?2
-                   AND COALESCE(closed_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))
-                 ORDER BY opened_utc_ms, instance_id",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (instance_id, identity, opened, ended) = row?;
-                let interval =
-                    clipped_interval(opened, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                application.open_intervals.push(interval);
-                application.windows.insert(
-                    instance_id,
-                    WorkingWindow {
-                        opened_utc_ms: interval.0,
-                        ended_utc_ms: interval.1,
-                        ..WorkingWindow::default()
-                    },
-                );
-            }
-        }
-        {
-            // The window receiving input is on screen, so focused time is always
-            // displayed time even when the collector saw it before the restore.
-            let mut statement = self.connection.prepare(
-                "SELECT states.window_instance_id, instances.application_identity,
-                        states.started_utc_ms, COALESCE(states.ended_utc_ms, ?2),
-                        states.displayed OR states.focused, states.focused
-                 FROM window_state_intervals AS states
-                 JOIN window_instances AS instances
-                   ON instances.instance_id = states.window_instance_id
-                 WHERE states.started_utc_ms < ?2
-                   AND COALESCE(states.ended_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR instances.application_identity IN (SELECT value FROM json_each(?3)))",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, bool>(5)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (instance_id, identity, started, ended, displayed, focused) = row?;
-                let interval =
-                    clipped_interval(started, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                if displayed {
-                    application.displayed_intervals.push(interval);
-                }
-                if focused {
-                    application.focused_intervals.push(interval);
-                }
-                application.segments.push(TimelineSegment {
-                    started_utc_ms: interval.0,
-                    ended_utc_ms: interval.1,
-                    displayed,
-                    focused,
-                    inferred_tray: false,
-                });
-                if let Some(window) = application.windows.get_mut(&instance_id) {
-                    if displayed {
-                        window.displayed_intervals.push(interval);
-                    }
-                    if focused {
-                        window.focused_intervals.push(interval);
-                    }
-                }
-            }
-        }
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT application_identity, started_utc_ms,
-                        COALESCE(ended_utc_ms, ?2)
-                 FROM tray_background_intervals
-                 WHERE started_utc_ms < ?2
-                   AND COALESCE(ended_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (identity, started, ended) = row?;
-                let interval =
-                    clipped_interval(started, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                application.open_intervals.push(interval);
-                application.segments.push(TimelineSegment {
-                    started_utc_ms: interval.0,
-                    ended_utc_ms: interval.1,
-                    displayed: false,
-                    focused: false,
-                    inferred_tray: true,
-                });
-            }
-        }
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT focused_application_identity,
-                        SUM(keyboard_count), SUM(left_click_count),
-                        SUM(middle_click_count), SUM(right_click_count)
-                 FROM input_minute_buckets
-                 WHERE minute_started_utc_ms < ?2
-                   AND minute_started_utc_ms + 60000 > ?1
-                   AND (?3 IS NULL OR focused_application_identity IN (SELECT value FROM json_each(?3)))
-                 GROUP BY focused_application_identity",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (Some(identity), keyboard, left, middle, right) = row? else {
-                    continue;
-                };
-                let application = applications.entry(identity).or_default();
-                application.keyboard_count = nonnegative_u64(keyboard);
-                application.left_click_count = nonnegative_u64(left);
-                application.middle_click_count = nonnegative_u64(middle);
-                application.right_click_count = nonnegative_u64(right);
-            }
-        }
-
-        let hidden = self.system_component_identities()?;
-        applications.retain(|identity, _| !hidden.contains(identity));
-        let mut timeline_applications = Vec::with_capacity(applications.len());
-        for (identity, mut working) in self.merge_working_applications(applications)? {
-            working
-                .segments
-                .sort_unstable_by_key(|segment| (segment.started_utc_ms, segment.ended_utc_ms));
-            let opened_ms = union_duration_ms(&working.open_intervals);
-            let displayed_ms = union_duration_ms(&working.displayed_intervals);
-            let focused_ms = union_duration_ms(&working.focused_intervals);
-            let mut windows = working.windows.into_iter().collect::<Vec<_>>();
-            windows
-                .sort_unstable_by_key(|(instance_id, window)| (window.opened_utc_ms, *instance_id));
-            let windows = windows
-                .into_iter()
-                .enumerate()
-                .map(|(index, (_, window))| {
-                    let opened_ms = duration_ms(window.opened_utc_ms, window.ended_utc_ms);
-                    let displayed_ms = union_duration_ms(&window.displayed_intervals);
-                    let focused_ms = union_duration_ms(&window.focused_intervals);
-                    TimelineWindow {
-                        number: index + 1,
-                        opened_utc_ms: window.opened_utc_ms,
-                        ended_utc_ms: window.ended_utc_ms,
-                        opened_ms,
-                        displayed_ms,
-                        focused_ms,
-                        background_ms: opened_ms.saturating_sub(displayed_ms),
-                    }
-                })
-                .collect::<Vec<_>>();
-            timeline_applications.push(TimelineApplication {
-                display_name: self.application_display_name(&identity)?,
-                identity,
-                opened_ms,
-                displayed_ms,
-                focused_ms,
-                background_ms: opened_ms.saturating_sub(displayed_ms),
-                window_count: windows.len(),
-                keyboard_count: working.keyboard_count,
-                left_click_count: working.left_click_count,
-                middle_click_count: working.middle_click_count,
-                right_click_count: working.right_click_count,
-                windows: windows.into(),
-                segments: working.segments.into(),
-            });
-        }
-        timeline_applications.sort_by(|left, right| {
-            right
-                .focused_ms
-                .cmp(&left.focused_ms)
-                .then_with(|| right.opened_ms.cmp(&left.opened_ms))
-                .then_with(|| left.display_name.cmp(&right.display_name))
-        });
-
-        let input_totals = self.connection.query_row(
-            "SELECT COALESCE(SUM(keyboard_count), 0),
-                    COALESCE(SUM(left_click_count), 0),
-                    COALESCE(SUM(middle_click_count), 0),
-                    COALESCE(SUM(right_click_count), 0)
-             FROM input_minute_buckets
-             WHERE minute_started_utc_ms < ?2
-               AND minute_started_utc_ms + 60000 > ?1",
-            params![range_started_utc_ms, range_ended_utc_ms],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )?;
-        let mut gap_statement = self.connection.prepare(
-            "SELECT data_class, started_utc_ms, ended_utc_ms, reason
-             FROM data_availability
-             WHERE status = 'monitoring_gap' AND started_utc_ms < ?2 AND ended_utc_ms > ?1
-             ORDER BY started_utc_ms",
-        )?;
-        let gaps = gap_statement
-            .query_map(params![range_started_utc_ms, range_ended_utc_ms], |row| {
-                Ok(TimelineGap {
-                    data_class: row.get(0)?,
-                    started_utc_ms: row.get(1)?,
-                    ended_utc_ms: row.get(2)?,
-                    reason: row.get(3)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Ok(TimelineSnapshot {
-            range_started_utc_ms,
-            range_ended_utc_ms,
-            applications: timeline_applications,
-            keyboard_count: nonnegative_u64(input_totals.0),
-            left_click_count: nonnegative_u64(input_totals.1),
-            middle_click_count: nonnegative_u64(input_totals.2),
-            right_click_count: nonnegative_u64(input_totals.3),
-            recent_input_minutes: self.stored_input_minutes_near(unix_time_ms())?,
-            monitoring_gaps: gaps,
-        })
-    }
-
-    fn application_display_name(&self, identity: &str) -> Result<String> {
-        let metadata = self
-            .connection
-            .query_row(
-                "SELECT executable_path, app_user_model_id, package_identity
-                 FROM application_metadata_revisions
-                 WHERE application_identity = ?1
-                 ORDER BY effective_utc_ms DESC, revision_id DESC LIMIT 1",
-                params![identity],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((Some(path), _, _)) = &metadata
-            && let Some(name) = Path::new(path).file_stem().and_then(OsStr::to_str)
-            && !name.is_empty()
-        {
-            return Ok(name.to_owned());
-        }
-        if let Some((_, Some(app_user_model_id), _)) = &metadata {
-            return Ok(app_user_model_id.clone());
-        }
-        if let Some((_, _, Some(package_identity))) = metadata {
-            return Ok(package_identity);
-        }
-        if let Some(path) = identity.strip_prefix("path:")
-            && let Some(name) = Path::new(path).file_stem().and_then(OsStr::to_str)
-            && !name.is_empty()
-        {
-            return Ok(name.to_owned());
-        }
-        Ok(identity
-            .split_once(':')
-            .map_or(identity, |(_, value)| value)
-            .to_owned())
-    }
-
-    /// Latest recorded sources for AUMIDs that may not be registered in AppsFolder.
-    pub fn application_icon_sources(&self) -> Result<Vec<ApplicationIconSource>> {
-        let mut statement = self.connection.prepare(ICON_SOURCES_QUERY)?;
-        statement
-            .query_map([], |row| {
-                Ok(ApplicationIconSource {
-                    identity: row.get(0)?,
-                    executable_path: row.get(1)?,
-                    app_user_model_id: row.get(2)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
     }
 
     pub fn retention_policy(&self) -> Result<RetentionPolicy> {
@@ -3182,7 +2692,8 @@ mod tests {
             event
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 1,
                 vec![
@@ -3193,7 +2704,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            storage.application_icon_sources().unwrap(),
+            storage.timeline().icon_sources().unwrap(),
             vec![ApplicationIconSource {
                 identity: identity.into(),
                 executable_path: Some(r"C:\Apps\v2\app.exe".into()),
@@ -3389,11 +2900,11 @@ mod tests {
             )],
         );
         assert_eq!(
-            storage.ingest_event_batch(&opened).unwrap(),
+            storage.ingest().event_batch(&opened).unwrap(),
             WindowBatchOutcome::Stored
         );
         assert_eq!(
-            storage.ingest_event_batch(&opened).unwrap(),
+            storage.ingest().event_batch(&opened).unwrap(),
             WindowBatchOutcome::Duplicate
         );
         let mut conflicting = opened.clone();
@@ -3403,10 +2914,11 @@ mod tests {
             unreachable!()
         };
         transition.window.as_mut().unwrap().focused = false;
-        let error = storage.ingest_event_batch(&conflicting).unwrap_err();
+        let error = storage.ingest().event_batch(&conflicting).unwrap_err();
         assert!(error.to_string().contains("different content"));
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 2,
                 vec![window_event(
@@ -3419,7 +2931,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 3,
                 vec![window_event(
@@ -3483,7 +2996,8 @@ mod tests {
             true,
         );
         storage
-            .ingest_event_batch(&event_batch(1, 1, vec![opened.clone()]))
+            .ingest()
+            .event_batch(&event_batch(1, 1, vec![opened.clone()]))
             .unwrap();
 
         let rolled_back = window_event(
@@ -3494,11 +3008,13 @@ mod tests {
             false,
         );
         let error = storage
-            .ingest_event_batch(&event_batch(1, 2, vec![rolled_back]))
+            .ingest()
+            .event_batch(&event_batch(1, 2, vec![rolled_back]))
             .unwrap_err();
         assert!(error.contradicts_durable_state());
         let skipped = storage
-            .ingest_event_batch(&event_batch(1, 3, vec![opened.clone()]))
+            .ingest()
+            .event_batch(&event_batch(1, 3, vec![opened.clone()]))
             .unwrap_err();
         assert!(skipped.contradicts_durable_state());
         assert!(!StorageError::Integrity("paused".into()).contradicts_durable_state());
@@ -3506,7 +3022,8 @@ mod tests {
         let mut restarted = opened;
         restarted.observed_at_utc_ms = 1_700_000_000_000;
         storage
-            .ingest_event_batch(&event_batch(2, 1, vec![restarted]))
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![restarted]))
             .unwrap();
     }
 
@@ -3515,7 +3032,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 1,
                 vec![
@@ -3539,7 +3057,8 @@ mod tests {
 
         // The clock went back 50 seconds before the next run started.
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 1,
                 vec![window_event(
@@ -3587,14 +3106,17 @@ mod tests {
             window_event(WindowTransitionKind::Opened, at, monotonic, true, true)
         };
         storage
-            .ingest_event_batch(&event_batch(1, 1, vec![opened(1_700_000_100_000, 10)]))
+            .ingest()
+            .event_batch(&event_batch(1, 1, vec![opened(1_700_000_100_000, 10)]))
             .unwrap();
         // The clock went back, then that run stopped before reaching the old time.
         storage
-            .ingest_event_batch(&event_batch(2, 1, vec![opened(1_700_000_050_000, 20)]))
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![opened(1_700_000_050_000, 20)]))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 2,
                 vec![window_event(
@@ -3607,7 +3129,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(3, 1, vec![opened(1_700_000_070_000, 30)]))
+            .ingest()
+            .event_batch(&event_batch(3, 1, vec![opened(1_700_000_070_000, 30)]))
             .unwrap();
 
         let gaps = storage
@@ -3641,7 +3164,8 @@ mod tests {
             )),
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 1,
                 vec![
@@ -3658,7 +3182,8 @@ mod tests {
             .unwrap();
         // The clock went back three seconds after the run's last event.
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 1,
                 vec![window_event(
@@ -3717,7 +3242,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 1,
                 vec![window_event(
@@ -3730,7 +3256,8 @@ mod tests {
             ))
             .unwrap();
         let error = storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 3,
                 vec![window_event(
@@ -3757,7 +3284,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 3,
                 1,
                 vec![window_event(
@@ -3770,7 +3298,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 4,
                 1,
                 vec![window_event(
@@ -3808,7 +3337,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 5,
                 1,
                 vec![window_event(
@@ -3821,7 +3351,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 6,
                 1,
                 vec![CollectorEvent {
@@ -3854,7 +3385,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 7,
                 1,
                 vec![window_event(
@@ -3894,7 +3426,8 @@ mod tests {
             })),
         };
         storage
-            .ingest_event_batch(&event_batch(7, 2, vec![input]))
+            .ingest()
+            .event_batch(&event_batch(7, 2, vec![input]))
             .unwrap();
 
         let bucket: (i64, i64, i64, i64) = storage
@@ -3935,7 +3468,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 8,
                 1,
                 vec![window_event(
@@ -3958,7 +3492,8 @@ mod tests {
             })),
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 8,
                 2,
                 vec![
@@ -3974,7 +3509,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 8,
                 4,
                 vec![tray(TrayTransitionKind::Ended, 1_700_000_100_500, 510)],
@@ -4029,7 +3565,8 @@ mod tests {
             })),
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 9,
                 1,
                 vec![
@@ -4044,7 +3581,7 @@ mod tests {
             ))
             .unwrap();
 
-        let timeline = storage.timeline_snapshot(base, base + 700).unwrap();
+        let timeline = storage.timeline().between(base, base + 700).unwrap();
         assert_eq!(timeline.applications.len(), 1);
         let application = &timeline.applications[0];
         assert_eq!(application.display_name, "private-marker");
@@ -4081,7 +3618,8 @@ mod tests {
             .unwrap();
         let base = 1_699_999_980_000;
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 10,
                 1,
                 vec![
@@ -4430,7 +3968,8 @@ mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let base = 1_700_000_500_000;
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 11,
                 1,
                 vec![CollectorEvent {
@@ -4446,7 +3985,7 @@ mod tests {
             ))
             .unwrap();
 
-        let timeline = storage.timeline_snapshot(base, base + 1_000).unwrap();
+        let timeline = storage.timeline().between(base, base + 1_000).unwrap();
         assert_eq!(timeline.applications.len(), 1);
         assert_eq!(timeline.applications[0].display_name, "tray-only");
         assert_eq!(timeline.applications[0].opened_ms, 1_000);
@@ -4531,7 +4070,8 @@ pub(crate) mod fixtures {
             })),
         };
         storage
-            .ingest_event_batch(&EventBatch {
+            .ingest()
+            .event_batch(&EventBatch {
                 collector_run_id: vec![1; 16],
                 first_sequence: 1,
                 events: vec![

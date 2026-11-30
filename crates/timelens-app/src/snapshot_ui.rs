@@ -130,7 +130,7 @@ fn install_preview(
         let storage = Arc::clone(&storage);
         thread::spawn(move || {
             let pixels = lock_storage(&storage)
-                .and_then(|storage| Ok(storage.load_snapshot_image(slot.id)?))
+                .and_then(|storage| Ok(storage.snapshots().load_image(slot.id)?))
                 .and_then(|image| {
                     snapshot::decode_preview_pixels(image.webp, slot.pixel_width, slot.pixel_height)
                 })
@@ -177,7 +177,7 @@ fn install_delete_selected(
         };
         let mut postponed = None;
         let result =
-            lock_storage(&storage).and_then(|storage| match storage.delete_snapshot(slot_id) {
+            lock_storage(&storage).and_then(|storage| match storage.snapshots().delete(slot_id) {
                 // The slot is deleted; only scrubbing its old data waits for retention.
                 Err(timelens_storage::StorageError::SnapshotCleanupPending(error)) => {
                     postponed = Some(error);
@@ -323,8 +323,9 @@ fn install_delete_checked(
         let busy = Arc::clone(&busy);
         let sender = sender.clone();
         thread::spawn(move || {
-            let result =
-                snapshot::run_heavy_task(|| Ok(lock_storage(&storage)?.delete_snapshots(&ids)?));
+            let result = snapshot::run_heavy_task(|| {
+                Ok(lock_storage(&storage)?.snapshots().delete_many(&ids)?)
+            });
             busy.store(false, Ordering::Release);
             let message = match result {
                 Ok(deletion) => {
@@ -458,10 +459,13 @@ fn install_exclusion(
             let identity = identity.context(tr!("请先在主界面选择一个应用"))?;
             let storage = lock_storage(&storage)?;
             let excluded = storage
-                .snapshot_exclusions()?
+                .snapshots()
+                .exclusions()?
                 .iter()
                 .any(|candidate| candidate == &identity);
-            storage.set_snapshot_excluded(&identity, !excluded, unix_time_ms())?;
+            storage
+                .snapshots()
+                .set_excluded(&identity, !excluded, unix_time_ms())?;
             Ok(if excluded {
                 tr!("已从快照排除名单恢复所选应用").to_owned()
             } else {
@@ -566,9 +570,9 @@ fn update_and_refresh_snapshot_policy(
 ) {
     let result = snapshot::run_heavy_task(|| -> Result<()> {
         let storage = lock_storage(storage)?;
-        let mut policy = storage.snapshot_policy()?;
+        let mut policy = storage.snapshots().policy()?;
         update(&mut policy);
-        storage.set_snapshot_policy(policy, unix_time_ms())?;
+        storage.snapshots().set_policy(policy, unix_time_ms())?;
         snapshot::wake_scheduler();
         storage.apply_retention(unix_time_ms())?;
         Ok(())
@@ -607,10 +611,14 @@ pub(crate) fn refresh_snapshot_panel(
             return Ok(false);
         };
         (
-            storage.snapshot_policy()?,
-            storage.snapshot_exclusions()?,
-            storage.list_snapshot_slots(range_started, range_ended, SNAPSHOTS_LISTED)?,
-            storage.count_snapshot_slots(range_started, range_ended)?,
+            storage.snapshots().policy()?,
+            storage.snapshots().exclusions()?,
+            storage
+                .snapshots()
+                .list_slots(range_started, range_ended, SNAPSHOTS_LISTED)?,
+            storage
+                .snapshots()
+                .count_slots(range_started, range_ended)?,
         )
     };
     let truncated = listed.len() >= SNAPSHOTS_LISTED;
