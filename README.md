@@ -179,6 +179,7 @@ cargo build --release -p timelens-app -p timelens-collector
 - Collector self-check: `cargo run -p timelens-collector -- --observe-windows-once` or `-- --observe-window-events-seconds 10`.
 - Generate synthetic data: `cargo run -p timelens-storage --example design_fixture -- <empty dir>`.
 - Headless screenshots: in a debug build, set `TIMELENS_QA_CAPTURE=<screenshot dir>` and `TIMELENS_QA_HEADLESS=1`. The app renders the main pages in memory one after another and saves screenshots, without opening a window or interfering with an installed Timelens. The images in this README were produced this way.
+- Pull request screenshots: pull requests that touch the code run the UI capture workflow, which captures the main pages over synthetic data; the screenshots are in the run's `ui-capture` artifact (kept for 3 days).
 - Installer regression tests: `Invoke-Pester -Script .\installer\tests\startup.Tests.ps1` (Pester 3.4.0).
 - Releasing: bump `version` in `Cargo.toml`, then push a `v<version>` tag (for example `v0.1.1`). The Release workflow checks that the tag matches, builds the installer and creates a draft GitHub release with its SHA-256; edit the notes and publish it by hand.
 - `coordinated_clear_removes_offline_collector_artifacts` needs the collector's single-instance lock, so it fails while an installed collector is running.

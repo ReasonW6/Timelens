@@ -25,7 +25,7 @@ cargo test --workspace --release -- --test-threads=2
 - `coordinated_clear_removes_offline_collector_artifacts` 需要拿到采集器单实例锁，已安装的 Timelens 采集器在运行时会失败。
 - 安装器回归：`Invoke-Pester -Script .\installer\tests\startup.Tests.ps1`（Pester 3.4.0）。
 - 安装包：先 `cargo build --release -p timelens-app -p timelens-collector`，再 `& '.\.tools\innosetup-7.0.2-x64\ISCC.exe' 'installer\Timelens.iss'`，产物在 `dist/`（安装器版本取自 release 构建，即 `Cargo.toml`）。
-- `ui-capture.yml`（PR 和手动触发）在 Windows 上用 `design_fixture` 生成合成数据，再以 `TIMELENS_QA_CAPTURE` + `TIMELENS_QA_HEADLESS=1` 跑调试构建（runner 是关了 UAC 的管理员，而 Timelens 拒绝提权运行，所以这两步在 runner 上临时建一个普通用户来跑），把各页面截图转成 PNG 作为 artifact 上传（同时以 base64 写进作业日志，给拿不到 artifact 存储的地方用）；新增页面时把它加进 `qa.rs` 的 `STEPS`，就会出现在截图里。
+- `ui-capture.yml`（改到代码的 PR 和手动触发；推到 main 时只构建，给 PR 留缓存）在 Windows 上用 `design_fixture` 生成合成数据，再以 `TIMELENS_QA_CAPTURE` + `TIMELENS_QA_HEADLESS=1` 跑调试构建（runner 是关了 UAC 的管理员，而 Timelens 拒绝提权运行，所以这两步在 runner 上临时建一个普通用户来跑），把各页面截图转成 PNG 作为 artifact 上传（保留 3 天；手动触发时勾选 `screenshots_in_log` 会同时以 base64 写进作业日志，给拿不到 artifact 存储的地方用）。任何一帧没截到或没写出，QA 运行以 1 退出，这一步失败；新增页面时把它加进 `qa.rs` 的 `STEPS`，就会出现在截图里。
 - 其他工作流：`audit.yml` 在 `Cargo.lock` 变动时和每周跑 `cargo audit`；`release.yml` 由 `v<版本>` 标签触发（先改 `Cargo.toml` 的 `version`，标签不匹配会失败），构建安装包并创建草稿 Release，需人工发布。
 
 本地运行与调试：

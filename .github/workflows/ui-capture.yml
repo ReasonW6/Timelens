@@ -3,9 +3,33 @@
 # dataset, and uploads the frames as PNGs. Build, lint and tests stay in ci.yml.
 name: UI capture
 
+# Pushes to main only build, so that rust-cache saves a cache there that pull requests
+# can restore (a pull request can read its own caches and its base branch's).
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ui-capture.yml'
   pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ui-capture.yml'
   workflow_dispatch:
+    inputs:
+      screenshots_in_log:
+        description: Also write the PNGs into the job log as base64
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: ui-capture-${{ github.ref }}
@@ -41,6 +65,8 @@ jobs:
       # an elevated token here). So the dataset and the capture run as a throwaway
       # standard user created on this runner, from copies of the two programs.
       - name: Dataset and capture as a standard user
+        if: github.event_name != 'push'
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $work = 'C:\qa'
@@ -76,10 +102,10 @@ jobs:
             -Credential $credential -LoadUserProfile -WorkingDirectory $work -Wait -PassThru `
             -RedirectStandardOutput $out -RedirectStandardError $err
           Get-Content $out, $err -ErrorAction SilentlyContinue
-          if ($p.ExitCode -ne 0) { Write-Error "the standard-user run exited with $($p.ExitCode)"; exit 1 }
 
-          $bmps = Get-ChildItem $frames -Filter *.bmp -ErrorAction SilentlyContinue
-          if (-not $bmps) { Write-Error 'no frames were written'; exit 1 }
+          # Convert whatever was written before checking the exit code, so a failed run
+          # still shows which page it got to. The QA run exits with 1 if any frame failed.
+          $bmps = @(Get-ChildItem $frames -Filter *.bmp -ErrorAction SilentlyContinue)
           Add-Type -AssemblyName System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
           foreach ($f in $bmps) {
@@ -88,9 +114,11 @@ jobs:
             $img.Dispose()
           }
           Write-Host "$($bmps.Count) frames"
+          if ($p.ExitCode -ne 0) { Write-Error "the standard-user run exited with $($p.ExitCode)"; exit 1 }
+          if ($bmps.Count -eq 0) { Write-Error 'no frames were written'; exit 1 }
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.event_name != 'push'
         with:
           name: ui-capture
           path: shots
@@ -99,8 +127,9 @@ jobs:
 
       # The same PNGs, base64 in a collapsed log group, for readers that can reach the
       # job log but not the artifact storage. Lines: "PNG <name>", the data, "END PNG".
+      # Only on request: the log is public and outlives the 3-day artifact.
       - name: Screenshots in the log
-        if: always()
+        if: always() && inputs.screenshots_in_log
         shell: pwsh
         run: |
           foreach ($f in Get-ChildItem shots -Filter *.png -ErrorAction SilentlyContinue) {
