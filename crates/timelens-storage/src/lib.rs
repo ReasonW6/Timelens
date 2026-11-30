@@ -58,7 +58,7 @@ use timelens_ipc::{
     TrayTransitionKind, WindowObservation, WindowTransitionKind, collector_event,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, LocalFree},
+    Foundation::LocalFree,
     Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
         CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -763,10 +763,9 @@ fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
         )
     } == 0
     {
-        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-        let status = unsafe { GetLastError() };
+        let status = last_os_error_code();
         let _ = fs::remove_file(&temporary);
-        return Err(StorageError::DataProtection(status as i32));
+        return Err(StorageError::DataProtection(status));
     }
     Ok(())
 }
@@ -2307,12 +2306,14 @@ fn protect_data(plain: &[u8]) -> Result<Vec<u8>> {
         )
     } == 0
     {
-        return Err(StorageError::DataProtection(
-            // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-            unsafe { GetLastError() } as i32,
-        ));
+        return Err(StorageError::DataProtection(last_os_error_code()));
     }
     copy_local_blob(output)
+}
+
+/// The calling thread's last Windows error code, read right after a failed call.
+fn last_os_error_code() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or_default()
 }
 
 fn unprotect_data(protected: &[u8]) -> Result<Vec<u8>> {
@@ -2339,10 +2340,7 @@ fn unprotect_data(protected: &[u8]) -> Result<Vec<u8>> {
         )
     } == 0
     {
-        return Err(StorageError::DataProtection(
-            // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-            unsafe { GetLastError() } as i32,
-        ));
+        return Err(StorageError::DataProtection(last_os_error_code()));
     }
     if !description.is_null() {
         // SAFETY: DPAPI allocated `description` with LocalAlloc; it is freed once and not used afterwards.

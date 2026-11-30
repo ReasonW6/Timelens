@@ -746,7 +746,7 @@ struct OwnedBitmap(HBITMAP);
 impl Drop for OwnedBitmap {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: The guard owns the bitmap and deletes it once, after it was selected out of its DC.
+            // SAFETY: The guard owns the bitmap and deletes it once, when it is no longer selected into any DC.
             let _ = unsafe { DeleteObject(self.0.into()) };
         }
     }

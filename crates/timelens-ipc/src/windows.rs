@@ -13,7 +13,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
@@ -104,13 +104,13 @@ impl SingleInstanceGuard {
             unsafe { CloseHandle(handle) };
             return Ok(true);
         }
-        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-        match unsafe { GetLastError() } {
-            ERROR_FILE_NOT_FOUND => Ok(false),
+        let error = io::Error::last_os_error();
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_FILE_NOT_FOUND) => Ok(false),
             // An elevated collector's mutex denies this process, which still proves
             // that it exists.
-            ERROR_ACCESS_DENIED => Ok(true),
-            status => Err(io::Error::from_raw_os_error(status as i32).into()),
+            Some(ERROR_ACCESS_DENIED) => Ok(true),
+            _ => Err(error.into()),
         }
     }
 
@@ -119,8 +119,8 @@ impl SingleInstanceGuard {
         // SAFETY: `name` is a NUL-terminated wide string that outlives the call, and null attributes give the default security.
         let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         let handle = OwnedHandle::new(handle)?;
-        // SAFETY: Reads the calling thread's last-error value, which CreateMutexW just set; no pointers are involved.
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // CreateMutexW sets ERROR_ALREADY_EXISTS even when it succeeds, if the mutex was there.
+        if io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(IpcError::PeerAuthentication(format!(
                 "another Timelens {} already owns this user session",
                 component.to_ascii_lowercase()
@@ -510,12 +510,11 @@ fn connect_server(pipe: &OwnedHandle) -> Result<()> {
     if unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0 {
         return Ok(());
     }
-    // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-    let error = unsafe { GetLastError() };
-    if error == ERROR_PIPE_CONNECTED {
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
         Ok(())
     } else {
-        Err(io::Error::from_raw_os_error(error as i32).into())
+        Err(error.into())
     }
 }
 

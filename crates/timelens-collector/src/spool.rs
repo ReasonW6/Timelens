@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     mem::size_of,
     os::windows::ffi::OsStrExt,
     os::windows::fs::OpenOptionsExt,
@@ -16,7 +16,7 @@ use timelens_ipc::{
     COLLECTOR_TRAY_STATE_FILE, EventBatch, TrayTransition,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, LocalFree},
+    Foundation::LocalFree,
     Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
         CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -350,10 +350,9 @@ impl PendingSpool {
             )
         } == 0
         {
-            // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-            let status = unsafe { GetLastError() };
+            let error = io::Error::last_os_error();
             let _ = fs::remove_file(&temporary);
-            bail!("collector tray state replacement failed with status {status}");
+            bail!("collector tray state replacement failed: {error}");
         }
         Ok(())
     }
@@ -587,10 +586,9 @@ fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
         )
     } == 0
     {
-        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-        let status = unsafe { GetLastError() };
+        let error = io::Error::last_os_error();
         let _ = fs::remove_file(&temporary);
-        bail!("collector spool key replacement failed with status {status}");
+        bail!("collector spool key replacement failed: {error}");
     }
     Ok(())
 }
@@ -649,9 +647,10 @@ fn protect_data(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         )
     } == 0
     {
-        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-        let status = unsafe { GetLastError() };
-        bail!("collector spool encryption failed with status {status}");
+        bail!(
+            "collector spool encryption failed: {}",
+            io::Error::last_os_error()
+        );
     }
     copy_local_blob(output)
 }
@@ -674,9 +673,10 @@ fn unprotect_data(protected: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         )
     } == 0
     {
-        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
-        let status = unsafe { GetLastError() };
-        bail!("collector spool decryption failed with status {status}");
+        bail!(
+            "collector spool decryption failed: {}",
+            io::Error::last_os_error()
+        );
     }
     if !description.is_null() {
         // SAFETY: DPAPI allocated `description` with LocalAlloc; it is freed once and not used afterwards.
