@@ -2,12 +2,14 @@
 
 mod categories;
 mod collection;
-mod milestone3;
+mod coverage;
+mod crypto;
 mod portable;
 mod recovery;
 mod refusal;
 mod relocation;
 mod snapshot_container;
+mod snapshots;
 mod timeline_cache;
 mod timeline_series;
 pub use categories::{
@@ -20,9 +22,10 @@ pub use refusal::{Refusal, set_refusal_text};
 pub use relocation::RelocationStep;
 pub use timeline_series::TimelineSeries;
 
-pub use milestone3::{
-    CoverageGap, SnapshotDeletion, SnapshotDisplay, SnapshotImage, SnapshotMissingReason,
-    SnapshotPolicy, SnapshotSlot, SnapshotStoreRequest, SnapshotTrigger,
+pub use coverage::CoverageGap;
+pub use snapshots::{
+    SnapshotDeletion, SnapshotDisplay, SnapshotImage, SnapshotMissingReason, SnapshotPolicy,
+    SnapshotSlot, SnapshotStoreRequest, SnapshotTrigger,
 };
 
 use std::{
@@ -1359,6 +1362,17 @@ fn union_duration_ms(intervals: &[(i64, i64)]) -> u64 {
 
 fn nonnegative_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or_default()
+}
+
+pub(crate) fn row_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value = row.get::<_, i64>(index)?;
+    u64::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
 }
 
 fn to_sql_u64(value: u64, label: &str) -> Result<i64> {

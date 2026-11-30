@@ -451,7 +451,7 @@ mod tests {
                 },
                 "CollectionPaused":collection.paused,
                 "CollectionRevision":collection.revision,
-                "CollectionPolicySha256":hex::encode(milestone3::sha256(&serde_json::to_vec(&collection).unwrap()).unwrap()),
+                "CollectionPolicySha256":hex::encode(crypto::sha256(&serde_json::to_vec(&collection).unwrap()).unwrap()),
                 "CollectorBatches":s.connection.query_row("SELECT COUNT(*) FROM collector_batches",[],|r|r.get::<_,i64>(0)).unwrap(),
                 "SnapshotSlots":s.connection.query_row("SELECT COUNT(*) FROM snapshot_slots WHERE result='success'",[],|r|r.get::<_,i64>(0)).unwrap(),
                 "LastScheduledSlotUtcMs":s.connection.query_row("SELECT MAX(slot_started_utc_ms) FROM snapshot_slots WHERE trigger='scheduled'",[],|r|r.get::<_,Option<i64>>(0)).unwrap(),

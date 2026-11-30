@@ -13,13 +13,11 @@ use chrono::{Days, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::milestone3::{
-    SnapshotDeletion, SnapshotRetentionOutcome, decrypt_snapshot, encrypt_snapshot,
-    random_snapshot_file_name, row_u64, sha256, snapshot_pixel_hash,
-};
+use super::crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256};
+use super::snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash};
 use super::{
     Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError, load_key,
-    random_key, to_sql_u64,
+    random_key, row_u64, to_sql_u64,
 };
 
 pub(crate) const MAGIC: &[u8; 8] = b"TLSDAY\0\x01";
@@ -1153,7 +1151,7 @@ pub(crate) mod tests {
             let bytes =
                 encrypt_snapshot(&load_key(&storage.key_path).unwrap(), &plain, &hash).unwrap();
             let path = storage.snapshot_directory().join(name);
-            super::super::milestone3::write_new_file(&path, &bytes).unwrap();
+            super::super::snapshots::write_new_file(&path, &bytes).unwrap();
             originals.push((path, bytes));
         }
         for name in storage.snapshot_container_files().unwrap() {

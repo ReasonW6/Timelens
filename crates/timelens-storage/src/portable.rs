@@ -2,8 +2,9 @@
 //! Plain SQLite exists only in memory. Replacement commits in one SQLite transaction;
 //! newly encrypted blobs are installed first and unreferenced blobs are reconciled later.
 use super::*;
-use milestone3::{encrypt_snapshot, random_snapshot_file_name, sha256, snapshot_pixel_hash};
+use crypto::{encrypt_snapshot, random_snapshot_file_name, sha256};
 use serde::{Deserialize, Serialize};
+use snapshots::snapshot_pixel_hash;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Seek},
@@ -389,10 +390,7 @@ impl Storage {
                 .map_err(|_| StorageError::Refused(Refusal::ImageHashInvalid))?;
             let encrypted = encrypt_snapshot(&key, &bytes, &hash)?;
             let name = random_snapshot_file_name()?;
-            milestone3::write_new_file(
-                &directory.path().join("snapshots").join(&name),
-                &encrypted,
-            )?;
+            snapshots::write_new_file(&directory.path().join("snapshots").join(&name), &encrypted)?;
             storage.connection.execute(
                 "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                 params![name, encrypted.len() as i64, id],
@@ -439,7 +437,7 @@ impl Storage {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    milestone3::row_u64(r, 2)?,
+                    row_u64(r, 2)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

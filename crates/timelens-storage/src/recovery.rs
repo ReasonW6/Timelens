@@ -265,13 +265,13 @@ impl Storage {
                 }
                 let plain = plain?;
                 if plain.len() as u64 != size
-                    || milestone3::snapshot_pixel_hash(&plain, width, height)? != hash
+                    || snapshots::snapshot_pixel_hash(&plain, width, height)? != hash
                 {
                     return Err(StorageError::Refused(Refusal::SnapshotPixelsUnverifiable));
                 }
-                let name = milestone3::random_snapshot_file_name()?;
-                let bytes = milestone3::encrypt_snapshot(&key, &plain, &hash)?;
-                milestone3::write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
+                let name = crypto::random_snapshot_file_name()?;
+                let bytes = crypto::encrypt_snapshot(&key, &plain, &hash)?;
+                snapshots::write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
                 repaired.connection.execute(
                     "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                     params![name, bytes.len() as i64, id],

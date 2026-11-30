@@ -1,26 +1,15 @@
 use std::{
-    ffi::c_void,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
 };
 
 use rusqlite::{OptionalExtension, params};
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE, BCRYPT_KEY_HANDLE,
-    BCRYPT_SHA256_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCloseAlgorithmProvider,
-    BCryptDecrypt, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey,
-    BCryptHash, BCryptOpenAlgorithmProvider, BCryptSetProperty,
-};
 
-use super::{Result, Storage, StorageError, to_sql_u64};
+use super::crypto::sha256;
+use super::{Result, Storage, StorageError, row_u64, to_sql_u64};
 
 const SNAPSHOT_DIRECTORY: &str = "snapshots";
-const SNAPSHOT_MAGIC: &[u8; 8] = b"TLSNAP\0\x01";
-const SNAPSHOT_NONCE_BYTES: usize = 12;
-const SNAPSHOT_TAG_BYTES: usize = 16;
 const VALID_INTERVALS: &[u32] = &[1, 3, 5, 10, 15, 30, 60];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,14 +173,6 @@ pub struct SnapshotSlot {
 pub struct SnapshotImage {
     pub slot: SnapshotSlot,
     pub webp: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CoverageGap {
-    pub data_class: String,
-    pub started_utc_ms: i64,
-    pub ended_utc_ms: i64,
-    pub reason: String,
 }
 
 /// The outcome of deleting several snapshot images at once.
@@ -458,79 +439,6 @@ impl Storage {
         self.delete_snapshots_from_containers(slot_ids, SnapshotMissingReason::UserDeleted)
     }
 
-    /// How much of the range was observed, and every interval with missing data.
-    pub fn data_coverage(&self, start: i64, end: i64) -> Result<(u64, Vec<CoverageGap>)> {
-        let mut observed = self.connection.prepare("SELECT first_observed_utc_ms,last_observed_utc_ms FROM collector_runs WHERE first_observed_utc_ms<?2 AND last_observed_utc_ms>?1")?;
-        let mut intervals = observed
-            .query_map(params![start, end], |r| {
-                Ok((r.get::<_, i64>(0)?.max(start), r.get::<_, i64>(1)?.min(end)))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        intervals.sort_unstable();
-        let mut union = Vec::<(i64, i64)>::new();
-        for (s, e) in intervals {
-            if let Some(last) = union.last_mut()
-                && s <= last.1
-            {
-                last.1 = last.1.max(e);
-            } else {
-                union.push((s, e));
-            }
-        }
-        let mut missing = vec![];
-        let mut cursor = start;
-        for (s, e) in &union {
-            if *s > cursor {
-                missing.push(CoverageGap {
-                    started_utc_ms: cursor,
-                    ended_utc_ms: *s,
-                    data_class: "activity".into(),
-                    reason: "unobserved".into(),
-                });
-            }
-            cursor = cursor.max(*e);
-        }
-        if cursor < end {
-            missing.push(CoverageGap {
-                started_utc_ms: cursor,
-                ended_utc_ms: end,
-                data_class: "activity".into(),
-                reason: "unobserved".into(),
-            });
-        }
-        let mut gaps = self.connection.prepare("SELECT data_class,started_utc_ms,ended_utc_ms,reason FROM data_availability WHERE started_utc_ms<?2 AND ended_utc_ms>?1")?;
-        for row in gaps.query_map(params![start, end], |r| {
-            Ok(CoverageGap {
-                data_class: r.get(0)?,
-                started_utc_ms: r.get::<_, i64>(1)?.max(start),
-                ended_utc_ms: r.get::<_, i64>(2)?.min(end),
-                reason: r.get(3)?,
-            })
-        })? {
-            missing.push(row?);
-        }
-        let mut system=self.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE kind IN ('global_pause','privacy_exclusion','session_disconnected','secure_desktop','clock_discontinuity') AND started_utc_ms<?2 AND ended_utc_ms>?1")?;
-        for row in system.query_map(params![start, end], |r| {
-            Ok(CoverageGap {
-                data_class: "activity".into(),
-                reason: r.get(0)?,
-                started_utc_ms: r.get::<_, i64>(1)?.max(start),
-                ended_utc_ms: r.get::<_, i64>(2)?.min(end),
-            })
-        })? {
-            missing.push(row?);
-        }
-        let uncovered = missing
-            .iter()
-            .filter(|g| g.data_class == "activity")
-            .map(|g| (g.started_utc_ms, g.ended_utc_ms))
-            .collect::<Vec<_>>();
-        Ok((
-            (end - start) as u64 - super::union_duration_ms(&uncovered).min((end - start) as u64),
-            missing,
-        ))
-    }
-
     pub(crate) fn remove_all_snapshot_files(&self) -> Result<()> {
         let directory = self.snapshot_directory();
         let Ok(entries) = fs::read_dir(&directory) else {
@@ -605,17 +513,6 @@ fn validate_slot(
     Ok(())
 }
 
-pub(crate) fn row_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
-    let value = row.get::<_, i64>(index)?;
-    u64::try_from(value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Integer,
-            Box::new(error),
-        )
-    })
-}
-
 fn snapshot_slot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotSlot> {
     let trigger = row.get::<_, String>(11)?;
     let result = row.get::<_, String>(12)?;
@@ -672,213 +569,11 @@ pub(crate) fn snapshot_pixel_hash(webp: &[u8], width: u32, height: u32) -> Resul
     sha256(pixels.as_raw())
 }
 
-pub(crate) fn random_snapshot_file_name() -> Result<String> {
-    let mut random = [0_u8; 16];
-    let status = unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            random.as_mut_ptr(),
-            random.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    nt_success(status, "snapshot file-name generation")?;
-    Ok(format!("{}.tlsnap", hex::encode(random)))
-}
-
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
-}
-
-pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
-    let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
-    let status =
-        unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, null(), 0) };
-    nt_success(status, "snapshot SHA-256 provider open")?;
-    let mut output = [0_u8; 32];
-    let status = unsafe {
-        BCryptHash(
-            algorithm,
-            null(),
-            0,
-            bytes.as_ptr(),
-            u32::try_from(bytes.len())
-                .map_err(|_| StorageError::Integrity("snapshot is too large to hash".to_owned()))?,
-            output.as_mut_ptr(),
-            output.len() as u32,
-        )
-    };
-    unsafe {
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-    }
-    nt_success(status, "snapshot SHA-256")?;
-    Ok(output)
-}
-
-pub(crate) fn encrypt_snapshot(key: &[u8], plain: &[u8], hash: &[u8; 32]) -> Result<Vec<u8>> {
-    let mut nonce = [0_u8; SNAPSHOT_NONCE_BYTES];
-    let status = unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            nonce.as_mut_ptr(),
-            nonce.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    nt_success(status, "snapshot nonce generation")?;
-    let mut tag = [0_u8; SNAPSHOT_TAG_BYTES];
-    let cipher = aes_gcm(key, plain, hash, &mut nonce, &mut tag, true)?;
-    let mut output = Vec::with_capacity(
-        SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES + SNAPSHOT_TAG_BYTES + cipher.len(),
-    );
-    output.extend_from_slice(SNAPSHOT_MAGIC);
-    output.extend_from_slice(&nonce);
-    output.extend_from_slice(&tag);
-    output.extend_from_slice(&cipher);
-    Ok(output)
-}
-
-pub(crate) fn decrypt_snapshot(key: &[u8], encrypted: &[u8], hash: &[u8; 32]) -> Result<Vec<u8>> {
-    let header = SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES + SNAPSHOT_TAG_BYTES;
-    if encrypted.len() <= header || &encrypted[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC {
-        return Err(StorageError::Integrity(
-            "snapshot encrypted file header is invalid".to_owned(),
-        ));
-    }
-    let mut nonce = [0_u8; SNAPSHOT_NONCE_BYTES];
-    nonce.copy_from_slice(
-        &encrypted[SNAPSHOT_MAGIC.len()..SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES],
-    );
-    let mut tag = [0_u8; SNAPSHOT_TAG_BYTES];
-    tag.copy_from_slice(&encrypted[SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES..header]);
-    aes_gcm(key, &encrypted[header..], hash, &mut nonce, &mut tag, false)
-}
-
-fn aes_gcm(
-    key_bytes: &[u8],
-    input: &[u8],
-    hash: &[u8; 32],
-    nonce: &mut [u8; SNAPSHOT_NONCE_BYTES],
-    tag: &mut [u8; SNAPSHOT_TAG_BYTES],
-    encrypting: bool,
-) -> Result<Vec<u8>> {
-    if key_bytes.len() != 32 || input.len() > u32::MAX as usize {
-        return Err(StorageError::Integrity(
-            "snapshot encryption input is invalid".to_owned(),
-        ));
-    }
-    let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
-    let status =
-        unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_AES_ALGORITHM, null(), 0) };
-    nt_success(status, "snapshot AES provider open")?;
-    let mode = "ChainingModeGCM\0".encode_utf16().collect::<Vec<_>>();
-    let status = unsafe {
-        BCryptSetProperty(
-            algorithm.cast(),
-            BCRYPT_CHAINING_MODE,
-            mode.as_ptr().cast(),
-            (mode.len() * 2) as u32,
-            0,
-        )
-    };
-    if let Err(error) = nt_success(status, "snapshot AES-GCM mode") {
-        unsafe {
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-        }
-        return Err(error);
-    }
-    let mut key: BCRYPT_KEY_HANDLE = null_mut();
-    let status = unsafe {
-        BCryptGenerateSymmetricKey(
-            algorithm,
-            &mut key,
-            null_mut(),
-            0,
-            key_bytes.as_ptr(),
-            key_bytes.len() as u32,
-            0,
-        )
-    };
-    if let Err(error) = nt_success(status, "snapshot AES key import") {
-        unsafe {
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-        }
-        return Err(error);
-    }
-    let mut aad = Vec::with_capacity(SNAPSHOT_MAGIC.len() + hash.len());
-    aad.extend_from_slice(SNAPSHOT_MAGIC);
-    aad.extend_from_slice(hash);
-    let mut auth = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
-        cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
-        dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-        pbNonce: nonce.as_mut_ptr(),
-        cbNonce: nonce.len() as u32,
-        pbAuthData: aad.as_mut_ptr(),
-        cbAuthData: aad.len() as u32,
-        pbTag: tag.as_mut_ptr(),
-        cbTag: tag.len() as u32,
-        ..Default::default()
-    };
-    let mut output = vec![0_u8; input.len()];
-    let mut output_bytes = 0_u32;
-    let status = if encrypting {
-        unsafe {
-            BCryptEncrypt(
-                key,
-                input.as_ptr(),
-                input.len() as u32,
-                (&mut auth as *mut BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO).cast::<c_void>(),
-                null_mut(),
-                0,
-                output.as_mut_ptr(),
-                output.len() as u32,
-                &mut output_bytes,
-                0,
-            )
-        }
-    } else {
-        unsafe {
-            BCryptDecrypt(
-                key,
-                input.as_ptr(),
-                input.len() as u32,
-                (&mut auth as *mut BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO).cast::<c_void>(),
-                null_mut(),
-                0,
-                output.as_mut_ptr(),
-                output.len() as u32,
-                &mut output_bytes,
-                0,
-            )
-        }
-    };
-    unsafe {
-        BCryptDestroyKey(key);
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-    }
-    nt_success(
-        status,
-        if encrypting {
-            "snapshot encryption"
-        } else {
-            "snapshot decryption"
-        },
-    )?;
-    output.truncate(output_bytes as usize);
-    Ok(output)
-}
-
-fn nt_success(status: i32, operation: &str) -> Result<()> {
-    if status < 0 {
-        Err(StorageError::Integrity(format!(
-            "{operation} failed with NTSTATUS {status:#010x}"
-        )))
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
