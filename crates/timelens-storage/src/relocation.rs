@@ -432,7 +432,10 @@ mod tests {
         let error = storage
             .relocate(&parent.path().join("Other"), |_| Ok(()), |_, _, _| {})
             .unwrap_err();
-        assert!(error.to_string().contains("无法在这个位置创建目录"));
+        assert!(matches!(
+            error,
+            StorageError::Refused(Refusal::DestinationNotWritable)
+        ));
         assert_eq!(storage.data_directory(), target);
     }
     #[test]
