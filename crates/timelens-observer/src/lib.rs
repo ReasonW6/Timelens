@@ -187,7 +187,9 @@ pub struct WindowObserver {
 
 impl WindowObserver {
     pub fn new() -> Result<Self> {
+        // SAFETY: Initializes COM for this thread; the matching CoUninitialize runs in Drop on the same thread.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        // SAFETY: COM is initialized on this thread, and the CLSID is a static GUID.
         let virtual_desktop: Option<IVirtualDesktopManager> =
             unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok();
         Ok(Self {
@@ -259,6 +261,7 @@ impl WindowObserver {
                 close_tracked(&mut self.tracked, handle, utc, mono, &mut transitions);
             }
             let hwnd = HWND(handle as *mut _);
+            // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
             if self.tracked.contains_key(&handle) || unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
                 handles.insert(handle);
             }
@@ -271,6 +274,7 @@ impl WindowObserver {
                 .filter(|o| o.focused)
                 .map(|_| *handle)
         }));
+        // SAFETY: Takes no arguments and only returns a window handle.
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_invalid() {
             handles.insert(window_id(foreground) as usize);
@@ -288,6 +292,7 @@ impl WindowObserver {
         full: bool,
         mut transitions: Vec<WindowTransition>,
     ) -> Result<ReconcileResult> {
+        // SAFETY: Takes no arguments and only returns a window handle.
         let foreground = unsafe { GetForegroundWindow() };
         let observed_at_utc_ms = unix_time_ms();
         let monotonic_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -531,6 +536,7 @@ impl WinEventMonitor {
         *WINDOW_EVENTS.lock().unwrap_or_else(|e| e.into_inner()) = WindowEvents::default();
         let mut hooks = Vec::with_capacity(WIN_EVENT_RANGES.len());
         for (start, end) in WIN_EVENT_RANGES {
+            // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program; out-of-context hooks need no module handle.
             let hook = unsafe {
                 SetWinEventHook(
                     start,
@@ -560,6 +566,7 @@ impl WinEventMonitor {
 
     pub fn wait_for_events(&self, timeout: Duration) -> WindowEvents {
         let timeout_ms = message_wait_ms(timeout);
+        // SAFETY: Waits on no handles, only on this thread's message queue.
         unsafe {
             MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
@@ -577,6 +584,7 @@ fn message_wait_ms(timeout: Duration) -> u32 {
 impl Drop for WinEventMonitor {
     fn drop(&mut self) {
         for hook in self.hooks.drain(..) {
+            // SAFETY: `hook` came from SetWinEventHook and is removed once.
             let _ = unsafe { UnhookWinEvent(hook) };
         }
     }
@@ -615,6 +623,7 @@ unsafe extern "system" fn win_event_callback(
 
 fn pump_messages() {
     let mut message = MSG::default();
+    // SAFETY: `message` is a live local that each PeekMessageW fills before it is translated and dispatched.
     unsafe {
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&message);
@@ -627,6 +636,7 @@ struct ComApartment(PhantomData<Rc<()>>);
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        // SAFETY: Balances the CoInitializeEx in `new`, on the thread that owns this value.
         unsafe { CoUninitialize() };
     }
 }
@@ -794,12 +804,14 @@ fn classify(input: ClassifierInput) -> Classification {
 
 fn enumerate_windows() -> windows::core::Result<Vec<HWND>> {
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `&mut Vec<HWND>` that `enumerate_windows` passes, and EnumWindows calls back synchronously while that borrow is alive.
         let windows = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
         windows.push(hwnd);
         true.into()
     }
 
     let mut windows = Vec::new();
+    // SAFETY: The callback only runs during this call, and `windows` outlives it.
     unsafe { EnumWindows(Some(callback), LPARAM(&mut windows as *mut _ as isize)) }?;
     Ok(windows)
 }
@@ -809,25 +821,34 @@ fn inspect_window(
     foreground: HWND,
     virtual_desktop: Option<&IVirtualDesktopManager>,
 ) -> Option<WindowFacts> {
+    // SAFETY: Takes a window handle by value; any value is allowed.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return None;
     }
 
     let mut process_id = 0_u32;
+    // SAFETY: `hwnd` may be stale, which the call reports as process 0; `process_id` is a live out value.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
     if process_id == 0 {
         return None;
     }
 
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call fail.
     let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return 0.
     let extended_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return false.
     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return false.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     let cloak = window_cloak(hwnd);
     let rect = window_rect(hwnd);
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
     let monitor_present = !unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }.is_invalid();
     let (on_current_virtual_desktop, virtual_desktop_id) = virtual_desktop
+        // SAFETY: `manager` is a live COM interface on this thread and the window handle is passed by value.
         .map(|manager| unsafe {
             (
                 manager
@@ -887,12 +908,14 @@ fn process_info(process_id: u32) -> Option<ProcessInfo> {
 }
 
 fn read_process_info(process_id: u32) -> Option<ProcessInfo> {
+    // SAFETY: Takes only flags and a process id; the result is checked and wrapped so the handle is closed.
     let handle =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
     let handle = ProcessHandle(handle);
     let started_at_100ns = process_start_time(handle.0)?;
     let mut path_buffer = vec![0_u16; 32_768];
     let mut path_length = path_buffer.len() as u32;
+    // SAFETY: `handle` is open, and `path_buffer` holds the `path_length` UTF-16 units the call may write.
     let path = unsafe {
         QueryFullProcessImageNameW(
             handle.0,
@@ -953,16 +976,19 @@ fn helper_launcher(process_id: u32, started_at_100ns: u64, helper: &str) -> Opti
 }
 
 fn parent_process_id(process_id: u32) -> Option<u32> {
+    // SAFETY: Takes only flags; the result is checked and wrapped so the handle is closed.
     let snapshot = ProcessHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?);
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
+    // SAFETY: `snapshot` is open and `entry.dwSize` is set, as the call requires.
     let mut found = unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok();
     while found {
         if entry.th32ProcessID == process_id {
             return Some(entry.th32ParentProcessID);
         }
+        // SAFETY: `snapshot` is open and `entry.dwSize` is set, as the call requires.
         found = unsafe { Process32NextW(snapshot.0, &mut entry) }.is_ok();
     }
     None
@@ -990,6 +1016,7 @@ fn cached_process_info(
 }
 
 fn process_creation_time(process_id: u32) -> Option<u64> {
+    // SAFETY: Takes only flags and a process id; the result is checked and wrapped so the handle is closed.
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
         .ok()
         .and_then(|handle| {
@@ -1003,6 +1030,7 @@ fn process_start_time(handle: HANDLE) -> Option<u64> {
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
+    // SAFETY: The caller keeps `handle` open, and all four out pointers are live locals.
     unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }.ok()?;
     Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
 }
@@ -1012,11 +1040,13 @@ fn query_process_string(
     function: unsafe fn(HANDLE, *mut u32, Option<PWSTR>) -> windows::Win32::Foundation::WIN32_ERROR,
 ) -> Option<String> {
     let mut length = 0_u32;
+    // SAFETY: `function` is one of the package-name APIs; with no buffer it only writes the required length into the live `length`.
     let _ = unsafe { function(handle, &mut length, None) };
     if length == 0 {
         return None;
     }
     let mut buffer = vec![0_u16; length as usize];
+    // SAFETY: `buffer` holds `length` UTF-16 units, as the call above asked for.
     if unsafe { function(handle, &mut length, Some(PWSTR(buffer.as_mut_ptr()))) }.0 != 0 {
         return None;
     }
@@ -1071,12 +1101,17 @@ fn resolve_identity(hwnd: HWND, process: &ProcessInfo) -> Option<ResolvedIdentit
 }
 
 fn window_app_user_model_id(hwnd: HWND) -> Option<String> {
+    // SAFETY: Window handles are passed by value; COM is initialized on the observer thread that calls this.
     let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    // SAFETY: `store` is a live property store and the key is a static PROPERTYKEY.
     let value = unsafe { store.GetValue(&APP_USER_MODEL_ID) }.ok()?;
+    // SAFETY: `value` is a live PROPVARIANT that the store returned.
     let text = unsafe { PropVariantToStringAlloc(&value) }.ok()?;
+    // SAFETY: PropVariantToStringAlloc succeeded, so `text` is a NUL-terminated string that stays allocated until the free below.
     let result = unsafe { text.to_string() }
         .ok()
         .filter(|value| !value.is_empty());
+    // SAFETY: `text` was allocated with CoTaskMemAlloc, is freed once and not used again.
     unsafe { CoTaskMemFree(Some(text.0.cast())) };
     result
 }
@@ -1119,6 +1154,7 @@ fn normalize_path(path: &str) -> String {
 
 fn window_rect(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
+    // SAFETY: `rect` is a live out value and the window handle is passed by value.
     unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
     Some(rect)
 }
@@ -1147,6 +1183,7 @@ pub fn is_system_component(path: &str) -> bool {
 
 fn window_cloak(hwnd: HWND) -> Option<u32> {
     let mut value = 0_u32;
+    // SAFETY: `value` is a live u32 and the size passed is exactly its size.
     unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -1175,6 +1212,7 @@ struct ProcessHandle(HANDLE);
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
+        // SAFETY: The handle was checked when it was opened, and this owner closes it once.
         unsafe { CloseHandle(self.0) }.ok();
     }
 }

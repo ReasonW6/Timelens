@@ -157,6 +157,7 @@ fn open_directory(path: &Path) -> io::Result<OwnedHandle> {
 
 fn open_handle(path: &Path, access: u32, share: u32) -> io::Result<OwnedHandle> {
     let wide = wide(path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call; the other arguments are flags or null.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -171,11 +172,13 @@ fn open_handle(path: &Path, access: u32, share: u32) -> io::Result<OwnedHandle> 
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `handle` was just checked to be valid, and this is its only owner.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn file_attributes(handle: &OwnedHandle) -> Result<u32> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is owned and open for the duration of the call, and `information` is a live out value.
     if unsafe { GetFileInformationByHandle(handle.as_raw_handle() as HANDLE, &mut information) }
         == 0
     {
@@ -195,6 +198,7 @@ fn owned_by_system_or_administrators(path: &Path) -> Result<bool> {
     .with_context(|| format!("could not inspect link {}", path.display()))?;
     let mut owner: PSID = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `handle` is owned and open; the out pointers are live locals, and the returned descriptor is freed with LocalFree below.
     let status = unsafe {
         GetSecurityInfo(
             handle.as_raw_handle() as HANDLE,
@@ -213,10 +217,12 @@ fn owned_by_system_or_administrators(path: &Path) -> Result<bool> {
             path.display()
         );
     }
+    // SAFETY: `owner` points into `descriptor`, which is still allocated here.
     let trusted = unsafe {
         IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
             || IsWellKnownSid(owner, WinLocalSystemSid) != 0
     };
+    // SAFETY: `descriptor` came from GetSecurityInfo, is freed once, and `owner` is not used after this.
     unsafe { LocalFree(descriptor) };
     Ok(trusted)
 }
@@ -226,15 +232,18 @@ struct ProcessToken(OwnedHandle);
 impl ProcessToken {
     fn open() -> Result<Self> {
         let mut token: HANDLE = null_mut();
+        // SAFETY: The current-process pseudo handle needs no closing and `token` is a live out value.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
             return Err(io::Error::last_os_error()).context("could not open the process token");
         }
+        // SAFETY: OpenProcessToken succeeded, so `token` is a valid handle owned only here.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(token) }))
     }
 
     fn elevated(&self) -> Result<bool> {
         let mut elevation = TOKEN_ELEVATION::default();
         let mut returned = 0;
+        // SAFETY: The token handle is owned by `self`, and the output buffer and its size describe the same live local.
         if unsafe {
             GetTokenInformation(
                 self.0.as_raw_handle() as HANDLE,
@@ -254,6 +263,7 @@ impl ProcessToken {
     /// administrators can change, unlike the user's environment.
     fn profile_directory(&self) -> Result<PathBuf> {
         let mut length = 0_u32;
+        // SAFETY: A null buffer asks only for the required length, written into the live `length`.
         unsafe {
             GetUserProfileDirectoryW(self.0.as_raw_handle() as HANDLE, null_mut(), &mut length)
         };
@@ -261,6 +271,7 @@ impl ProcessToken {
             return Err(io::Error::last_os_error()).context("could not size the profile path");
         }
         let mut buffer = vec![0_u16; length as usize];
+        // SAFETY: `buffer` holds `length` UTF-16 units, as the call above requested.
         if unsafe {
             GetUserProfileDirectoryW(
                 self.0.as_raw_handle() as HANDLE,

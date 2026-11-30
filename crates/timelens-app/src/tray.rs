@@ -114,6 +114,7 @@ fn collection_menu(w: &AppWindow, quitting: bool) {
 pub fn relabel() {
     let hwnd = WINDOW.load(std::sync::atomic::Ordering::Acquire) as HWND;
     if !hwnd.is_null() {
+        // SAFETY: Posting takes no pointers; if the window is gone the call just fails.
         unsafe {
             PostMessageW(hwnd, TIP, 0, 0);
         }
@@ -129,6 +130,7 @@ fn pauses() -> [(usize, i32, &'static str); 4] {
     ]
 }
 fn popup_menu(state: &CollectionMenu) -> HMENU {
+    // SAFETY: Every string passed is a temporary that lives until its call returns; the submenu is attached to `menu`, which the caller destroys.
     unsafe {
         let menu = CreatePopupMenu();
         if !menu.is_null() {
@@ -177,6 +179,7 @@ fn menu_event(selected: i32, state: &CollectionMenu) -> Option<Event> {
 }
 /// Asks before quitting from the menu, since recording stops with Timelens.
 fn confirm_quit(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` is this thread's tray window and both strings outlive the call.
     unsafe {
         MessageBoxW(
             hwnd,
@@ -189,6 +192,7 @@ fn confirm_quit(hwnd: HWND) -> bool {
 /// The embedded Timelens icon (resource 1 in app.rc) at the small-icon size.
 /// Shared icons are owned by the system, so repeated loads do not leak.
 fn tray_icon() -> HICON {
+    // SAFETY: Loads resource 1 from this executable; a failure returns null and falls back below.
     let icon = unsafe {
         LoadImageW(
             GetModuleHandleW(null()),
@@ -200,6 +204,7 @@ fn tray_icon() -> HICON {
         )
     };
     if icon.is_null() {
+        // SAFETY: Loads a shared system icon; no pointers are involved.
         unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
     } else {
         icon
@@ -239,6 +244,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             crate::snapshot::wake_scheduler();
             crate::history::invalidate();
             emit(Event::SettingChanged);
+            // SAFETY: Passes the window procedure's own arguments on unchanged.
             unsafe { DefWindowProcW(hwnd, message, w, l) }
         }
         WM_QUERYENDSESSION => 1,
@@ -265,6 +271,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         TIP => {
             let mut data = notification_data(hwnd);
             data.uFlags = NIF_TIP;
+            // SAFETY: `data` is a fully initialized NOTIFYICONDATAW that outlives the call.
             unsafe {
                 Shell_NotifyIconW(NIM_MODIFY, &data);
             }
@@ -274,6 +281,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             match l as u32 & 0xffff {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => emit(Event::Open),
                 NIN_BALLOONUSERCLICK => emit(Event::Open),
+                // SAFETY: Runs on the tray window's thread: `point` is a live out value, `menu` is created above and destroyed once, and `hwnd` is the window this procedure serves.
                 WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
                     let state = COLLECTION_MENU
                         .lock()
@@ -327,6 +335,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 for (slot, c) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
                     *slot = c;
                 }
+                // SAFETY: `data` is a fully initialized NOTIFYICONDATAW that outlives the call.
                 unsafe {
                     Shell_NotifyIconW(NIM_MODIFY, &data);
                 }
@@ -334,6 +343,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         WM_DESTROY => {
+            // SAFETY: The notification data is a temporary that outlives the call, and quitting only affects this thread's message loop.
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &notification_data(hwnd));
                 PostQuitMessage(0);
@@ -341,19 +351,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         _ => {
+            // SAFETY: The temporary wide string is NUL-terminated and outlives the call.
             let restart = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
             if message == restart {
+                // SAFETY: The notification data is a temporary that outlives the call.
                 unsafe {
                     Shell_NotifyIconW(NIM_ADD, &notification_data(hwnd));
                 }
                 0
             } else {
+                // SAFETY: Passes the window procedure's own arguments on unchanged.
                 unsafe { DefWindowProcW(hwnd, message, w, l) }
             }
         }
     }
 }
 pub fn activate_existing(stop: bool) -> bool {
+    // SAFETY: The class name is a temporary NUL-terminated string; window handles and process ids are passed by value, and a vanished window only makes the calls fail.
     unsafe {
         let hwnd = FindWindowW(wide("Timelens.Tray.v1").as_ptr(), null());
         if hwnd.is_null() {
@@ -385,6 +399,7 @@ fn show_notice(notice: Notice) {
     }
     let hwnd = WINDOW.load(std::sync::atomic::Ordering::Acquire) as HWND;
     if !hwnd.is_null() {
+        // SAFETY: Posting takes no pointers; if the window is gone the call just fails.
         unsafe {
             PostMessageW(hwnd, WM_APP, 0, 0);
         }
@@ -402,6 +417,7 @@ pub fn install(
     });
     collection_menu(w, false);
     let (ready_sender, ready_receiver) = mpsc::channel();
+    // SAFETY: This thread creates and owns the tray window: the class and title strings outlive the calls that read them, and the message loop runs on the same thread.
     thread::spawn(move || unsafe {
         let name = wide("Timelens.Tray.v1");
         let instance = GetModuleHandleW(null());
@@ -597,6 +613,7 @@ mod tests {
                 };
                 let menu = popup_menu(&state);
                 assert!(!menu.is_null());
+                // SAFETY: `menu` is a live menu built in this test, and each label buffer is a live local whose length is passed.
                 unsafe {
                     assert_eq!(GetMenuItemCount(menu), 7);
                     let label = |position: u32| {

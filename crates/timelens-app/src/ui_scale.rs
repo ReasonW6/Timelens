@@ -90,15 +90,18 @@ pub fn apply(window: &AppWindow) {
     let Some(hwnd) = window_chrome::native_handle(window.window()) else {
         return;
     };
+    // SAFETY: Takes a window handle by value; a stale handle returns 0, which is handled.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 {
         return;
     }
+    // SAFETY: Takes a window handle by value and always returns a monitor.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `info.cbSize` is set and `info` is a live out value.
     let work = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         let work = info.rcWork;
         (work.right - work.left, work.bottom - work.top)
@@ -155,6 +158,7 @@ pub fn observe(hwnd: HWND, message: u32, w: WPARAM) {
             let _ = slint::invoke_from_event_loop(refresh);
         }
         WM_WINDOWPOSCHANGED => {
+            // SAFETY: Takes a window handle by value and always returns a monitor.
             let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
             if MONITOR.replace(monitor) != monitor {
                 let _ = slint::invoke_from_event_loop(refresh);
@@ -186,6 +190,7 @@ fn correct_ime(hwnd: HWND, candidate_set: bool) {
         bottom: point(r.bottom),
     };
     CORRECTING.set(true);
+    // SAFETY: `hwnd` is this thread's window; the IME context is released below, and every form passed is a live local.
     unsafe {
         let context = ImmGetContext(hwnd);
         if !context.is_invalid() {
@@ -222,12 +227,17 @@ pub fn limit(hwnd: HWND, l: LPARAM) {
         right: (MIN.0 * scale).ceil() as i32,
         bottom: (MIN.1 * scale).ceil() as i32,
     };
+    // SAFETY: Takes a window handle by value; a stale handle returns 0.
     let style = WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32);
+    // SAFETY: Takes a window handle by value; a stale handle returns 0.
     let extended = WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32);
+    // SAFETY: Takes a window handle by value; a stale handle returns 0.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
+    // SAFETY: `frame` is a live out value; the styles and DPI are plain values.
     if unsafe { AdjustWindowRectExForDpi(&mut frame, style, false, extended, dpi) }.is_err() {
         return;
     }
+    // SAFETY: This only runs for WM_GETMINMAXINFO, whose `lparam` points at a writable MINMAXINFO for the duration of the message.
     let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
     info.ptMinTrackSize.x = frame.right - frame.left;
     info.ptMinTrackSize.y = frame.bottom - frame.top;

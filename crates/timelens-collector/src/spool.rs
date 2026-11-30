@@ -25,7 +25,6 @@ use windows_sys::Win32::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
         MOVEFILE_WRITE_THROUGH, MoveFileExW,
     },
-    System::Threading::GetCurrentProcessId,
 };
 use zeroize::Zeroizing;
 
@@ -326,7 +325,7 @@ impl PendingSpool {
         let protected = protect_data(&plain, &self.key)?;
         let temporary = self
             .tray_state_path
-            .with_extension(format!("dpapi.new.{}", unsafe { GetCurrentProcessId() }));
+            .with_extension(format!("dpapi.new.{}", std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -342,6 +341,7 @@ impl PendingSpool {
 
         let source = wide(&temporary);
         let destination = wide(&self.tray_state_path);
+        // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
         if unsafe {
             MoveFileExW(
                 source.as_ptr(),
@@ -350,6 +350,7 @@ impl PendingSpool {
             )
         } == 0
         {
+            // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
             let status = unsafe { GetLastError() };
             let _ = fs::remove_file(&temporary);
             bail!("collector tray state replacement failed with status {status}");
@@ -543,7 +544,7 @@ fn load_or_create_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     }
     let key = random_key()?;
     let protected = protect_data(&key, DPAPI_LABEL)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", unsafe { GetCurrentProcessId() }));
+    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -563,7 +564,7 @@ fn load_or_create_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 
 fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
     let protected = protect_data(key, DPAPI_LABEL)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", unsafe { GetCurrentProcessId() }));
+    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -577,6 +578,7 @@ fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
     drop(file);
     let source = wide(&temporary);
     let destination = wide(path);
+    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
     if unsafe {
         MoveFileExW(
             source.as_ptr(),
@@ -585,6 +587,7 @@ fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
         )
     } == 0
     {
+        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
         let status = unsafe { GetLastError() };
         let _ = fs::remove_file(&temporary);
         bail!("collector spool key replacement failed with status {status}");
@@ -613,6 +616,7 @@ fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 
 fn random_key() -> Result<Zeroizing<Vec<u8>>> {
     let mut key = Zeroizing::new(vec![0_u8; KEY_BYTES]);
+    // SAFETY: `key` is a live buffer and the length passed is exactly its size.
     let status = unsafe {
         BCryptGenRandom(
             null_mut(),
@@ -632,6 +636,7 @@ fn protect_data(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
     let entropy = blob(entropy_bytes);
     let description = wide("Timelens collector spool record");
     let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input`, `entropy` and `description` point at buffers that outlive the call, the optional arguments are null, and `output` receives a LocalAlloc blob that `copy_local_blob` frees.
     if unsafe {
         CryptProtectData(
             &input,
@@ -644,9 +649,9 @@ fn protect_data(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         )
     } == 0
     {
-        bail!("collector spool encryption failed with status {}", unsafe {
-            GetLastError()
-        });
+        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
+        let status = unsafe { GetLastError() };
+        bail!("collector spool encryption failed with status {status}");
     }
     copy_local_blob(output)
 }
@@ -656,6 +661,7 @@ fn unprotect_data(protected: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
     let entropy = blob(entropy_bytes);
     let mut description = null_mut();
     let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` and `entropy` point at buffers that outlive the call, the optional arguments are null, and the description and `output` LocalAlloc buffers are freed below.
     if unsafe {
         CryptUnprotectData(
             &input,
@@ -668,11 +674,12 @@ fn unprotect_data(protected: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         )
     } == 0
     {
-        bail!("collector spool decryption failed with status {}", unsafe {
-            GetLastError()
-        });
+        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
+        let status = unsafe { GetLastError() };
+        bail!("collector spool decryption failed with status {status}");
     }
     if !description.is_null() {
+        // SAFETY: DPAPI allocated `description` with LocalAlloc; it is freed once and not used afterwards.
         unsafe {
             LocalFree(description.cast());
         }
@@ -691,7 +698,9 @@ fn copy_local_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>> {
     if blob.pbData.is_null() || blob.cbData == 0 {
         bail!("collector spool data-protection output is empty");
     }
+    // SAFETY: DPAPI returned `cbData` bytes at the non-null `pbData`, which stay valid until the LocalFree below.
     let bytes = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec();
+    // SAFETY: DPAPI allocated `pbData` with LocalAlloc; the bytes were copied out above and the pointer is not used again.
     unsafe {
         LocalFree(blob.pbData.cast());
     }

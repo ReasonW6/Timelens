@@ -118,6 +118,7 @@ impl Drop for InputMonitor {
     fn drop(&mut self) {
         // The thread's message queue exists before it reports ready, so the quit
         // message cannot be lost; the thread removes both hooks before it exits.
+        // SAFETY: Posting to a thread id takes no pointers; if the hook thread has already exited the call just fails.
         if unsafe { PostThreadMessageW(self.hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
             && let Some(thread) = self.hook_thread.take()
         {
@@ -129,8 +130,10 @@ impl Drop for InputMonitor {
 fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) {
     let mut message = MSG::default();
     // Create this thread's message queue before anyone can post WM_QUIT to it.
+    // SAFETY: `message` is a live out value; the peek only creates this thread's message queue.
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
     let keyboard_hook =
+        // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program, and module 0 with thread 0 is what low-level hooks require.
         match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_callback), None, 0) } {
             Ok(hook) => hook,
             Err(error) => {
@@ -139,6 +142,7 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) {
             }
         };
     let mouse_hook =
+        // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program, and module 0 with thread 0 is what low-level hooks require.
         match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_callback), None, 0) } {
             Ok(hook) => hook,
             Err(error) => {
@@ -147,9 +151,11 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) {
                 return;
             }
         };
+    // SAFETY: Returns the calling thread's id; no pointers are involved.
     if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
         // Hook callbacks are delivered while this thread waits here. Low-level hooks
         // post no window messages, so there is nothing to dispatch.
+        // SAFETY: `message` is a live out value for each call.
         while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
     }
     unhook(mouse_hook);
@@ -157,6 +163,7 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) {
 }
 
 fn unhook(hook: HHOOK) {
+    // SAFETY: `hook` came from SetWindowsHookExW and is removed once.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
 }
 
@@ -285,10 +292,14 @@ unsafe extern "system" fn keyboard_hook_callback(
         let key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
         if key_down || key_up {
+            // SAFETY: For WH_KEYBOARD_LL with a non-negative code, Windows passes a valid KBDLLHOOKSTRUCT in `lparam` for the duration of the callback (checked non-zero above).
             let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            // SAFETY: Takes no arguments and only returns a window handle.
             let window = unsafe { GetForegroundWindow() };
             let mut process_id = 0;
+            // SAFETY: `window` may be stale, which the call reports as thread 0; `process_id` is a live out value.
             let thread_id = unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+            // SAFETY: Takes a thread id by value; an unknown id returns the default layout.
             let layout = unsafe { GetKeyboardLayout(thread_id) };
             match hook_state().try_lock() {
                 Ok(mut state) => state.record_keyboard(
@@ -307,6 +318,7 @@ unsafe extern "system" fn keyboard_hook_callback(
             }
         }
     }
+    // SAFETY: Passes this hook's own arguments on unchanged, as every hook callback must.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
@@ -323,9 +335,12 @@ unsafe extern "system" fn mouse_hook_callback(
             _ => None,
         };
         if let Some(button) = button {
+            // SAFETY: For WH_MOUSE_LL with a non-negative code, Windows passes a valid MSLLHOOKSTRUCT in `lparam` for the duration of the callback (checked non-zero above).
             let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            // SAFETY: Takes no arguments and only returns a window handle.
             let window = unsafe { GetForegroundWindow() };
             let mut process_id = 0;
+            // SAFETY: `window` may be stale, which the call reports as thread 0; `process_id` is a live out value.
             unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
             match hook_state().try_lock() {
                 Ok(mut state) => state.record_mouse(
@@ -341,6 +356,7 @@ unsafe extern "system" fn mouse_hook_callback(
             }
         }
     }
+    // SAFETY: Passes this hook's own arguments on unchanged, as every hook callback must.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 

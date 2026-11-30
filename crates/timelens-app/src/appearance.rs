@@ -46,6 +46,7 @@ fn save(control: &Path, mode: i32) -> std::io::Result<()> {
 fn system_dark() -> bool {
     let mut value = 1_u32;
     let mut size = size_of::<u32>() as u32;
+    // SAFETY: The key and value names are static wide strings, and the data pointer and `size` describe the same live u32.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,

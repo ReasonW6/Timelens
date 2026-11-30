@@ -83,11 +83,13 @@ fn require_ordinary_privilege() -> Result<()> {
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     let mut token = std::ptr::null_mut();
+    // SAFETY: The current-process pseudo handle needs no closing and `token` is a live out value.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         bail!(tr!("无法检查 Timelens 进程权限"));
     }
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0;
+    // SAFETY: `token` is open, and the output pointer and size describe the same live TOKEN_ELEVATION.
     let success = unsafe {
         GetTokenInformation(
             token,
@@ -97,6 +99,7 @@ fn require_ordinary_privilege() -> Result<()> {
             &mut returned,
         )
     };
+    // SAFETY: `token` was opened above, is closed once and not used again.
     unsafe {
         CloseHandle(token);
     }

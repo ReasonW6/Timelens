@@ -386,11 +386,13 @@ pub fn display_name(identity: &str, fallback: &str) -> String {
 
 fn read_file_description(identity: &str) -> Option<String> {
     let path = local_executable_path(identity)?;
+    // SAFETY: `path` is a NUL-terminated wide string that outlives the call.
     let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None) };
     if size == 0 || size > MAX_VERSION_RESOURCE_BYTES {
         return None;
     }
     let mut resource = vec![0_u8; size as usize];
+    // SAFETY: `path` outlives the call and `resource` holds the `size` bytes the call may write.
     unsafe {
         GetFileVersionInfoW(
             PCWSTR(path.as_ptr()),
@@ -437,6 +439,7 @@ fn version_value<'a>(resource: &'a [u8], query: &str, unit_width: usize) -> Opti
     let query = wide(OsStr::new(query));
     let mut pointer = null_mut();
     let mut units = 0;
+    // SAFETY: `resource` is a version block loaded above and `query` is NUL-terminated; the returned pointer is bounds-checked against `resource` before any read.
     if !unsafe {
         VerQueryValueW(
             resource.as_ptr().cast(),
@@ -475,6 +478,7 @@ fn readable_description(bytes: &[u8]) -> Option<String> {
 fn extract(identity: &str) -> Option<Image> {
     let path = local_executable_path(identity)?;
     let mut raw_icon = HICON::default();
+    // SAFETY: `path` outlives the call and `raw_icon` is a live out value whose handle the guard below releases.
     let status = unsafe {
         SHDefExtractIconW(
             PCWSTR(path.as_ptr()),
@@ -515,15 +519,20 @@ fn app_item(identity: &str) -> Option<IShellItem> {
     // on the UI thread. Joining the single-threaded apartment the UI thread uses
     // is harmless when it already has (S_FALSE), and the thread lives as long
     // as the process, so it is never uninitialized.
+    // SAFETY: Initializes COM for this icon thread; an existing initialization is fine.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let name = wide(OsStr::new(&format!("shell:AppsFolder\\{aumid}")));
+    // SAFETY: COM is initialized on this thread and `name` is a NUL-terminated wide string that outlives the call.
     unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.ok()
 }
 
 fn app_item_name(identity: &str) -> Option<String> {
     let item = app_item(identity)?;
+    // SAFETY: `item` is a live shell item on this thread.
     let name = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?;
+    // SAFETY: GetDisplayName returned a NUL-terminated string that stays allocated until the free below.
     let text = unsafe { name.to_string() };
+    // SAFETY: `name` was allocated with CoTaskMemAlloc, is freed once and not used again.
     unsafe { CoTaskMemFree(Some(name.0.cast())) };
     let text = text.ok()?.split_whitespace().collect::<Vec<_>>().join(" ");
     (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
@@ -536,8 +545,10 @@ fn extract_app_item(identity: &str) -> Option<Image> {
         cy: ICON_SIZE as i32,
     };
     let bitmap =
+        // SAFETY: `factory` is a live shell image factory on this thread; the returned bitmap is owned by the guard.
         OwnedBitmap(unsafe { factory.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }.ok()?);
     let mut dimensions = BITMAP::default();
+    // SAFETY: `bitmap` is a live GDI bitmap, and the output pointer and size describe the same live BITMAP.
     if unsafe {
         GetObjectW(
             bitmap.0.into(),
@@ -554,6 +565,7 @@ fn extract_app_item(identity: &str) -> Option<Image> {
     }
     let width = dimensions.bmWidth as u32;
     let height = dimensions.bmHeight as u32;
+    // SAFETY: A null DC asks for one compatible with the screen; the guard deletes it.
     let dc = OwnedDc(unsafe { CreateCompatibleDC(None) });
     if dc.0.is_invalid() {
         return None;
@@ -566,6 +578,7 @@ fn extract_app_item(identity: &str) -> Option<Image> {
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB.0;
     let mut bgra = vec![0_u8; width as usize * height as usize * 4];
+    // SAFETY: `dc` and `bitmap` are live; `info` describes 32-bit top-down rows of `width`, so `bgra` holds exactly `height` rows.
     let rows = unsafe {
         GetDIBits(
             dc.0,
@@ -644,6 +657,7 @@ fn local_executable_path(identity: &str) -> Option<Vec<u16>> {
         return None;
     }
     let root = wide(OsStr::new(&format!("{}:\\", char::from(drive))));
+    // SAFETY: `root` is a NUL-terminated wide string that outlives the call.
     match unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } {
         DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK => {}
         _ => return None,
@@ -658,6 +672,7 @@ fn local_executable_path(identity: &str) -> Option<Vec<u16>> {
         };
         checked.push(part);
         let candidate = wide(checked.as_os_str());
+        // SAFETY: `candidate` is a NUL-terminated wide string that outlives the call.
         let attributes = unsafe { GetFileAttributesW(PCWSTR(candidate.as_ptr())) };
         // Check from the drive down, refusing a junction/link before visiting
         // children. This also avoids fetching cloud/offline executable content.
@@ -709,6 +724,7 @@ struct OwnedIcon(HICON);
 impl Drop for OwnedIcon {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: The guard owns the icon handle and destroys it once.
             let _ = unsafe { DestroyIcon(self.0) };
         }
     }
@@ -719,6 +735,7 @@ struct OwnedDc(HDC);
 impl Drop for OwnedDc {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: The guard owns the DC and deletes it once, after any selected object was restored.
             let _ = unsafe { DeleteDC(self.0) };
         }
     }
@@ -729,6 +746,7 @@ struct OwnedBitmap(HBITMAP);
 impl Drop for OwnedBitmap {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: The guard owns the bitmap and deletes it once, after it was selected out of its DC.
             let _ = unsafe { DeleteObject(self.0.into()) };
         }
     }
@@ -745,6 +763,7 @@ struct Surface {
 
 impl Surface {
     fn new() -> Option<Self> {
+        // SAFETY: A null DC asks for one compatible with the screen; the guard deletes it.
         let dc = OwnedDc(unsafe { CreateCompatibleDC(None) });
         if dc.0.is_invalid() {
             return None;
@@ -759,6 +778,7 @@ impl Surface {
         info.bmiHeader.biSizeImage = BYTE_COUNT as u32;
         let mut bits = null_mut();
         let bitmap = OwnedBitmap(
+            // SAFETY: `dc` and `info` are live and `bits` is a live out pointer; the DIB memory belongs to the bitmap, which `Surface` keeps alive.
             unsafe { CreateDIBSection(Some(dc.0), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
                 .ok()?,
         );
@@ -766,6 +786,7 @@ impl Surface {
             return None;
         }
         let bits = NonNull::new(bits.cast::<u8>())?;
+        // SAFETY: `dc` and `bitmap` are live; the previous object is restored in Drop.
         let previous = unsafe { SelectObject(dc.0, bitmap.0.into()) };
         if previous.is_invalid() {
             return None;
@@ -781,15 +802,18 @@ impl Surface {
     fn draw_on(&mut self, icon: HICON, background: u8) -> Option<Vec<u8>> {
         // Synchronize GDI before accessing DIB memory directly, including when
         // reusing the surface for the second background.
+        // SAFETY: Takes no arguments; it finishes pending GDI work before the DIB memory is touched.
         if !unsafe { GdiFlush() }.as_bool() {
             return None;
         }
         {
+            // SAFETY: `bits` points at the DIB section's BYTE_COUNT bytes, which the bitmap owned by `self` keeps alive; GDI was flushed and `&mut self` makes this the only access.
             let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits.as_ptr(), BYTE_COUNT) };
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.copy_from_slice(&[background, background, background, 255]);
             }
         }
+        // SAFETY: The DC, its selected DIB and `icon` are live for the duration of the call.
         unsafe {
             DrawIconEx(
                 self.dc.0,
@@ -804,15 +828,18 @@ impl Surface {
             )
         }
         .ok()?;
+        // SAFETY: Takes no arguments; it finishes the drawing before the DIB memory is read.
         if !unsafe { GdiFlush() }.as_bool() {
             return None;
         }
+        // SAFETY: `bits` points at the DIB section's BYTE_COUNT bytes, which the bitmap owned by `self` keeps alive, and GDI was flushed above.
         Some(unsafe { std::slice::from_raw_parts(self.bits.as_ptr(), BYTE_COUNT) }.to_vec())
     }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        // SAFETY: Selects the original object back into the DC before the DC and bitmap are deleted.
         let _ = unsafe { SelectObject(self.dc.0, self.previous) };
     }
 }

@@ -53,6 +53,7 @@ pub fn publish(control: &Path, destination: &Path) -> timelens_storage::Result<(
     };
     let a = wide(control.join("data-location.next"));
     let b = wide(control.join(LOCATION));
+    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
     if unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileExW(
             a.as_ptr(),

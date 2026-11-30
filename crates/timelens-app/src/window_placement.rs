@@ -53,11 +53,13 @@ fn fit_available_space(window: &Window, grow: bool) {
         x: position.x.saturating_add((size.width / 2) as i32),
         y: position.y.saturating_add((size.height / 2) as i32),
     };
+    // SAFETY: Takes a point by value and always returns a monitor.
     let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `info.cbSize` is set and `info` is a live out value.
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return;
     }

@@ -14,6 +14,10 @@ edition = "2024"
 rust-version = "1.94"
 publish = false
 
+[workspace.lints.clippy]
+# Every unsafe block states why its preconditions hold.
+undocumented_unsafe_blocks = "warn"
+
 [workspace.dependencies]
 anyhow = "1.0.104"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

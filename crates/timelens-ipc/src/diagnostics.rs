@@ -14,7 +14,6 @@
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
-    mem::zeroed,
     os::windows::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
@@ -59,6 +58,7 @@ pub fn install(path: PathBuf, process: &str) {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     ));
+    // SAFETY: Only reads this process's standard error handle; no pointers are involved.
     let captured = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_null() && capture_stderr();
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -86,16 +86,20 @@ pub fn record(text: &str) {
 /// The thread outlives every writer, so writing to stderr never fails.
 fn capture_stderr() -> bool {
     let (mut read, mut write) = (null_mut(), null_mut());
+    // SAFETY: Both out pointers are live locals, and null attributes give default, non-inheritable handles.
     if unsafe { CreatePipe(&mut read, &mut write, null(), 0) } == 0 {
         return false;
     }
+    // SAFETY: `write` is the pipe's open write end; on success standard error keeps it for the rest of the process.
     if unsafe { SetStdHandle(STD_ERROR_HANDLE, write) } == 0 {
+        // SAFETY: Both ends were created above, are closed once on this error path and are not used again.
         unsafe {
             CloseHandle(read);
             CloseHandle(write);
         }
         return false;
     }
+    // SAFETY: `read` is the pipe's open read end and the returned `File` becomes its only owner.
     let reader = unsafe { File::from_raw_handle(read) };
     thread::Builder::new()
         .name("diagnostics".into())
@@ -132,7 +136,8 @@ fn append_line(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn is_plain_file(file: &File) -> bool {
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` keeps the handle open for the duration of the call, and `info` is a live out value.
     let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     read != 0
         && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
@@ -140,7 +145,8 @@ fn is_plain_file(file: &File) -> bool {
 }
 
 fn timestamp() -> String {
-    let mut time: SYSTEMTIME = unsafe { zeroed() };
+    let mut time = SYSTEMTIME::default();
+    // SAFETY: `time` is a live out value.
     unsafe { GetSystemTime(&mut time) };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}Z",

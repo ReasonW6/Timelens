@@ -37,7 +37,7 @@ use windows_sys::Win32::{
         },
         RemoteDesktop::ProcessIdToSessionId,
         Threading::{
-            CreateMutexW, GetCurrentProcessId, OpenMutexW, OpenProcess, OpenProcessToken,
+            CreateMutexW, OpenMutexW, OpenProcess, OpenProcessToken,
             PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             SYNCHRONIZATION_SYNCHRONIZE,
         },
@@ -97,11 +97,14 @@ impl SingleInstanceGuard {
     /// that is starting at the same moment believe another one is running.
     pub fn collector_running() -> Result<bool> {
         let name = instance_mutex_name("Collector")?;
+        // SAFETY: `name` is a NUL-terminated wide string that outlives the call.
         let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
         if !handle.is_null() {
+            // SAFETY: `handle` was just opened, is not null, and is closed once here.
             unsafe { CloseHandle(handle) };
             return Ok(true);
         }
+        // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
         match unsafe { GetLastError() } {
             ERROR_FILE_NOT_FOUND => Ok(false),
             // An elevated collector's mutex denies this process, which still proves
@@ -113,8 +116,10 @@ impl SingleInstanceGuard {
 
     fn acquire(component: &str) -> Result<Self> {
         let name = instance_mutex_name(component)?;
+        // SAFETY: `name` is a NUL-terminated wide string that outlives the call, and null attributes give the default security.
         let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         let handle = OwnedHandle::new(handle)?;
+        // SAFETY: Reads the calling thread's last-error value, which CreateMutexW just set; no pointers are involved.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return Err(IpcError::PeerAuthentication(format!(
                 "another Timelens {} already owns this user session",
@@ -398,7 +403,7 @@ fn accept_authenticated_server(
     protocol::write_frame(
         &mut pipe,
         &Envelope::new(envelope::Body::ServerHello(ServerHello {
-            process_id: unsafe { GetCurrentProcessId() },
+            process_id: std::process::id(),
             session_id: current_session_id()?,
             client_nonce: client.nonce,
             server_nonce: server_nonce.clone(),
@@ -426,7 +431,7 @@ fn connect_authenticated_client(
     protocol::write_frame(
         &mut pipe,
         &Envelope::new(envelope::Body::ClientHello(ClientHello {
-            process_id: unsafe { GetCurrentProcessId() },
+            process_id: std::process::id(),
             session_id: current_session_id()?,
             nonce: nonce.clone(),
         })),
@@ -465,6 +470,7 @@ fn create_server_pipe(pipe_name: &str) -> Result<OwnedHandle> {
     let sid = current_user_sid()?;
     let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl` is NUL-terminated and outlives the call; the descriptor it allocates is owned by `LocalAllocation` below.
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -483,6 +489,7 @@ fn create_server_pipe(pipe_name: &str) -> Result<OwnedHandle> {
         bInheritHandle: 0,
     };
     let name = wide(pipe_name);
+    // SAFETY: `name` and `attributes` outlive the call, and `descriptor` keeps the security descriptor allocated until after it.
     let handle = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
@@ -499,9 +506,11 @@ fn create_server_pipe(pipe_name: &str) -> Result<OwnedHandle> {
 }
 
 fn connect_server(pipe: &OwnedHandle) -> Result<()> {
+    // SAFETY: `pipe` owns an open pipe handle, and a null OVERLAPPED makes the call synchronous.
     if unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0 {
         return Ok(());
     }
+    // SAFETY: Reads the calling thread's last-error value; no pointers are involved.
     let error = unsafe { GetLastError() };
     if error == ERROR_PIPE_CONNECTED {
         Ok(())
@@ -514,6 +523,7 @@ fn connect_client(pipe_name: &str) -> Result<OwnedHandle> {
     let name = wide(pipe_name);
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
+        // SAFETY: `name` is a NUL-terminated wide string that outlives the call; the other arguments are flags or null.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -532,6 +542,7 @@ fn connect_client(pipe_name: &str) -> Result<OwnedHandle> {
         if Instant::now() >= deadline {
             return Err(last_os_error().into());
         }
+        // SAFETY: `name` is a NUL-terminated wide string that outlives the call.
         unsafe {
             WaitNamedPipeW(name.as_ptr(), 250);
         }
@@ -609,6 +620,7 @@ fn process_path(process_id: u32) -> Result<PathBuf> {
     let process = open_process(process_id)?;
     let mut buffer = vec![0_u16; 32_768];
     let mut length = buffer.len() as u32;
+    // SAFETY: `process` is open, and `buffer` holds the `length` UTF-16 units the call may write.
     if unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
         return Err(last_os_error().into());
     }
@@ -619,11 +631,13 @@ fn process_path(process_id: u32) -> Result<PathBuf> {
 fn process_user_sid(process_id: u32) -> Result<String> {
     let process = open_process(process_id)?;
     let mut token = null_mut();
+    // SAFETY: `process` is open and `token` is a live out value.
     if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
         return Err(last_os_error().into());
     }
     let token = OwnedHandle::new(token)?;
     let mut required = 0_u32;
+    // SAFETY: A null buffer of size 0 asks only for the required size, written into the live `required`.
     unsafe {
         GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut required);
     }
@@ -632,6 +646,7 @@ fn process_user_sid(process_id: u32) -> Result<String> {
     }
     let word_bytes = size_of::<usize>();
     let mut buffer = vec![0_usize; (required as usize).div_ceil(word_bytes)];
+    // SAFETY: `buffer` holds at least `required` bytes, as the call above asked for.
     if unsafe {
         GetTokenInformation(
             token.0,
@@ -644,20 +659,22 @@ fn process_user_sid(process_id: u32) -> Result<String> {
     {
         return Err(last_os_error().into());
     }
+    // SAFETY: GetTokenInformation filled `buffer` with a TOKEN_USER, and a buffer of `usize` words is aligned for it; `buffer` outlives the reference.
     let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
     sid_to_string(token_user.User.Sid)
 }
 
 fn current_user_sid() -> Result<String> {
-    process_user_sid(unsafe { GetCurrentProcessId() })
+    process_user_sid(std::process::id())
 }
 
 fn current_session_id() -> Result<u32> {
-    process_session_id(unsafe { GetCurrentProcessId() })
+    process_session_id(std::process::id())
 }
 
 fn process_session_id(process_id: u32) -> Result<u32> {
     let mut session_id = 0_u32;
+    // SAFETY: `session_id` is a live out value.
     if unsafe { ProcessIdToSessionId(process_id, &mut session_id) } == 0 {
         return Err(last_os_error().into());
     }
@@ -666,21 +683,25 @@ fn process_session_id(process_id: u32) -> Result<u32> {
 
 fn sid_to_string(sid: *mut c_void) -> Result<String> {
     let mut value = null_mut();
+    // SAFETY: `sid` points into a TOKEN_USER buffer that the caller keeps alive, and `value` is a live out pointer owned by `LocalAllocation` below.
     if unsafe { ConvertSidToStringSidW(sid, &mut value) } == 0 {
         return Err(last_os_error().into());
     }
     let value = LocalAllocation(value.cast());
     let mut length = 0_usize;
     let pointer = value.0.cast::<u16>();
+    // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string, so every index up to the terminator is in bounds.
     while unsafe { *pointer.add(length) } != 0 {
         length += 1;
     }
+    // SAFETY: The `length` units before the terminator were just read, and `value` keeps them allocated while the slice is used.
     let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
     Ok(String::from_utf16_lossy(slice))
 }
 
 fn named_pipe_client_process_id(pipe: &OwnedHandle) -> Result<u32> {
     let mut process_id = 0_u32;
+    // SAFETY: `pipe` owns an open pipe handle and `process_id` is a live out value.
     if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut process_id) } == 0 {
         return Err(last_os_error().into());
     }
@@ -689,6 +710,7 @@ fn named_pipe_client_process_id(pipe: &OwnedHandle) -> Result<u32> {
 
 fn named_pipe_server_process_id(pipe: &OwnedHandle) -> Result<u32> {
     let mut process_id = 0_u32;
+    // SAFETY: `pipe` owns an open pipe handle and `process_id` is a live out value.
     if unsafe { GetNamedPipeServerProcessId(pipe.0, &mut process_id) } == 0 {
         return Err(last_os_error().into());
     }
@@ -696,6 +718,7 @@ fn named_pipe_server_process_id(pipe: &OwnedHandle) -> Result<u32> {
 }
 
 fn open_process(process_id: u32) -> Result<OwnedHandle> {
+    // SAFETY: Takes only flags and a process id; `OwnedHandle::new` checks the result.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
     OwnedHandle::new(handle).map_err(Into::into)
 }
@@ -706,6 +729,7 @@ fn random_nonce() -> Result<Vec<u8>> {
 
 fn random_bytes(length: usize) -> Result<Vec<u8>> {
     let mut bytes = vec![0_u8; length];
+    // SAFETY: `bytes` is a live buffer and the length passed is exactly its size.
     let status = unsafe {
         BCryptGenRandom(
             null_mut(),
@@ -751,7 +775,7 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 }
 
 fn last_os_error() -> io::Error {
-    io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
+    io::Error::last_os_error()
 }
 
 struct LocalAllocation(*mut c_void);
@@ -759,6 +783,7 @@ struct LocalAllocation(*mut c_void);
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: The pointer came from a LocalAlloc-based API, is not null, and this owner frees it once.
             unsafe {
                 LocalFree(self.0);
             }
@@ -780,6 +805,7 @@ impl OwnedHandle {
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
+        // SAFETY: `OwnedHandle::new` only accepts valid handles, and this owner closes it once.
         unsafe {
             CloseHandle(self.0);
         }
@@ -790,6 +816,7 @@ impl Read for OwnedHandle {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let length = buffer.len().min(u32::MAX as usize) as u32;
         let mut read = 0_u32;
+        // SAFETY: The handle is open, `buffer` has at least `length` writable bytes, and a null OVERLAPPED makes the call synchronous.
         if unsafe { ReadFile(self.0, buffer.as_mut_ptr(), length, &mut read, null_mut()) } == 0 {
             return Err(last_os_error());
         }
@@ -801,6 +828,7 @@ impl Write for OwnedHandle {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let length = buffer.len().min(u32::MAX as usize) as u32;
         let mut written = 0_u32;
+        // SAFETY: The handle is open, `buffer` has at least `length` readable bytes, and a null OVERLAPPED makes the call synchronous.
         if unsafe { WriteFile(self.0, buffer.as_ptr(), length, &mut written, null_mut()) } == 0 {
             return Err(last_os_error());
         }
@@ -808,6 +836,7 @@ impl Write for OwnedHandle {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        // SAFETY: The handle is open for the duration of the call.
         if unsafe { FlushFileBuffers(self.0) } == 0 {
             Err(last_os_error())
         } else {
@@ -841,7 +870,7 @@ mod tests {
     fn test_pipe_name() -> String {
         format!(
             r"\\.\pipe\Timelens.test.{}.{}",
-            unsafe { GetCurrentProcessId() },
+            std::process::id(),
             PIPE_COUNTER.fetch_add(1, Ordering::Relaxed)
         )
     }
@@ -857,7 +886,7 @@ mod tests {
                     kind: WindowTransitionKind::Opened as i32,
                     window: Some(WindowObservation {
                         window_id: 1,
-                        process_id: unsafe { GetCurrentProcessId() },
+                        process_id: std::process::id(),
                         process_started_at_100ns: 2,
                         application_identity: "path:c:\\timelens-test.exe".to_owned(),
                         identity_source: IdentitySource::ExecutablePath as i32,
@@ -885,8 +914,8 @@ mod tests {
         let client = run_client_probe(&pipe_name, &[current_name.as_str()]).unwrap();
         let server = server.join().unwrap().unwrap();
 
-        assert_eq!(client.peer_process_id, unsafe { GetCurrentProcessId() });
-        assert_eq!(server.peer_process_id, unsafe { GetCurrentProcessId() });
+        assert_eq!(client.peer_process_id, std::process::id());
+        assert_eq!(server.peer_process_id, std::process::id());
         assert_eq!(client.verification, PeerVerification::ProtectedSiblingPath);
     }
 
@@ -973,8 +1002,8 @@ mod tests {
             run_client_event_batch(&pipe_name, &[current_name.as_str()], &test_batch()).unwrap();
         let server = server.join().unwrap().unwrap();
 
-        assert_eq!(client.peer_process_id, unsafe { GetCurrentProcessId() });
-        assert_eq!(server.peer_process_id, unsafe { GetCurrentProcessId() });
+        assert_eq!(client.peer_process_id, std::process::id());
+        assert_eq!(server.peer_process_id, std::process::id());
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub fn spawn_watchdog(task_path: String) {
 }
 
 fn watchdog(task_path: &str) {
+    // SAFETY: Initializes COM for this watchdog thread, which lives for the rest of the process.
     if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
         eprintln!("collector watchdog could not initialize COM: {error}");
         return;
@@ -127,12 +128,14 @@ pub fn registered_directory(task_path: &str) -> windows::core::Result<Option<Pat
     // COM is initialized on a short-lived thread so the UI thread keeps its own
     // apartment model.
     thread::spawn(move || {
+        // SAFETY: Initializes COM for this thread before the Task Scheduler calls below.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
         let task = match open_task(&task_path) {
             Ok(task) => task,
             Err(error) if task_missing(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
+        // SAFETY: COM is initialized on this thread and `task` is a live Task Scheduler interface; `count` is a live out value.
         unsafe {
             let actions = task.Definition()?.Actions()?;
             let mut count = 0;
@@ -159,6 +162,7 @@ pub(crate) fn open_task(task_path: &str) -> windows::core::Result<IRegisteredTas
         .ok_or_else(|| {
             windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
         })?;
+    // SAFETY: COM is initialized on this thread; the CLSID is a static GUID and the empty VARIANTs mean the local machine and current user.
     unsafe {
         let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
         let local = VARIANT::default();
@@ -171,6 +175,7 @@ pub(crate) fn open_task(task_path: &str) -> windows::core::Result<IRegisteredTas
 
 fn start_task(task_path: &str) -> windows::core::Result<()> {
     let task = open_task(task_path)?;
+    // SAFETY: COM is initialized on this thread and `task` is a live Task Scheduler interface.
     unsafe {
         let state = task.State()?;
         if state == TASK_STATE_RUNNING || state == TASK_STATE_QUEUED {
