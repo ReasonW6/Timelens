@@ -1887,3 +1887,19 @@ msgstr "백업 파일 검증 실패"
 #: storage_errors.rs
 msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "전환이 완료되지 않아 원래 데이터를 계속 씁니다. 검증된 사본 위치: {}. {}"
+
+#: storage_errors.rs
+msgid "没有权限写入数据位置记录。"
+msgstr "데이터 위치 기록을 쓸 권한이 없습니다."
+
+#: storage_errors.rs
+msgid "数据位置记录正被其他程序占用。"
+msgstr "다른 프로그램이 데이터 위치 기록을 사용하고 있습니다."
+
+#: storage_errors.rs
+msgid "磁盘空间不足。"
+msgstr "디스크 공간이 부족합니다."
+
+#: storage_errors.rs
+msgid "无法更新数据位置记录。"
+msgstr "데이터 위치 기록을 업데이트하지 못했습니다."

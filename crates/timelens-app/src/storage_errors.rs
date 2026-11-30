@@ -1,6 +1,6 @@
 //! Storage refusals in the interface language.
 
-use timelens_storage::Refusal;
+use timelens_storage::{Refusal, SwitchFailure};
 
 use crate::i18n::tr;
 
@@ -82,7 +82,16 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         } => tr!(
             "切换未完成，原数据仍使用；已验证的副本位于 {}。{}",
             verified_copy.display(),
-            cause
+            switch_failure(*cause)
         ),
+    }
+}
+
+fn switch_failure(cause: SwitchFailure) -> &'static str {
+    match cause {
+        SwitchFailure::AccessDenied => tr!("没有权限写入数据位置记录。"),
+        SwitchFailure::InUse => tr!("数据位置记录正被其他程序占用。"),
+        SwitchFailure::DiskFull => tr!("磁盘空间不足。"),
+        SwitchFailure::Other => tr!("无法更新数据位置记录。"),
     }
 }
