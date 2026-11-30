@@ -45,7 +45,7 @@ cargo test --workspace --release -- --test-threads=2
 
 进程模型（见 `docs/adr/0001`、`0002`、`0004`）：
 
-- **`timelens-app`（`Timelens.exe`，普通权限）**：托盘 + Slint UI + 唯一的 SQLite 写入者。`main.rs` 中 `Storage` 被包在 `Arc<Mutex<_>>` 里，由 UI 线程、命名管道服务线程（`collector_link.rs`，接收采集器批次并 `ingest_event_batch`）、快照调度线程和每分钟一次的维护线程（完整性检查 + 保留期清理）共享。耗时查询放到后台线程，经 `mpsc` 回到 UI 线程；窗口隐藏时通过 `ui_refresh.rs` 推迟刷新。
+- **`timelens-app`（`Timelens.exe`，普通权限）**：托盘 + Slint UI + 唯一的 SQLite 写入者。`main.rs` 中 `Storage` 被包在 `Arc<Mutex<_>>` 里，由 UI 线程、命名管道服务线程（`collector_link.rs`，接收采集器批次并 `ingest().event_batch`）、快照调度线程和每分钟一次的维护线程（完整性检查 + 保留期清理）共享。耗时查询放到后台线程，经 `mpsc` 回到 UI 线程；窗口隐藏时通过 `ui_refresh.rs` 推迟刷新。
 - **`timelens-collector`（`Timelens.Collector.exe`，提权登录任务）**：窄职责，**不得链接数据库、UI 或网络**。通过 `timelens-observer` 观察窗口与输入，把未确认的数据存在 32 MiB 带校验的环形 spool（`spool.rs`），溢出时保留最新数据并生成显式 Monitoring gap。`live.rs` 发送统计页的实时输入预览（票据 20），直接发给核心、不进 spool。
 - **控制目录 `%LOCALAPPDATA%\Timelens`**（`local_config.rs`）：放在加密数据集之外，存数据位置指针 `data-location.txt`，以及界面语言、界面缩放、暂停截止时间、主题等需要在恢复窗口或数据集不可用时也能读到的设置；诊断日志 `timelens.log`、`collector.log`（各 ≤1 MiB，只记错误信息）也在这里。新增此类设置时沿用这个模式，不要写进数据库。
 
