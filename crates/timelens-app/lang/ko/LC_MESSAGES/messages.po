@@ -1846,7 +1846,7 @@ msgstr "이 카테고리에는 그 이름을 쓸 수 없습니다"
 
 #: storage_errors.rs
 msgid "目录不能为空"
-msgstr "폴더가 비어 있습니다"
+msgstr "폴더를 입력하세요"
 
 #: storage_errors.rs
 msgid "分类名称不能为空或过长"

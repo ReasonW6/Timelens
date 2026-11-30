@@ -1,6 +1,11 @@
 //! Domain views of the one open dataset. `Storage` holds the connection; each
 //! view groups the operations of one area, so callers reach them as
 //! `storage.snapshots().store(..)` instead of through one flat type.
+//!
+//! `Storage` itself keeps only what belongs to the dataset as a whole:
+//! opening it, where it lives and moving it, its versions, health and
+//! quarantine, and the associated functions that work on a folder before
+//! any dataset is open (restore preparation, recovery, relocation checks).
 
 use super::Storage;
 
@@ -27,7 +32,7 @@ view!(
     ingest
 );
 view!(
-    /// Reading recorded activity: timelines, coverage and application icons.
+    /// Reading recorded activity: timelines, system intervals, coverage and application icons.
     Timeline,
     timeline
 );
@@ -40,4 +45,29 @@ view!(
     /// Portable backups, restoring from one, and exporting a range.
     Backup,
     backup
+);
+view!(
+    /// Recorded input counts: per-minute totals and key frequencies.
+    Input,
+    input
+);
+view!(
+    /// Known applications, merging them and deleting their history.
+    Applications,
+    applications
+);
+view!(
+    /// Application categories, their folders and the focus spans trends read.
+    Categories,
+    categories
+);
+view!(
+    /// What the collector is allowed to record.
+    Collection,
+    collection
+);
+view!(
+    /// Retention, integrity checks, clearing all data and freeing memory.
+    Maintenance,
+    maintenance
 );

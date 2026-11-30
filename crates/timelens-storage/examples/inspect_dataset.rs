@@ -47,8 +47,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("range_minutes={range_minutes}");
     println!("applications={}", timeline.applications.len());
     println!("monitoring_gaps={}", timeline.monitoring_gaps.len());
-    println!("collection_paused={}", storage.collection_policy()?.paused);
-    for (kind, duration) in storage.system_totals(range_started_utc_ms, range_ended_utc_ms)? {
+    println!(
+        "collection_paused={}",
+        storage.collection().policy()?.paused
+    );
+    for (kind, duration) in storage
+        .timeline()
+        .system_totals(range_started_utc_ms, range_ended_utc_ms)?
+    {
         println!("system_interval={kind} duration_ms={duration}");
     }
     println!(

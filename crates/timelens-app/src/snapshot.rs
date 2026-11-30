@@ -379,7 +379,7 @@ fn capture_slot(
         (
             s.data_directory().to_path_buf(),
             s.control_directory().to_path_buf(),
-            s.collection_policy()?.paused,
+            s.collection().policy()?.paused,
         )
     };
     if control_directory.join(COLLECTOR_RESET_PAUSED_FILE).exists()
@@ -493,7 +493,9 @@ fn capture_slot(
             }
         }
     }
-    lock_storage(storage)?.apply_retention(unix_time_ms())?;
+    lock_storage(storage)?
+        .maintenance()
+        .apply_retention(unix_time_ms())?;
     if let Some((low, high)) = summary.channel_range {
         eprintln!(
             "snapshot stored: {} bytes, channels {low}–{high}",

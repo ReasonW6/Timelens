@@ -111,7 +111,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                     1=>{
                         let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
                         let storage=Storage::open(&destination)?;
-                        storage.backup().replace(prepared,true)?;storage.verify_integrity()?;
+                        storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
                         Ok(Update::Ready(storage,tr!("备份已恢复并通过校验。").into()))
                     },
                     2=>Ok(Update::Ready(Storage::open(&destination)?,tr!("已建立空数据集。原件继续保留在原位置。").into())),

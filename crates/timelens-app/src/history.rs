@@ -133,7 +133,7 @@ fn load_day(storage: &Storage, offset: i32, previous: Option<&Day>) -> anyhow::R
         .unwrap_or_default();
     let mut day = build_day(offset, date, &snapshot, previous);
     day.source = (offset == 0).then_some(snapshot);
-    day.system = storage.system_intervals_between(start, end)?;
+    day.system = storage.timeline().system_intervals_between(start, end)?;
     Ok(Some(day))
 }
 
@@ -783,7 +783,7 @@ fn row_tops(items: impl Iterator<Item = HistoryItem>) -> Vec<(SharedString, f32,
 }
 
 fn reach(storage: &Storage) -> Option<i32> {
-    let policy = storage.retention_policy().ok()?;
+    let policy = storage.maintenance().retention_policy().ok()?;
     let oldest = match storage.timeline().earliest_activity_utc_ms().ok()? {
         Some(timestamp) => {
             let date = Local.timestamp_millis_opt(timestamp).single()?.date_naive();

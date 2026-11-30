@@ -336,7 +336,7 @@ fn release_hidden_memory(storage: &Arc<Mutex<Storage>>) {
     };
     // A long task holds the lock; its caches go next time.
     if let Ok(storage) = storage.try_lock() {
-        let _ = storage.release_memory();
+        let _ = storage.maintenance().release_memory();
     }
     unsafe {
         HeapCompact(GetProcessHeap(), 0);

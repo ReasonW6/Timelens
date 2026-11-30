@@ -24,7 +24,9 @@ pub use recovery::RecoveryReport;
 pub use refusal::{Refusal, set_refusal_text};
 pub use relocation::RelocationStep;
 pub use timeline_series::TimelineSeries;
-pub use views::{Backup, Ingest, Snapshots, Timeline};
+pub use views::{
+    Applications, Backup, Categories, Collection, Ingest, Input, Maintenance, Snapshots, Timeline,
+};
 
 pub use coverage::CoverageGap;
 pub use snapshots::{
@@ -96,7 +98,8 @@ pub enum StorageError {
     MigrationRolledBack(String),
     #[error("collector event batch is invalid: {0}")]
     InvalidBatch(String),
-    /// A request the person can change and try again; the interface words it.
+    /// A request storage turned down for a named reason; the interface words it.
+    /// Not every reason is retryable: see [`Refusal`].
     #[error("{0}")]
     Refused(Refusal),
     /// The deletion is committed; a later cleanup pass removes its old encrypted data.
@@ -325,7 +328,7 @@ impl Storage {
         if let Err(error) = storage.reconcile_snapshot_files() {
             eprintln!("snapshot storage reconciliation failed; originals retained: {error}");
         }
-        storage.sync_collection_policy()?;
+        storage.collection().sync_policy()?;
         Ok(storage)
     }
 
@@ -395,109 +398,6 @@ impl Storage {
         Ok(hidden)
     }
 
-    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
-        self.connection
-            .query_row(
-                "SELECT retention_days, max_detail_bytes
-                 FROM retention_policy WHERE singleton_id = 1",
-                [],
-                |row| {
-                    let days = row.get::<_, Option<i64>>(0)?;
-                    let max_bytes = row.get::<_, i64>(1)?;
-                    Ok(RetentionPolicy {
-                        days: days.and_then(|value| u32::try_from(value).ok()),
-                        max_bytes: u64::try_from(max_bytes).unwrap_or_default(),
-                    })
-                },
-            )
-            .map_err(Into::into)
-    }
-
-    pub fn set_retention_policy(&self, policy: RetentionPolicy) -> Result<()> {
-        if policy.days.is_some_and(|days| days == 0 || days > 36_500)
-            || policy.max_bytes < 1024 * 1024
-            || policy.max_bytes > i64::MAX as u64
-        {
-            return Err(StorageError::Integrity(
-                "retention policy is outside supported bounds".to_owned(),
-            ));
-        }
-        self.connection.execute(
-            "UPDATE retention_policy SET retention_days = ?1, max_detail_bytes = ?2
-             WHERE singleton_id = 1",
-            params![policy.days.map(i64::from), policy.max_bytes as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
-        let before_changes = self.connection.total_changes();
-        let policy = self.retention_policy()?;
-        // Fold the WAL back first so the released-bytes figure does not count log
-        // pages that any checkpoint would reclaim anyway. This only sharpens that
-        // figure, so a read-only (quarantined) database still runs retention as before.
-        let _ = self.checkpoint();
-        let before_bytes = database_files_bytes(&self.database_path);
-        let mut outcome = CleanupOutcome::default();
-        let activity_cutoff = policy
-            .days
-            .map(|days| now_utc_ms.saturating_sub(i64::from(days) * 86_400_000));
-        // Every timeline record removed below ends before the latest cutoff used.
-        let mut pruned_before = activity_cutoff;
-        let snapshots = self.apply_snapshot_day_retention(now_utc_ms)?;
-        outcome.report.snapshot_items = snapshots.snapshot_items;
-        outcome.report.released_bytes = snapshots.released_bytes;
-        if let Some(cutoff) = activity_cutoff {
-            outcome.merge(self.cleanup_before(cutoff, "retention_time")?);
-        }
-        // What the collector had on its way when history was deleted arrives
-        // within moments; a day later nothing more will.
-        self.connection.execute(
-            "DELETE FROM deleted_application_stretches WHERE ended_utc_ms < ?1",
-            params![now_utc_ms.saturating_sub(86_400_000)],
-        )?;
-
-        let mut compacted = false;
-        while self.exceeds_size_limit(policy.max_bytes, &mut compacted, || {
-            Ok(oldest_detail_timestamp(&self.connection)?.is_some())
-        })? {
-            let Some(oldest) = oldest_detail_timestamp(&self.connection)? else {
-                break;
-            };
-            let cutoff = oldest.saturating_add(86_400_000).min(now_utc_ms);
-            pruned_before = pruned_before.max(Some(cutoff));
-            let removed = self.cleanup_before(cutoff, "retention_space")?;
-            if removed.report.activity_items == 0 && removed.report.input_items == 0 {
-                break;
-            }
-            outcome.merge(removed);
-            compacted = false;
-        }
-
-        // Return every freed page to the file system, unless the last step already did.
-        if outcome.has_database_cleanup() && !compacted {
-            self.compact()?;
-        }
-
-        if outcome.has_any_cleanup() {
-            let released = before_bytes.saturating_sub(database_files_bytes(&self.database_path));
-            outcome.report.released_bytes = outcome.report.released_bytes.saturating_add(released);
-            if let Some(availability_id) = outcome.availability_ids.last() {
-                self.connection.execute(
-                    "UPDATE data_availability SET released_bytes = ?2
-                     WHERE availability_id = ?1",
-                    params![*availability_id, to_sql_u64(released, "released bytes")?],
-                )?;
-            }
-        }
-        self.timeline_cache.borrow_mut().pruned(
-            before_changes,
-            self.connection.total_changes(),
-            pruned_before,
-        );
-        Ok(outcome.report)
-    }
-
     /// Whether the database stays over `max_bytes` once repacked. Deleted rows also
     /// leave pages partly empty, so live pages are only an upper bound until the
     /// database is repacked; it is repacked before that bound alone can delete history.
@@ -529,11 +429,6 @@ impl Storage {
             "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
         )?;
         Ok(())
-    }
-
-    /// The bytes the space limit counts, as `apply_retention` measures them.
-    pub fn retained_bytes(&self) -> Result<u64> {
-        self.live_database_bytes()
     }
 
     /// Bytes held by pages that still store data, excluding free pages and the WAL.
@@ -663,116 +558,6 @@ impl Storage {
             },
             availability_ids,
         })
-    }
-
-    pub fn clear_all(&self) -> Result<ClearReport> {
-        self.timeline_cache
-            .borrow_mut()
-            .clear(self.connection.total_changes());
-        self.ensure_writable()?;
-        let old_key = load_key(&self.key_path)?;
-        let new_key = random_key()?;
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Exclusive)?;
-        let tables = [
-            "system_intervals",
-            "snapshot_slot_days",
-            "snapshot_slots",
-            "snapshot_container_records",
-            "snapshot_containers",
-            "snapshot_blobs",
-            "window_state_intervals",
-            "window_instances",
-            "tray_background_intervals",
-            "input_minute_buckets",
-            "daily_physical_key_frequency",
-            "anonymous_daily_input_ledger",
-            "application_metadata_revisions",
-            "applications",
-            "collector_batches",
-            "collector_runs",
-            "runtime_health",
-            "data_availability",
-            "deleted_application_stretches",
-        ];
-        let mut deleted_rows = 0_u64;
-        for table in tables {
-            deleted_rows += transaction.execute(&format!("DELETE FROM {table}"), [])? as u64;
-        }
-        transaction.commit()?;
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
-
-        rekey(&self.connection, &new_key)?;
-        if let Err(error) = replace_key_file(&self.key_path, &new_key) {
-            let _ = rekey(&self.connection, &old_key);
-            return Err(error);
-        }
-        self.remove_all_snapshot_files()?;
-        check_integrity(&self.connection)?;
-        Ok(ClearReport { deleted_rows })
-    }
-
-    pub fn clear_all_coordinated(&self, timeout: Duration) -> Result<ClearReport> {
-        self.ensure_writable()?;
-        let request_path = self.control_directory.join(COLLECTOR_RESET_REQUEST_FILE);
-        let paused_path = self.control_directory.join(COLLECTOR_RESET_PAUSED_FILE);
-        let mut request = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&request_path)?;
-        request.write_all(b"clear-all")?;
-        request.sync_all()?;
-        drop(request);
-
-        let started = Instant::now();
-        while !paused_path.exists() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(50));
-        }
-        if !paused_path.exists() {
-            remove_file_if_present(&request_path)?;
-            let _absent_collector = timelens_ipc::SingleInstanceGuard::acquire_collector()
-                .map_err(|_| StorageError::Integrity(
-                    "collector did not acknowledge pause; original data and offline buffer were preserved".into()))?;
-            remove_file_if_present(&self.control_directory.join(COLLECTOR_SPOOL_FILE))?;
-            remove_file_if_present(&self.control_directory.join(COLLECTOR_SPOOL_KEY_FILE))?;
-            remove_file_if_present(&self.control_directory.join(COLLECTOR_TRAY_STATE_FILE))?;
-            remove_quarantined_collector_state(&self.control_directory)?;
-            return self.clear_all();
-        }
-
-        let clear_result = self.clear_all().and_then(|report| {
-            remove_quarantined_collector_state(&self.control_directory)?;
-            Ok(report)
-        });
-        remove_file_if_present(&request_path)?;
-        let resumed_at = Instant::now();
-        while paused_path.exists() && resumed_at.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(50));
-        }
-        if paused_path.exists() {
-            return Err(StorageError::Integrity(
-                "collector did not resume after clear all".to_owned(),
-            ));
-        }
-        clear_result
-    }
-
-    pub fn checkpoint(&self) -> Result<()> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
-    }
-
-    /// Gives back memory that only speeds up reading: cached views and
-    /// SQLite's page cache. Both fill again on the next read.
-    pub fn release_memory(&self) -> Result<()> {
-        self.timeline_cache
-            .borrow_mut()
-            .clear(self.connection.total_changes());
-        self.connection.execute_batch("PRAGMA shrink_memory;")?;
-        Ok(())
     }
 }
 
@@ -2627,6 +2412,253 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
+impl Maintenance<'_> {
+    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
+        self.storage
+            .connection
+            .query_row(
+                "SELECT retention_days, max_detail_bytes
+                 FROM retention_policy WHERE singleton_id = 1",
+                [],
+                |row| {
+                    let days = row.get::<_, Option<i64>>(0)?;
+                    let max_bytes = row.get::<_, i64>(1)?;
+                    Ok(RetentionPolicy {
+                        days: days.and_then(|value| u32::try_from(value).ok()),
+                        max_bytes: u64::try_from(max_bytes).unwrap_or_default(),
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn set_retention_policy(&self, policy: RetentionPolicy) -> Result<()> {
+        if policy.days.is_some_and(|days| days == 0 || days > 36_500)
+            || policy.max_bytes < 1024 * 1024
+            || policy.max_bytes > i64::MAX as u64
+        {
+            return Err(StorageError::Integrity(
+                "retention policy is outside supported bounds".to_owned(),
+            ));
+        }
+        self.storage.connection.execute(
+            "UPDATE retention_policy SET retention_days = ?1, max_detail_bytes = ?2
+             WHERE singleton_id = 1",
+            params![policy.days.map(i64::from), policy.max_bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
+        let before_changes = self.storage.connection.total_changes();
+        let policy = self.retention_policy()?;
+        // Fold the WAL back first so the released-bytes figure does not count log
+        // pages that any checkpoint would reclaim anyway. This only sharpens that
+        // figure, so a read-only (quarantined) database still runs retention as before.
+        let _ = self.checkpoint();
+        let before_bytes = database_files_bytes(&self.storage.database_path);
+        let mut outcome = CleanupOutcome::default();
+        let activity_cutoff = policy
+            .days
+            .map(|days| now_utc_ms.saturating_sub(i64::from(days) * 86_400_000));
+        // Every timeline record removed below ends before the latest cutoff used.
+        let mut pruned_before = activity_cutoff;
+        let snapshots = self.storage.apply_snapshot_day_retention(now_utc_ms)?;
+        outcome.report.snapshot_items = snapshots.snapshot_items;
+        outcome.report.released_bytes = snapshots.released_bytes;
+        if let Some(cutoff) = activity_cutoff {
+            outcome.merge(self.storage.cleanup_before(cutoff, "retention_time")?);
+        }
+        // What the collector had on its way when history was deleted arrives
+        // within moments; a day later nothing more will.
+        self.storage.connection.execute(
+            "DELETE FROM deleted_application_stretches WHERE ended_utc_ms < ?1",
+            params![now_utc_ms.saturating_sub(86_400_000)],
+        )?;
+
+        let mut compacted = false;
+        while self
+            .storage
+            .exceeds_size_limit(policy.max_bytes, &mut compacted, || {
+                Ok(oldest_detail_timestamp(&self.storage.connection)?.is_some())
+            })?
+        {
+            let Some(oldest) = oldest_detail_timestamp(&self.storage.connection)? else {
+                break;
+            };
+            let cutoff = oldest.saturating_add(86_400_000).min(now_utc_ms);
+            pruned_before = pruned_before.max(Some(cutoff));
+            let removed = self.storage.cleanup_before(cutoff, "retention_space")?;
+            if removed.report.activity_items == 0 && removed.report.input_items == 0 {
+                break;
+            }
+            outcome.merge(removed);
+            compacted = false;
+        }
+
+        // Return every freed page to the file system, unless the last step already did.
+        if outcome.has_database_cleanup() && !compacted {
+            self.storage.compact()?;
+        }
+
+        if outcome.has_any_cleanup() {
+            let released =
+                before_bytes.saturating_sub(database_files_bytes(&self.storage.database_path));
+            outcome.report.released_bytes = outcome.report.released_bytes.saturating_add(released);
+            if let Some(availability_id) = outcome.availability_ids.last() {
+                self.storage.connection.execute(
+                    "UPDATE data_availability SET released_bytes = ?2
+                     WHERE availability_id = ?1",
+                    params![*availability_id, to_sql_u64(released, "released bytes")?],
+                )?;
+            }
+        }
+        self.storage.timeline_cache.borrow_mut().pruned(
+            before_changes,
+            self.storage.connection.total_changes(),
+            pruned_before,
+        );
+        Ok(outcome.report)
+    }
+
+    /// The bytes the space limit counts, as `apply_retention` measures them.
+    pub fn retained_bytes(&self) -> Result<u64> {
+        self.storage.live_database_bytes()
+    }
+
+    pub fn clear_all(&self) -> Result<ClearReport> {
+        self.storage
+            .timeline_cache
+            .borrow_mut()
+            .clear(self.storage.connection.total_changes());
+        self.storage.ensure_writable()?;
+        let old_key = load_key(&self.storage.key_path)?;
+        let new_key = random_key()?;
+        let transaction =
+            Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Exclusive)?;
+        let tables = [
+            "system_intervals",
+            "snapshot_slot_days",
+            "snapshot_slots",
+            "snapshot_container_records",
+            "snapshot_containers",
+            "snapshot_blobs",
+            "window_state_intervals",
+            "window_instances",
+            "tray_background_intervals",
+            "input_minute_buckets",
+            "daily_physical_key_frequency",
+            "anonymous_daily_input_ledger",
+            "application_metadata_revisions",
+            "applications",
+            "collector_batches",
+            "collector_runs",
+            "runtime_health",
+            "data_availability",
+            "deleted_application_stretches",
+        ];
+        let mut deleted_rows = 0_u64;
+        for table in tables {
+            deleted_rows += transaction.execute(&format!("DELETE FROM {table}"), [])? as u64;
+        }
+        transaction.commit()?;
+        self.storage
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+
+        rekey(&self.storage.connection, &new_key)?;
+        if let Err(error) = replace_key_file(&self.storage.key_path, &new_key) {
+            let _ = rekey(&self.storage.connection, &old_key);
+            return Err(error);
+        }
+        self.storage.remove_all_snapshot_files()?;
+        check_integrity(&self.storage.connection)?;
+        Ok(ClearReport { deleted_rows })
+    }
+
+    pub fn clear_all_coordinated(&self, timeout: Duration) -> Result<ClearReport> {
+        self.storage.ensure_writable()?;
+        let request_path = self
+            .storage
+            .control_directory
+            .join(COLLECTOR_RESET_REQUEST_FILE);
+        let paused_path = self
+            .storage
+            .control_directory
+            .join(COLLECTOR_RESET_PAUSED_FILE);
+        let mut request = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&request_path)?;
+        request.write_all(b"clear-all")?;
+        request.sync_all()?;
+        drop(request);
+
+        let started = Instant::now();
+        while !paused_path.exists() && started.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !paused_path.exists() {
+            remove_file_if_present(&request_path)?;
+            let _absent_collector = timelens_ipc::SingleInstanceGuard::acquire_collector()
+                .map_err(|_| StorageError::Integrity(
+                    "collector did not acknowledge pause; original data and offline buffer were preserved".into()))?;
+            remove_file_if_present(&self.storage.control_directory.join(COLLECTOR_SPOOL_FILE))?;
+            remove_file_if_present(
+                &self
+                    .storage
+                    .control_directory
+                    .join(COLLECTOR_SPOOL_KEY_FILE),
+            )?;
+            remove_file_if_present(
+                &self
+                    .storage
+                    .control_directory
+                    .join(COLLECTOR_TRAY_STATE_FILE),
+            )?;
+            remove_quarantined_collector_state(&self.storage.control_directory)?;
+            return self.clear_all();
+        }
+
+        let clear_result = self.clear_all().and_then(|report| {
+            remove_quarantined_collector_state(&self.storage.control_directory)?;
+            Ok(report)
+        });
+        remove_file_if_present(&request_path)?;
+        let resumed_at = Instant::now();
+        while paused_path.exists() && resumed_at.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if paused_path.exists() {
+            return Err(StorageError::Integrity(
+                "collector did not resume after clear all".to_owned(),
+            ));
+        }
+        clear_result
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        self.storage
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Gives back memory that only speeds up reading: cached views and
+    /// SQLite's page cache. Both fill again on the next read.
+    pub fn release_memory(&self) -> Result<()> {
+        self.storage
+            .timeline_cache
+            .borrow_mut()
+            .clear(self.storage.connection.total_changes());
+        self.storage
+            .connection
+            .execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2747,7 +2779,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let database_path = storage.database_path().to_owned();
         drop(storage);
 
@@ -2798,7 +2830,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ai_tables, 0);
-        upgraded.verify_integrity().unwrap();
+        upgraded.maintenance().verify_integrity().unwrap();
     }
 
     #[test]
@@ -2828,7 +2860,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report_tables, 0);
-        upgraded.verify_integrity().unwrap();
+        upgraded.maintenance().verify_integrity().unwrap();
     }
 
     #[test]
@@ -2976,7 +3008,7 @@ mod tests {
         assert_eq!(open_states, 0);
         assert_eq!(batches, 3);
 
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let database_path = storage.database_path().to_owned();
         drop(storage);
         let bytes = fs::read(database_path).unwrap();
@@ -3611,6 +3643,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
+            .maintenance()
             .set_retention_policy(RetentionPolicy {
                 days: Some(1),
                 max_bytes: 100 * 1024 * 1024,
@@ -3669,7 +3702,10 @@ mod tests {
             ))
             .unwrap();
 
-        let report = storage.apply_retention(base + 2 * 86_400_000).unwrap();
+        let report = storage
+            .maintenance()
+            .apply_retention(base + 2 * 86_400_000)
+            .unwrap();
         assert!(report.activity_items > 0);
         assert!(report.input_items > 0);
         let detailed_input: i64 = storage
@@ -3712,7 +3748,7 @@ mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let live = storage.live_database_bytes().unwrap();
         assert!(live > 0);
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         assert!(live <= fs::metadata(storage.database_path()).unwrap().len());
     }
 
@@ -3771,6 +3807,7 @@ mod tests {
             "repacked={repacked} live={live}"
         );
         storage
+            .maintenance()
             .set_retention_policy(RetentionPolicy {
                 days: None,
                 max_bytes,
@@ -3778,6 +3815,7 @@ mod tests {
             .unwrap();
 
         storage
+            .maintenance()
             .apply_retention(FRAGMENTED_START + 4 * 86_400_000)
             .unwrap();
 
@@ -3824,13 +3862,17 @@ mod tests {
         assert!(free_pages() > 0);
         assert!(storage.live_database_bytes().unwrap() > 1024 * 1024);
         storage
+            .maintenance()
             .set_retention_policy(RetentionPolicy {
                 days: None,
                 max_bytes: 1024 * 1024,
             })
             .unwrap();
 
-        let report = storage.apply_retention(1_700_000_000_000).unwrap();
+        let report = storage
+            .maintenance()
+            .apply_retention(1_700_000_000_000)
+            .unwrap();
 
         assert_eq!(report.activity_items + report.input_items, 0);
         assert!(free_pages() > 0);
@@ -3880,19 +3922,19 @@ mod tests {
             days: Some(7),
             max_bytes: 50 * 1024 * 1024,
         };
-        storage.set_retention_policy(policy).unwrap();
+        storage.maintenance().set_retention_policy(policy).unwrap();
         storage.record_component_health("core", 3, None).unwrap();
         let key_path = directory.path().join(KEY_FILE);
         let old_protected_key = fs::read(&key_path).unwrap();
 
-        let report = storage.clear_all().unwrap();
+        let report = storage.maintenance().clear_all().unwrap();
         assert!(report.deleted_rows > 0);
-        assert_eq!(storage.retention_policy().unwrap(), policy);
+        assert_eq!(storage.maintenance().retention_policy().unwrap(), policy);
         assert_ne!(fs::read(&key_path).unwrap(), old_protected_key);
         drop(storage);
 
         let reopened = Storage::open(directory.path()).unwrap();
-        assert_eq!(reopened.retention_policy().unwrap(), policy);
+        assert_eq!(reopened.maintenance().retention_policy().unwrap(), policy);
         let health_rows: i64 = reopened
             .connection
             .query_row("SELECT COUNT(*) FROM runtime_health", [], |row| row.get(0))
@@ -3927,6 +3969,7 @@ mod tests {
         });
 
         let report = storage
+            .maintenance()
             .clear_all_coordinated(Duration::from_secs(2))
             .unwrap();
         collector.join().unwrap();
@@ -3951,6 +3994,7 @@ mod tests {
         }
 
         let report = storage
+            .maintenance()
             .clear_all_coordinated(Duration::from_millis(10))
             .unwrap();
         assert!(report.deleted_rows > 0);
@@ -3998,7 +4042,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage.record_component_health("core", 1, None).unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         drop(storage);
 
         let database_path = directory.path().join(DATABASE_FILE);

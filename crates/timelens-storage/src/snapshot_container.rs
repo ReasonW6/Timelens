@@ -444,7 +444,7 @@ impl Storage {
         };
         if has_legacy {
             self.verify_snapshot_containers()?;
-            self.checkpoint()?;
+            self.maintenance().checkpoint()?;
         }
         Ok(())
     }
@@ -567,7 +567,7 @@ impl Storage {
                 tx.execute("UPDATE snapshot_slots SET captured_at_utc_ms=NULL,pixel_width=0,pixel_height=0,blob_id=NULL,capture_method='none',result='cleaned',missing_reason='capture_failed' WHERE blob_id=?",[blob])?;
                 tx.execute("DELETE FROM snapshot_blobs WHERE blob_id=?", [blob])?;
                 tx.commit()?;
-                self.checkpoint()?;
+                self.maintenance().checkpoint()?;
             }
         }
         self.migrate_snapshot_containers()?;
@@ -1173,7 +1173,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch(&reports[reports.find("CREATE TABLE local_reports").unwrap()..])
             .unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         originals
     }
 
@@ -1351,7 +1351,7 @@ pub(crate) mod tests {
         // Only a cleanup pass looks for unreferenced files, so this one marks when a pass ran.
         let stray = storage.snapshot_directory().join(container_name().unwrap());
         fs::write(&stray, MAGIC).unwrap();
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert!(stray.exists());
 
         storage
@@ -1369,11 +1369,11 @@ pub(crate) mod tests {
             Err(StorageError::SnapshotCleanupPending(_))
         ));
         assert_eq!(files(&storage).len(), 3);
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(files(&storage).len(), 3);
 
         drop(reader);
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert!(!stray.exists());
         assert_eq!(files(&storage).len(), 1);
         assert!(storage.snapshots().load_image(first).is_err());
@@ -1403,13 +1403,13 @@ pub(crate) mod tests {
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
-        let report = storage.apply_retention(now).unwrap();
+        let report = storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(report.snapshot_items, 1);
         assert!(storage.snapshots().load_image(old).is_err());
         assert_eq!(files(&storage).len(), 2);
 
         drop(reader);
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(files(&storage).len(), 1);
         assert!(storage.snapshots().load_image(today).is_ok());
     }
@@ -1721,7 +1721,7 @@ pub(crate) mod tests {
                 image.webp
             );
         }
-        migrated.verify_integrity().unwrap();
+        migrated.maintenance().verify_integrity().unwrap();
         migrated.verify_snapshot_containers().unwrap();
     }
 
@@ -1909,7 +1909,7 @@ pub(crate) mod tests {
         let containers = opened.snapshot_container_files().unwrap();
         assert_eq!(containers.len(), 1);
         let damaged = opened.snapshot_directory().join(&containers[0]);
-        opened.checkpoint().unwrap();
+        opened.maintenance().checkpoint().unwrap();
         drop(opened);
         let mut bytes = fs::read(&damaged).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
@@ -2059,7 +2059,7 @@ pub(crate) mod tests {
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
         let first = storage.snapshots().store(&a).unwrap();
         let second = storage.snapshots().store(&b).unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let originals = files(&storage)
             .into_iter()
             .map(|p| {

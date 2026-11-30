@@ -1,4 +1,11 @@
-//! Requests storage turns down for a reason the person can act on.
+//! Requests storage turns down, each for a named reason.
+//!
+//! Most reasons are about the request itself (an empty name, a folder that
+//! isn't empty, a wrong backup password): the person can change it and try
+//! again. Some report damage instead (failed integrity checks, a quarantined
+//! dataset, a corrupt backup file): retrying the same request won't help, and
+//! the way forward is recovery or another backup. Nothing branches on this
+//! split today; check the variant before treating a refusal as retryable.
 //!
 //! Storage names the reason; the interface words it in the current language
 //! through [`set_refusal_text`]. Without a translator, a refusal reads in English.
@@ -12,8 +19,8 @@ pub enum Refusal {
     DistinctApplicationsRequired,
     /// This category cannot take that name.
     CategoryNameUnavailable,
-    /// The folder is empty.
-    EmptyFolder,
+    /// No folder was given.
+    FolderRequired,
     /// The category name is empty or too long.
     CategoryNameInvalid,
     /// Damaged data detected; writing has stopped. Open recovery, keep the original, then recover to a new folder.
@@ -137,7 +144,7 @@ impl Refusal {
         let text = match self {
             Self::DistinctApplicationsRequired => "Choose two different apps",
             Self::CategoryNameUnavailable => "This category cannot take that name",
-            Self::EmptyFolder => "The folder is empty",
+            Self::FolderRequired => "Enter a folder",
             Self::CategoryNameInvalid => "The category name is empty or too long",
             Self::Quarantined => {
                 "Damaged data detected; writing has stopped. Open recovery, keep the original, then recover to a new folder."

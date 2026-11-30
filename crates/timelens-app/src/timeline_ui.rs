@@ -323,10 +323,10 @@ pub(crate) fn refresh_timeline(
         };
         (
             storage.timeline().between(range_started, range_ended)?,
-            storage.retention_policy()?,
-            storage.collection_policy()?.paused,
+            storage.maintenance().retention_policy()?,
+            storage.collection().policy()?.paused,
             storage.timeline().icon_sources()?,
-            storage.retained_bytes()?,
+            storage.maintenance().retained_bytes()?,
             storage.timeline().earliest_activity_utc_ms()?,
         )
     };

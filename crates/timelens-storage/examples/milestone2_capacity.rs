@@ -117,8 +117,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    storage.verify_integrity()?;
-    storage.checkpoint()?;
+    storage.maintenance().verify_integrity()?;
+    storage.maintenance().checkpoint()?;
     let database_path = storage.database_path().to_owned();
     drop(storage);
 

@@ -1846,7 +1846,7 @@ msgstr "このカテゴリにはその名前を使えません"
 
 #: storage_errors.rs
 msgid "目录不能为空"
-msgstr "フォルダーが空です"
+msgstr "フォルダーを入力してください"
 
 #: storage_errors.rs
 msgid "分类名称不能为空或过长"
