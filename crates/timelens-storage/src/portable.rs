@@ -71,10 +71,10 @@ fn full_check(c: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if errors != ["ok"] {
-        return Err(invalid("数据库完整性检查失败"));
+        return Err(StorageError::Refused(Refusal::DatabaseIntegrityFailed));
     }
     if c.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(invalid("数据库引用完整性检查失败"));
+        return Err(StorageError::Refused(Refusal::DatabaseReferencesFailed));
     }
     Ok(())
 }
@@ -87,7 +87,7 @@ fn validate_schema(c: &Connection, version: i64) -> Result<()> {
         });
     }
     if version < 1 {
-        return Err(invalid("备份数据库版本无效"));
+        return Err(StorageError::Refused(Refusal::BackupSchemaVersionInvalid));
     }
     let expected = Connection::open_in_memory()?;
     for migration in MIGRATIONS.iter().filter(|m| m.version <= version) {
@@ -107,7 +107,7 @@ fn validate_schema(c: &Connection, version: i64) -> Result<()> {
             .collect::<Vec<_>>()
     };
     if normalize(schema_objects(c)?) != normalize(schema_objects(&expected)?) {
-        return Err(invalid("备份包含未知或被修改的数据库结构"));
+        return Err(StorageError::Refused(Refusal::BackupSchemaUnknown));
     }
     full_check(c)
 }
@@ -157,9 +157,7 @@ impl Storage {
     }
     pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.is_quarantined() {
-            return Err(invalid(
-                "检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。",
-            ));
+            return Err(StorageError::Refused(Refusal::Quarantined));
         }
         Ok(())
     }
@@ -172,14 +170,14 @@ impl Storage {
             .password
             .is_some_and(|p| p.is_empty() || p.len() > 1024)
         {
-            return Err(invalid("独立密码不能为空或超过 1024 字节"));
+            return Err(StorageError::Refused(Refusal::BackupPasswordInvalid));
         }
         if destination.exists() {
-            return Err(invalid("目标文件已存在，请选择新文件名"));
+            return Err(StorageError::Refused(Refusal::DestinationFileExists));
         }
         let parent = destination
             .parent()
-            .ok_or_else(|| invalid("备份路径无效"))?;
+            .ok_or_else(|| StorageError::Refused(Refusal::BackupPathInvalid))?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         let mut archive = ZipWriter::new(temp.as_file_mut());
         let mut info = BackupInfo {
@@ -264,7 +262,7 @@ impl Storage {
         let file = File::open(archive_path)?;
         let mut archive = ZipArchive::new(file)?;
         if archive.len() > MAX_FILES {
-            return Err(invalid("ZIP 文件数量超出限制"));
+            return Err(StorageError::Refused(Refusal::ArchiveTooManyFiles));
         }
         let mut names = BTreeSet::new();
         let mut total = 0_u64;
@@ -278,7 +276,7 @@ impl Storage {
                     .and_then(|s| s.strip_suffix(".webp"))
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
             if !allowed || entry.is_dir() || entry.is_symlink() || !names.insert(name.to_string()) {
-                return Err(invalid("ZIP 包含重复、越界或未知路径"));
+                return Err(StorageError::Refused(Refusal::ArchiveUnexpectedPath));
             }
             let cap = if name == "database.sqlite3" {
                 MAX_DB
@@ -289,16 +287,16 @@ impl Storage {
             };
             total = total
                 .checked_add(entry.size())
-                .ok_or_else(|| invalid("ZIP 容量溢出"))?;
+                .ok_or_else(|| StorageError::Refused(Refusal::ArchiveSizeOverflow))?;
             if entry.size() > cap || total > MAX_TOTAL {
-                return Err(invalid("ZIP 解压大小超出限制"));
+                return Err(StorageError::Refused(Refusal::ArchiveTooLarge));
             }
         }
         let manifest = read_entry(&mut archive, "manifest.json", password, 32 * 1024 * 1024)?;
-        let info: BackupInfo =
-            serde_json::from_slice(&manifest).map_err(|_| invalid("备份清单无效或密码错误"))?;
+        let info: BackupInfo = serde_json::from_slice(&manifest)
+            .map_err(|_| StorageError::Refused(Refusal::BackupManifestUnreadable))?;
         if info.format_version != FORMAT {
-            return Err(invalid("不兼容的备份格式版本"));
+            return Err(StorageError::Refused(Refusal::BackupFormatIncompatible));
         }
         if info.schema_version > LATEST_SCHEMA_VERSION {
             return Err(StorageError::SchemaTooNew {
@@ -313,7 +311,7 @@ impl Storage {
             .chain(std::iter::once("manifest.json".into()))
             .collect();
         if expected != names || info.files.len() + 1 != names.len() {
-            return Err(invalid("清单与 ZIP 内容不一致"));
+            return Err(StorageError::Refused(Refusal::BackupManifestMismatch));
         }
         let entries: BTreeMap<_, _> = info.files.iter().map(|e| (e.name.clone(), e)).collect();
         let db = verified_entry(&mut archive, "database.sqlite3", password, MAX_DB, &entries)?;
@@ -321,7 +319,7 @@ impl Storage {
         plain.deserialize_read_exact("main", db.as_slice(), db.len(), false)?;
         plain.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
         if schema_version(&plain)? != info.schema_version {
-            return Err(invalid("数据库版本与备份清单不一致"));
+            return Err(StorageError::Refused(Refusal::BackupSchemaMismatch));
         }
         validate_schema(&plain, info.schema_version)?;
         // Migrate only our known SQL in memory, then validate the complete result.
@@ -366,13 +364,13 @@ impl Storage {
         };
         let blobs=storage.connection.prepare("SELECT blob_id,content_sha256,plaintext_bytes,pixel_width,pixel_height FROM snapshot_blobs")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,i64>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if entries.len() != blobs.len() + 1 {
-            return Err(invalid("图片数量与数据库不一致"));
+            return Err(StorageError::Refused(Refusal::BackupImageCountMismatch));
         }
         fs::create_dir_all(directory.path().join("snapshots"))?;
         for (id, hash, size, width, height) in blobs {
             if width > 16384 || height > 16384 || u64::from(width) * u64::from(height) > 33_554_432
             {
-                return Err(invalid("快照像素大小超出限制"));
+                return Err(StorageError::Refused(Refusal::SnapshotPixelsTooLarge));
             }
             let bytes = verified_entry(
                 &mut archive,
@@ -384,9 +382,11 @@ impl Storage {
             if bytes.len() as i64 != size
                 || snapshot_pixel_hash(&bytes, width, height)?.as_slice() != hash
             {
-                return Err(invalid("快照像素校验失败"));
+                return Err(StorageError::Refused(Refusal::SnapshotPixelsCorrupt));
             }
-            let hash: [u8; 32] = hash.try_into().map_err(|_| invalid("图片哈希无效"))?;
+            let hash: [u8; 32] = hash
+                .try_into()
+                .map_err(|_| StorageError::Refused(Refusal::ImageHashInvalid))?;
             let encrypted = encrypt_snapshot(&key, &bytes, &hash)?;
             let name = random_snapshot_file_name()?;
             milestone3::write_new_file(
@@ -426,7 +426,7 @@ impl Storage {
             |r| r.get(0),
         )?;
         if populated && !confirm_replace {
-            return Err(invalid("替换非空数据集需要确认；可先主动导出安全备份"));
+            return Err(StorageError::Refused(Refusal::ReplaceNeedsConfirmation));
         }
         prepared.storage.verify_snapshot_containers()?;
         let stage_key = load_key(&prepared.storage.key_path)?;
@@ -457,7 +457,7 @@ impl Storage {
                 let copied = std::io::copy(&mut source, &mut target)?;
                 target.sync_all()?;
                 if copied != expected_bytes {
-                    return Err(invalid("恢复快照容器复制不完整"));
+                    return Err(StorageError::Refused(Refusal::RestoreCopyIncomplete));
                 }
                 prepared.storage.connection.execute(
                     "UPDATE snapshot_containers SET file_name=? WHERE local_day=?",
@@ -630,12 +630,12 @@ fn read_entry<R: Read + Seek>(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let entry = archive.by_name_decrypt(name, password.unwrap_or("").as_bytes())?;
     if entry.size() > cap {
-        return Err(invalid("备份文件大小超出限制"));
+        return Err(StorageError::Refused(Refusal::BackupFileTooLarge));
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(entry.size() as usize));
     entry.take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
-        return Err(invalid("备份文件解压超出限制"));
+        return Err(StorageError::Refused(Refusal::BackupFileExpandsTooFar));
     }
     Ok(bytes)
 }
@@ -648,10 +648,10 @@ fn verified_entry<R: Read + Seek>(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let expected = entries
         .get(name)
-        .ok_or_else(|| invalid("备份缺少必要文件"))?;
+        .ok_or_else(|| StorageError::Refused(Refusal::BackupFileMissing))?;
     let bytes = read_entry(archive, name, password, cap)?;
     if bytes.len() as u64 != expected.bytes || hex::encode(sha256(&bytes)?) != expected.sha256 {
-        return Err(invalid("备份文件校验失败"));
+        return Err(StorageError::Refused(Refusal::BackupFileCorrupt));
     }
     Ok(bytes)
 }

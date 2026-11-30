@@ -120,19 +120,19 @@ msgstr "Timelens 수집기 시작 작업의 프로그램 구성이 올바르지 
 msgid "WebP 图片"
 msgstr "WebP 이미지"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 包含重复、越界或未知路径"
 msgstr "ZIP에 중복, 범위 밖 또는 미확인 경로가 있습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 容量溢出"
 msgstr "ZIP 용량이 넘칩니다"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 文件数量超出限制"
 msgstr "ZIP 파일 수가 한도를 넘습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 解压大小超出限制"
 msgstr "ZIP 압축 해제 크기가 한도를 넘습니다"
 
@@ -271,7 +271,7 @@ msgstr "마지막 검사: {} · 통과"
 msgid "下午"
 msgstr "오후"
 
-#: storage
+#: storage_errors.rs
 msgid "不兼容的备份格式版本"
 msgstr "호환되지 않는 백업 형식 버전입니다"
 
@@ -283,7 +283,7 @@ msgstr "스냅샷 없음. 해당 슬롯은 생략으로 표시됩니다"
 msgid "不拍摄快照"
 msgstr "스냅샷 안 찍기"
 
-#: storage
+#: storage_errors.rs
 msgid "不支持网络数据目录"
 msgstr "네트워크 데이터 폴더는 지원하지 않습니다"
 
@@ -391,10 +391,6 @@ msgstr "전체 기록 · {}부터"
 #: history.rs
 msgid "凌晨"
 msgstr "새벽"
-
-#: storage
-msgid "切换未完成，原数据仍使用；已验证的副本位于"
-msgstr "전환이 완료되지 않아 원래 데이터를 계속 씁니다. 검증된 사본 위치:"
 
 #: collection_ui.rs
 msgid "切换记录状态失败"
@@ -523,7 +519,7 @@ msgstr "일"
 msgid "命中 {}"
 msgstr "일치 {}"
 
-#: storage
+#: storage_errors.rs
 msgid "图片哈希无效"
 msgstr "이미지 해시가 잘못되었습니다"
 
@@ -531,11 +527,11 @@ msgstr "이미지 해시가 잘못되었습니다"
 msgid "图片损坏，无法恢复"
 msgstr "이미지가 손상되어 복구할 수 없습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "图片数量与数据库不一致"
 msgstr "이미지 수가 데이터베이스와 다릅니다"
 
-#: storage
+#: storage_errors.rs
 msgid "备份包含未知或被修改的数据库结构"
 msgstr "백업에 미확인 또는 수정된 데이터베이스 구조가 있습니다"
 
@@ -552,7 +548,7 @@ msgstr[0] "백업을 만들고 검증했습니다 · 파일 {}개 · {} · 내�
 msgid "备份已恢复并通过校验。"
 msgstr "백업을 복원하고 검증했습니다."
 
-#: storage
+#: storage_errors.rs
 msgid "备份数据库版本无效"
 msgstr "백업 데이터베이스 버전이 잘못되었습니다"
 
@@ -560,11 +556,11 @@ msgstr "백업 데이터베이스 버전이 잘못되었습니다"
 msgid "备份未包含图片"
 msgstr "백업에 이미지가 없습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "备份清单无效或密码错误"
 msgstr "백업 목록이 잘못되었거나 암호 오류입니다"
 
-#: storage
+#: storage_errors.rs
 msgid "备份路径无效"
 msgstr "백업 경로가 잘못되었습니다"
 
@@ -765,15 +761,15 @@ msgstr "현재 디스플레이"
 msgid "当前程序与已安装的 Timelens 不同，请在安装版中设置开机自启动"
 msgstr "이 프로그램은 설치된 Timelens와 다릅니다. 로그인 시 시작은 설치 버전에서 설정하세요"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素大小超出限制"
 msgstr "스냅샷 픽셀 크기가 한도를 넘습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素无法校验"
 msgstr "스냅샷 픽셀을 검증할 수 없습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素校验失败"
 msgstr "스냅샷 픽셀 검증 실패"
 
@@ -785,7 +781,7 @@ msgstr "스냅샷 목록 새로 고침 실패: {}"
 msgid "快照删除失败：{}"
 msgstr "스냅샷 삭제 실패: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "快照哈希无效"
 msgstr "스냅샷 해시가 잘못되었습니다"
 
@@ -801,7 +797,7 @@ msgstr "스냅샷 정책 실패: {}"
 msgid "快照策略已更新；固定周期从现在重新开始"
 msgstr "스냅샷 정책을 업데이트했습니다. 주기는 지금부터 다시 시작합니다"
 
-#: storage
+#: storage_errors.rs
 msgid "快照记录无效"
 msgstr "스냅샷 기록이 잘못되었습니다"
 
@@ -809,11 +805,11 @@ msgstr "스냅샷 기록이 잘못되었습니다"
 msgid "快照设置刷新失败：{}"
 msgstr "스냅샷 설정 새로 고침 실패: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复引用包含未知表"
 msgstr "복구 참조에 미확인 테이블이 있습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复引用无法修复"
 msgstr "복구 참조를 고칠 수 없습니다"
 
@@ -821,11 +817,11 @@ msgstr "복구 참조를 고칠 수 없습니다"
 msgid "恢复状态不可用"
 msgstr "복구 상태 사용 불가"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复目录必须与原数据目录分开"
 msgstr "복구 폴더는 원래 데이터 폴더와 달라야 합니다"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复目录无效"
 msgstr "복구 폴더가 잘못되었습니다"
 
@@ -898,11 +894,11 @@ msgstr "핸드셰이크 실패: {}"
 msgid "操作失败：{}"
 msgstr "작업 실패: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "数据位置不能经过符号链接、联接或云占位目录"
 msgstr "데이터 위치는 심볼릭 링크, 연결 지점, 클라우드 자리 표시자 폴더를 거치면 안 됩니다"
 
-#: storage
+#: storage_errors.rs
 msgid "数据位置必须是目录"
 msgstr "데이터 위치는 폴더여야 합니다"
 
@@ -918,15 +914,15 @@ msgstr "데이터 위치 설정이 너무 큽니다"
 msgid "数据已变更，请重新选择快照"
 msgstr "데이터가 바뀌었습니다. 스냅샷을 다시 선택하세요"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库完整性检查失败"
 msgstr "데이터베이스 무결성 검사 실패"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库引用完整性检查失败"
 msgstr "데이터베이스 참조 무결성 검사 실패"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库版本与备份清单不一致"
 msgstr "데이터베이스 버전이 백업 목록과 다릅니다"
 
@@ -942,15 +938,15 @@ msgstr "상위 데이터 폴더 사용 불가"
 msgid "数据现在保存在：\n{}\n{}"
 msgstr "데이터 저장 위치:\n{}\n{}"
 
-#: storage
+#: storage_errors.rs
 msgid "数据目录不能放在云同步目录"
 msgstr "데이터 폴더는 클라우드 동기화 폴더에 두면 안 됩니다"
 
-#: storage
+#: storage_errors.rs
 msgid "数据目录必须位于本地固定磁盘"
 msgstr "데이터 폴더는 로컬 고정 디스크에 있어야 합니다"
 
-#: storage
+#: storage_errors.rs
 msgid "数据路径无法规范化"
 msgstr "데이터 경로를 정규화할 수 없습니다"
 
@@ -958,7 +954,7 @@ msgstr "데이터 경로를 정규화할 수 없습니다"
 msgid "数据集已恢复。"
 msgstr "데이터 세트를 복구했습니다."
 
-#: storage
+#: storage_errors.rs
 msgid "数据集快照路径无效"
 msgstr "데이터 세트 스냅샷 경로가 잘못되었습니다"
 
@@ -970,7 +966,7 @@ msgstr "폴더 선택 창 실패: {}"
 msgid "文件选择窗口失败：{}"
 msgstr "파일 선택 창 실패: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "新旧数据目录不能相同或互相包含"
 msgstr "이전과 새 데이터 폴더는 같거나 서로 포함되면 안 됩니다"
 
@@ -982,7 +978,7 @@ msgstr "이전과 새 폴더는 따로 있어야 하며 서로 포함되면 안 
 msgid "新目录无效"
 msgstr "새 폴더가 잘못되었습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "无法在这个位置创建目录。请选择有写入权限的位置，或先建好一个空目录再迁移"
 msgstr "이 위치에 폴더를 만들 수 없습니다. 쓰기 권한이 있는 위치를 고르거나 빈 폴더를 먼저 만든 뒤 이동하세요"
 
@@ -990,7 +986,7 @@ msgstr "이 위치에 폴더를 만들 수 없습니다. 쓰기 권한이 있는
 msgid "无法定位 Windows 系统目录"
 msgstr "Windows 시스템 폴더를 찾을 수 없습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "无法定位损坏的引用记录"
 msgstr "손상된 참조 기록을 찾을 수 없습니다"
 
@@ -1010,7 +1006,7 @@ msgstr "Timelens 프로세스 권한을 확인할 수 없습니다"
 msgid "无法确认启动设置是否完成，请重新打开常规查看状态"
 msgstr "시작 설정이 끝났는지 확인할 수 없습니다. 일반을 다시 열어 상태를 확인하세요"
 
-#: storage
+#: storage_errors.rs
 msgid "无法读取原数据库的数据结构"
 msgstr "원래 데이터베이스 구조를 읽을 수 없습니다"
 
@@ -1171,7 +1167,7 @@ msgstr[0] "검증 통과 · 백업 생성 {} · 파일 {}개 · {}.\n원본: {}"
 msgid "桌面空闲"
 msgstr "데스크톱 유휴"
 
-#: storage
+#: storage_errors.rs
 msgid "检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。"
 msgstr "데이터 손상을 감지해 쓰기를 멈췄습니다. 복구 화면에서 원본을 둔 채 새 폴더로 복구하세요."
 
@@ -1247,7 +1243,7 @@ msgstr "활동 목록: {}\n입력 목록: {}\n스냅샷 목록: {}"
 msgid "活动排除"
 msgstr "활동 제외"
 
-#: storage
+#: storage_errors.rs
 msgid "清单与 ZIP 内容不一致"
 msgstr "목록과 ZIP 내용이 다릅니다"
 
@@ -1263,7 +1259,7 @@ msgstr "정리 완료: 스냅샷 {}개, 활동 {}개, 입력 {}개, {} 확보"
 msgid "清空失败：{}"
 msgstr "지우기 실패: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "独立密码不能为空或超过 1024 字节"
 msgstr "암호는 비어 있거나 1024바이트를 넘으면 안 됩니다"
 
@@ -1279,19 +1275,19 @@ msgstr "데이터 복구 창을 닫았습니다. 원본은 남아 있습니다"
 msgid "用户已删除"
 msgstr "사용자가 삭제함"
 
-#: storage
+#: storage_errors.rs
 msgid "目标位于已注册的云同步根目录"
 msgstr "대상이 등록된 클라우드 동기화 루트 안에 있습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "目标文件已存在，请选择新文件名"
 msgstr "파일이 이미 있습니다. 새 이름을 고르세요"
 
-#: storage
+#: storage_errors.rs
 msgid "目标父目录不可用"
 msgstr "대상 상위 폴더 사용 불가"
 
-#: storage
+#: storage_errors.rs
 msgid "目标目录必须为空；V1 不合并数据集"
 msgstr "대상 폴더는 비어 있어야 합니다. V1은 데이터 세트를 병합하지 않습니다"
 
@@ -1311,7 +1307,7 @@ msgstr "절전"
 msgid "睡眠/恢复"
 msgstr "절전/재개"
 
-#: storage
+#: storage_errors.rs
 msgid "磁盘根路径无效"
 msgstr "디스크 루트 경로가 잘못되었습니다"
 
@@ -1452,11 +1448,11 @@ msgstr "올바른 시작 시간을 HH:MM 형식으로 입력하세요"
 msgid "请输入有效的结束时间，格式为 HH:MM"
 msgstr "올바른 종료 시간을 HH:MM 형식으로 입력하세요"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择一个新的空恢复目录"
 msgstr "새 빈 복구 폴더를 선택하세요"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择两个不同应用"
 msgstr "서로 다른 앱 두 개를 선택하세요"
 
@@ -1472,7 +1468,7 @@ msgstr "병합을 선택하세요"
 msgid "请选择应用"
 msgstr "앱을 선택하세요"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择本地固定磁盘的绝对路径"
 msgstr "로컬 고정 디스크의 절대 경로를 선택하세요"
 
@@ -1844,15 +1840,15 @@ msgstr "이 기간에는 포커스 기록이 없습니다."
 msgid "选择要归入分类的目录"
 msgstr "카테고리에 넣을 폴더 선택"
 
-#: storage
+#: storage_errors.rs
 msgid "这个分类不能使用这个名称"
 msgstr "이 카테고리에는 그 이름을 쓸 수 없습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "目录不能为空"
 msgstr "폴더가 비어 있습니다"
 
-#: storage
+#: storage_errors.rs
 msgid "分类名称不能为空或过长"
 msgstr "카테고리 이름이 비어 있거나 너무 깁니다"
 
@@ -1863,3 +1859,31 @@ msgstr "{}. 하지만 카테고리를 다시 읽지 못했습니다: {}"
 #: trend_ui.rs
 msgid "未能读取这段时间的趋势。"
 msgstr "이 기간의 추세를 읽을 수 없습니다."
+
+#: storage_errors.rs
+msgid "替换非空数据集需要确认；可先主动导出安全备份"
+msgstr "데이터가 있는 데이터 세트를 바꾸려면 확인이 필요합니다. 먼저 안전 백업을 내보낼 수 있습니다"
+
+#: storage_errors.rs
+msgid "恢复快照容器复制不完整"
+msgstr "복원한 스냅샷 컨테이너 복사가 완전하지 않습니다"
+
+#: storage_errors.rs
+msgid "备份文件大小超出限制"
+msgstr "백업 파일 크기가 한도를 넘습니다"
+
+#: storage_errors.rs
+msgid "备份文件解压超出限制"
+msgstr "백업 파일 압축 해제 크기가 한도를 넘습니다"
+
+#: storage_errors.rs
+msgid "备份缺少必要文件"
+msgstr "백업에 필요한 파일이 없습니다"
+
+#: storage_errors.rs
+msgid "备份文件校验失败"
+msgstr "백업 파일 검증 실패"
+
+#: storage_errors.rs
+msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
+msgstr "전환이 완료되지 않아 원래 데이터를 계속 씁니다. 검증된 사본 위치: {}. {}"

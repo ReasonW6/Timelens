@@ -120,19 +120,19 @@ msgstr "Timelens 採集器啟動工作的程式設定不正確"
 msgid "WebP 图片"
 msgstr "WebP 圖片"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 包含重复、越界或未知路径"
 msgstr "ZIP 包含重複、越界或未知路徑"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 容量溢出"
 msgstr "ZIP 容量溢位"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 文件数量超出限制"
 msgstr "ZIP 檔案數量超出限制"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 解压大小超出限制"
 msgstr "ZIP 解壓縮大小超出限制"
 
@@ -271,7 +271,7 @@ msgstr "上次檢查：{} · 通過"
 msgid "下午"
 msgstr "下午"
 
-#: storage
+#: storage_errors.rs
 msgid "不兼容的备份格式版本"
 msgstr "不相容的備份格式版本"
 
@@ -283,7 +283,7 @@ msgstr "不含快照；相關時段將顯示已省略"
 msgid "不拍摄快照"
 msgstr "不拍攝快照"
 
-#: storage
+#: storage_errors.rs
 msgid "不支持网络数据目录"
 msgstr "不支援網路資料目錄"
 
@@ -391,10 +391,6 @@ msgstr "全部記錄 · {}起"
 #: history.rs
 msgid "凌晨"
 msgstr "凌晨"
-
-#: storage
-msgid "切换未完成，原数据仍使用；已验证的副本位于"
-msgstr "切換未完成，原資料仍在使用；已驗證的副本位於"
 
 #: collection_ui.rs
 msgid "切换记录状态失败"
@@ -523,7 +519,7 @@ msgstr "週日"
 msgid "命中 {}"
 msgstr "符合 {}"
 
-#: storage
+#: storage_errors.rs
 msgid "图片哈希无效"
 msgstr "圖片雜湊無效"
 
@@ -531,11 +527,11 @@ msgstr "圖片雜湊無效"
 msgid "图片损坏，无法恢复"
 msgstr "圖片損壞，無法復原"
 
-#: storage
+#: storage_errors.rs
 msgid "图片数量与数据库不一致"
 msgstr "圖片數量與資料庫不一致"
 
-#: storage
+#: storage_errors.rs
 msgid "备份包含未知或被修改的数据库结构"
 msgstr "備份包含未知或被修改的資料庫結構"
 
@@ -552,7 +548,7 @@ msgstr[0] "備份已建立並通過驗證 · {} 個檔案 · {}，已匯出到 {
 msgid "备份已恢复并通过校验。"
 msgstr "備份已復原並通過驗證。"
 
-#: storage
+#: storage_errors.rs
 msgid "备份数据库版本无效"
 msgstr "備份資料庫版本無效"
 
@@ -560,11 +556,11 @@ msgstr "備份資料庫版本無效"
 msgid "备份未包含图片"
 msgstr "備份未包含圖片"
 
-#: storage
+#: storage_errors.rs
 msgid "备份清单无效或密码错误"
 msgstr "備份清單無效或密碼錯誤"
 
-#: storage
+#: storage_errors.rs
 msgid "备份路径无效"
 msgstr "備份路徑無效"
 
@@ -765,15 +761,15 @@ msgstr "目前顯示器"
 msgid "当前程序与已安装的 Timelens 不同，请在安装版中设置开机自启动"
 msgstr "目前程式與已安裝的 Timelens 不同，請在安裝版中設定開機自動啟動"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素大小超出限制"
 msgstr "快照像素大小超出限制"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素无法校验"
 msgstr "快照像素無法驗證"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素校验失败"
 msgstr "快照像素驗證失敗"
 
@@ -785,7 +781,7 @@ msgstr "快照清單重新整理失敗：{}"
 msgid "快照删除失败：{}"
 msgstr "快照刪除失敗：{}"
 
-#: storage
+#: storage_errors.rs
 msgid "快照哈希无效"
 msgstr "快照雜湊無效"
 
@@ -801,7 +797,7 @@ msgstr "快照策略失敗：{}"
 msgid "快照策略已更新；固定周期从现在重新开始"
 msgstr "快照策略已更新；固定週期從現在重新開始"
 
-#: storage
+#: storage_errors.rs
 msgid "快照记录无效"
 msgstr "快照記錄無效"
 
@@ -809,11 +805,11 @@ msgstr "快照記錄無效"
 msgid "快照设置刷新失败：{}"
 msgstr "快照設定重新整理失敗：{}"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复引用包含未知表"
 msgstr "復原參照包含未知表格"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复引用无法修复"
 msgstr "復原參照無法修復"
 
@@ -821,11 +817,11 @@ msgstr "復原參照無法修復"
 msgid "恢复状态不可用"
 msgstr "復原狀態不可用"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复目录必须与原数据目录分开"
 msgstr "復原目錄必須與原資料目錄分開"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复目录无效"
 msgstr "復原目錄無效"
 
@@ -898,11 +894,11 @@ msgstr "交握失敗：{}"
 msgid "操作失败：{}"
 msgstr "操作失敗：{}"
 
-#: storage
+#: storage_errors.rs
 msgid "数据位置不能经过符号链接、联接或云占位目录"
 msgstr "資料位置不能經過符號連結、連接點或雲端預留位置目錄"
 
-#: storage
+#: storage_errors.rs
 msgid "数据位置必须是目录"
 msgstr "資料位置必須是目錄"
 
@@ -918,15 +914,15 @@ msgstr "資料位置設定過大"
 msgid "数据已变更，请重新选择快照"
 msgstr "資料已變更，請重新選擇快照"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库完整性检查失败"
 msgstr "資料庫完整性檢查失敗"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库引用完整性检查失败"
 msgstr "資料庫參照完整性檢查失敗"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库版本与备份清单不一致"
 msgstr "資料庫版本與備份清單不一致"
 
@@ -942,15 +938,15 @@ msgstr "資料上層目錄不可用"
 msgid "数据现在保存在：\n{}\n{}"
 msgstr "資料現在儲存在：\n{}\n{}"
 
-#: storage
+#: storage_errors.rs
 msgid "数据目录不能放在云同步目录"
 msgstr "資料目錄不能放在雲端同步目錄"
 
-#: storage
+#: storage_errors.rs
 msgid "数据目录必须位于本地固定磁盘"
 msgstr "資料目錄必須位於本機固定磁碟"
 
-#: storage
+#: storage_errors.rs
 msgid "数据路径无法规范化"
 msgstr "資料路徑無法正規化"
 
@@ -958,7 +954,7 @@ msgstr "資料路徑無法正規化"
 msgid "数据集已恢复。"
 msgstr "資料集已復原。"
 
-#: storage
+#: storage_errors.rs
 msgid "数据集快照路径无效"
 msgstr "資料集快照路徑無效"
 
@@ -970,7 +966,7 @@ msgstr "資料夾選擇視窗失敗：{}"
 msgid "文件选择窗口失败：{}"
 msgstr "檔案選擇視窗失敗：{}"
 
-#: storage
+#: storage_errors.rs
 msgid "新旧数据目录不能相同或互相包含"
 msgstr "新舊資料目錄不能相同或互相包含"
 
@@ -982,7 +978,7 @@ msgstr "新舊目錄必須分開，不能互相包含"
 msgid "新目录无效"
 msgstr "新目錄無效"
 
-#: storage
+#: storage_errors.rs
 msgid "无法在这个位置创建目录。请选择有写入权限的位置，或先建好一个空目录再迁移"
 msgstr "無法在這個位置建立目錄。請選擇有寫入權限的位置，或先建好一個空目錄再移轉"
 
@@ -990,7 +986,7 @@ msgstr "無法在這個位置建立目錄。請選擇有寫入權限的位置，
 msgid "无法定位 Windows 系统目录"
 msgstr "無法找到 Windows 系統目錄"
 
-#: storage
+#: storage_errors.rs
 msgid "无法定位损坏的引用记录"
 msgstr "無法找到損壞的參照記錄"
 
@@ -1010,7 +1006,7 @@ msgstr "無法檢查 Timelens 處理程序權限"
 msgid "无法确认启动设置是否完成，请重新打开常规查看状态"
 msgstr "無法確認啟動設定是否完成，請重新開啟一般查看狀態"
 
-#: storage
+#: storage_errors.rs
 msgid "无法读取原数据库的数据结构"
 msgstr "無法讀取原資料庫的資料結構"
 
@@ -1171,7 +1167,7 @@ msgstr[0] "驗證通過 · 備份建立於 {} · {} 個檔案 · {}。\n來源�
 msgid "桌面空闲"
 msgstr "桌面閒置"
 
-#: storage
+#: storage_errors.rs
 msgid "检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。"
 msgstr "偵測到資料損壞，已停止寫入。請進入復原介面，保留原件後復原到新目錄。"
 
@@ -1247,7 +1243,7 @@ msgstr "活動名單：{}\n輸入名單：{}\n快照名單：{}"
 msgid "活动排除"
 msgstr "活動排除"
 
-#: storage
+#: storage_errors.rs
 msgid "清单与 ZIP 内容不一致"
 msgstr "清單與 ZIP 內容不一致"
 
@@ -1263,7 +1259,7 @@ msgstr "清理完成：快照 {} 項、活動 {} 項、輸入 {} 項、釋放 {}
 msgid "清空失败：{}"
 msgstr "清除失敗：{}"
 
-#: storage
+#: storage_errors.rs
 msgid "独立密码不能为空或超过 1024 字节"
 msgstr "獨立密碼不能為空或超過 1024 位元組"
 
@@ -1279,19 +1275,19 @@ msgstr "使用者關閉了資料復原視窗；原件仍保留"
 msgid "用户已删除"
 msgstr "使用者已刪除"
 
-#: storage
+#: storage_errors.rs
 msgid "目标位于已注册的云同步根目录"
 msgstr "目標位於已註冊的雲端同步根目錄"
 
-#: storage
+#: storage_errors.rs
 msgid "目标文件已存在，请选择新文件名"
 msgstr "目標檔案已存在，請選擇新檔名"
 
-#: storage
+#: storage_errors.rs
 msgid "目标父目录不可用"
 msgstr "目標上層目錄不可用"
 
-#: storage
+#: storage_errors.rs
 msgid "目标目录必须为空；V1 不合并数据集"
 msgstr "目標目錄必須為空；V1 不合併資料集"
 
@@ -1311,7 +1307,7 @@ msgstr "睡眠"
 msgid "睡眠/恢复"
 msgstr "睡眠/喚醒"
 
-#: storage
+#: storage_errors.rs
 msgid "磁盘根路径无效"
 msgstr "磁碟根路徑無效"
 
@@ -1452,11 +1448,11 @@ msgstr "請輸入有效的開始時間，格式為 HH:MM"
 msgid "请输入有效的结束时间，格式为 HH:MM"
 msgstr "請輸入有效的結束時間，格式為 HH:MM"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择一个新的空恢复目录"
 msgstr "請選擇一個新的空復原目錄"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择两个不同应用"
 msgstr "請選擇兩個不同應用程式"
 
@@ -1472,7 +1468,7 @@ msgstr "請選擇合併關聯"
 msgid "请选择应用"
 msgstr "請選擇應用程式"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择本地固定磁盘的绝对路径"
 msgstr "請選擇本機固定磁碟的絕對路徑"
 
@@ -1844,15 +1840,15 @@ msgstr "這段時間沒有聚焦記錄。"
 msgid "选择要归入分类的目录"
 msgstr "選擇要歸入分類的目錄"
 
-#: storage
+#: storage_errors.rs
 msgid "这个分类不能使用这个名称"
 msgstr "這個分類不能使用這個名稱"
 
-#: storage
+#: storage_errors.rs
 msgid "目录不能为空"
 msgstr "目錄不能為空"
 
-#: storage
+#: storage_errors.rs
 msgid "分类名称不能为空或过长"
 msgstr "分類名稱不能為空或過長"
 
@@ -1863,3 +1859,31 @@ msgstr "{}，但重新讀取分類失敗：{}"
 #: trend_ui.rs
 msgid "未能读取这段时间的趋势。"
 msgstr "未能讀取這段時間的趨勢。"
+
+#: storage_errors.rs
+msgid "替换非空数据集需要确认；可先主动导出安全备份"
+msgstr "取代非空資料集需要確認；可先主動匯出安全備份"
+
+#: storage_errors.rs
+msgid "恢复快照容器复制不完整"
+msgstr "還原快照容器複製不完整"
+
+#: storage_errors.rs
+msgid "备份文件大小超出限制"
+msgstr "備份檔案大小超出限制"
+
+#: storage_errors.rs
+msgid "备份文件解压超出限制"
+msgstr "備份檔案解壓縮超出限制"
+
+#: storage_errors.rs
+msgid "备份缺少必要文件"
+msgstr "備份缺少必要檔案"
+
+#: storage_errors.rs
+msgid "备份文件校验失败"
+msgstr "備份檔案驗證失敗"
+
+#: storage_errors.rs
+msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
+msgstr "切換未完成，原資料仍在使用；已驗證的副本位於 {}。{}"

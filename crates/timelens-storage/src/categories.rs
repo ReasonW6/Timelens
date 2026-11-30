@@ -178,7 +178,7 @@ impl Storage {
             params![id, name],
         )?;
         if changed == 0 {
-            return Err(StorageError::Integrity("这个分类不能使用这个名称".into()));
+            return Err(StorageError::Refused(Refusal::CategoryNameUnavailable));
         }
         Ok(())
     }
@@ -218,8 +218,8 @@ impl Storage {
     /// Let applications under `folder` fall into a category. A folder belongs
     /// to one category only.
     pub fn add_category_folder(&self, id: i64, folder: &str) -> Result<()> {
-        let folder = normalize_folder(folder)
-            .ok_or_else(|| StorageError::Integrity("目录不能为空".into()))?;
+        let folder =
+            normalize_folder(folder).ok_or_else(|| StorageError::Refused(Refusal::EmptyFolder))?;
         self.connection.execute(
             "INSERT INTO application_category_folders(folder, category_id) VALUES (?1, ?2)",
             params![folder, id],
@@ -413,7 +413,7 @@ impl Storage {
 fn category_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > CATEGORY_NAME_LIMIT {
-        return Err(StorageError::Integrity("分类名称不能为空或过长".into()));
+        return Err(StorageError::Refused(Refusal::CategoryNameInvalid));
     }
     Ok(name.to_owned())
 }

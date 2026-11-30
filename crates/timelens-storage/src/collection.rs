@@ -94,7 +94,7 @@ impl Storage {
     }
     pub fn set_application_merge(&self, left: &str, right: &str, merge: bool) -> Result<()> {
         if left == right || left.is_empty() || right.is_empty() {
-            return Err(StorageError::Integrity("请选择两个不同应用".into()));
+            return Err(StorageError::Refused(Refusal::DistinctApplicationsRequired));
         }
         let (a, b) = if left < right {
             (left, right)

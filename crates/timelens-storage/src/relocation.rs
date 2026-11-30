@@ -1,40 +1,39 @@
 use super::*;
 use std::os::windows::fs::MetadataExt;
-fn invalid(s: impl Into<String>) -> StorageError {
-    StorageError::Integrity(s.into())
-}
 pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute()
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(invalid("请选择本地固定磁盘的绝对路径"));
+        return Err(StorageError::Refused(Refusal::DestinationNotAbsolute));
     }
     let mut existing = path.to_path_buf();
     while !existing.exists() {
         if !existing.pop() {
-            return Err(invalid("目标父目录不可用"));
+            return Err(StorageError::Refused(Refusal::DestinationParentUnavailable));
         }
     }
     for ancestor in existing.ancestors() {
         let metadata = fs::symlink_metadata(ancestor)?;
         if metadata.file_attributes() & 0x400 != 0 {
-            return Err(invalid("数据位置不能经过符号链接、联接或云占位目录"));
+            return Err(StorageError::Refused(Refusal::DestinationThroughLink));
         }
     }
     if !existing.is_dir() {
-        return Err(invalid("数据位置必须是目录"));
+        return Err(StorageError::Refused(Refusal::DestinationNotDirectory));
     }
     let canonical = fs::canonicalize(&existing)?;
     let display = canonical.to_string_lossy();
     if display.starts_with(r"\\?\UNC\") {
-        return Err(invalid("不支持网络数据目录"));
+        return Err(StorageError::Refused(Refusal::DestinationOnNetwork));
     }
     let plain = display.trim_start_matches(r"\\?\");
-    let root = plain.get(..3).ok_or_else(|| invalid("磁盘根路径无效"))?;
+    let root = plain
+        .get(..3)
+        .ok_or_else(|| StorageError::Refused(Refusal::DestinationRootInvalid))?;
     if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide(root).as_ptr()) } != 3 {
-        return Err(invalid("数据目录必须位于本地固定磁盘"));
+        return Err(StorageError::Refused(Refusal::DestinationNotFixedDisk));
     }
     for component in path.components() {
         let name = component.as_os_str().to_string_lossy().to_lowercase();
@@ -43,7 +42,7 @@ pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
             || name == "icloud drive"
             || name == "google drive"
         {
-            return Err(invalid("数据目录不能放在云同步目录"));
+            return Err(StorageError::Refused(Refusal::DestinationInCloudFolder));
         }
     }
     let mut info = [0_u8; 1024];
@@ -58,11 +57,11 @@ pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
         )
     };
     if status >= 0 || returned > 0 {
-        return Err(invalid("目标位于已注册的云同步根目录"));
+        return Err(StorageError::Refused(Refusal::DestinationInCloudRoot));
     }
     Ok(PathBuf::from(plain).join(
         path.strip_prefix(&existing)
-            .map_err(|_| invalid("数据路径无法规范化"))?,
+            .map_err(|_| StorageError::Refused(Refusal::DestinationUnresolvable))?,
     ))
 }
 /// Move the verified copy out of its staging folder into the destination. A
@@ -156,17 +155,15 @@ impl Storage {
             || target_text.starts_with(&(source_text.clone() + "\\"))
             || source_text.starts_with(&(target_text.clone() + "\\"))
         {
-            return Err(invalid("新旧数据目录不能相同或互相包含"));
+            return Err(StorageError::Refused(Refusal::DestinationOverlaps));
         }
         let created = !destination.exists();
         if !created && fs::read_dir(&destination)?.next().is_some() {
-            return Err(invalid("目标目录必须为空；V1 不合并数据集"));
+            return Err(StorageError::Refused(Refusal::DestinationNotEmpty));
         }
         match fs::create_dir_all(&destination) {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(invalid(
-                    "无法在这个位置创建目录。请选择有写入权限的位置，或先建好一个空目录再迁移",
-                ));
+                return Err(StorageError::Refused(Refusal::DestinationNotWritable));
             }
             result => result?,
         }
@@ -198,13 +195,13 @@ impl Storage {
             .iter()
             .all(|name| snapshot_container::owned_container_name(name))
         {
-            return Err(invalid("数据集快照路径无效"));
+            return Err(StorageError::Refused(Refusal::DatasetSnapshotPathInvalid));
         }
         // A stopped format upgrade still reads some images from old per-image
         // files; they move too, and the copy finishes the upgrade when it opens.
         let legacy = self.snapshot_legacy_files()?;
         if !legacy.iter().all(|name| owned_snapshot_name(name)) {
-            return Err(invalid("数据集快照路径无效"));
+            return Err(StorageError::Refused(Refusal::DatasetSnapshotPathInvalid));
         }
         names.extend(legacy);
         let mut files = vec![
@@ -249,10 +246,10 @@ impl Storage {
         replacement.set_control_directory(&self.control_directory)?;
         replacement.checkpoint()?;
         if let Err(error) = publish(destination) {
-            return Err(invalid(format!(
-                "切换未完成，原数据仍使用；已验证的副本位于 {}。{error}",
-                destination.display()
-            )));
+            return Err(StorageError::Refused(Refusal::SwitchIncomplete {
+                verified_copy: destination.to_path_buf(),
+                cause: error.to_string(),
+            }));
         }
         let old = std::mem::replace(self, replacement);
         let old_database = old.database_path.clone();
@@ -358,7 +355,11 @@ mod tests {
         let key = fs::read(source.path().join(KEY_FILE)).unwrap();
         assert!(
             storage
-                .relocate(&target, |_| Err(invalid("publish failed")), |_, _, _| {})
+                .relocate(
+                    &target,
+                    |_| Err(StorageError::Integrity("publish failed".into())),
+                    |_, _, _| {}
+                )
                 .is_err()
         );
         assert_eq!(storage.data_directory(), source.path());

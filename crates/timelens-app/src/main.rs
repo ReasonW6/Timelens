@@ -29,6 +29,7 @@ mod snapshot_ui;
 mod startup;
 mod state;
 mod status_ui;
+mod storage_errors;
 mod storage_lock;
 mod timeline_ui;
 mod timeline_view;
@@ -110,6 +111,7 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    storage_errors::install();
     let options = Options::parse(env::args_os().skip(1))?;
     if let Ok(control) = options.control_directory() {
         i18n::init(&control);

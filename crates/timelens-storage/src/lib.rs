@@ -5,6 +5,7 @@ mod collection;
 mod milestone3;
 mod portable;
 mod recovery;
+mod refusal;
 mod relocation;
 mod snapshot_container;
 mod timeline_cache;
@@ -15,6 +16,7 @@ pub use categories::{
 };
 pub use portable::{BackupInfo, BackupOptions, ExportFormat, PreparedRestore};
 pub use recovery::RecoveryReport;
+pub use refusal::{Refusal, set_refusal_text};
 pub use relocation::RelocationStep;
 pub use timeline_series::TimelineSeries;
 
@@ -87,6 +89,9 @@ pub enum StorageError {
     MigrationRolledBack(String),
     #[error("collector event batch is invalid: {0}")]
     InvalidBatch(String),
+    /// A request the person can change and try again; the interface words it.
+    #[error("{0}")]
+    Refused(Refusal),
     /// The deletion is committed; a later cleanup pass removes its old encrypted data.
     #[error("snapshot deleted, but removing its old encrypted data is postponed: {0}")]
     SnapshotCleanupPending(String),
