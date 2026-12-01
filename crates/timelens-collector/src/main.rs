@@ -852,6 +852,7 @@ fn window_identities(
 
 fn local_time_facts(utc_ms: i64) -> Result<LocalTimeFacts> {
     let mut information = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `information` is a live out value.
     let zone_id = unsafe { GetTimeZoneInformation(&mut information) };
     if zone_id == TIME_ZONE_ID_INVALID {
         bail!("Windows could not resolve the current time-zone offset");

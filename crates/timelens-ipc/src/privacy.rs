@@ -10,7 +10,7 @@ use std::{
     ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, LocalFree},
+    Foundation::LocalFree,
     Security::Cryptography::*,
     Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
 };
@@ -91,6 +91,7 @@ impl Policy {
             .encode_wide()
             .chain(Some(0))
             .collect();
+        // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
         if unsafe {
             MoveFileExW(
                 a.as_ptr(),
@@ -114,6 +115,7 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         pbData: ENTROPY.as_ptr().cast_mut(),
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` and `entropy` point at buffers that outlive the call, the optional arguments are null, and `output` receives a LocalAlloc blob that is wiped and freed below.
     let okay = unsafe {
         if encrypt {
             CryptProtectData(
@@ -138,10 +140,15 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         }
     };
     if okay == 0 {
-        return Err(std::io::Error::from_raw_os_error(unsafe { GetLastError() } as i32).into());
+        return Err(std::io::Error::last_os_error().into());
     }
+    if output.pbData.is_null() {
+        return Ok(zeroize::Zeroizing::new(Vec::new()));
+    }
+    // SAFETY: DPAPI succeeded and returned `cbData` bytes at the non-null `pbData`, which stay valid until the LocalFree below.
     let result =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: `pbData` points at `cbData` writable bytes allocated by DPAPI; they are wiped, freed once and not used again.
     unsafe {
         std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
         LocalFree(output.pbData.cast());

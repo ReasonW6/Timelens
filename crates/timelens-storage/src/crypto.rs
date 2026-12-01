@@ -22,6 +22,7 @@ const SNAPSHOT_TAG_BYTES: usize = 16;
 
 pub(crate) fn random_snapshot_file_name() -> Result<String> {
     let mut random = [0_u8; 16];
+    // SAFETY: `random` is a live stack buffer and the length passed is exactly its size.
     let status = unsafe {
         BCryptGenRandom(
             null_mut(),
@@ -35,23 +36,28 @@ pub(crate) fn random_snapshot_file_name() -> Result<String> {
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
+    // Checked before the provider opens so that an oversized input cannot leak the handle.
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| StorageError::Integrity("snapshot is too large to hash".to_owned()))?;
     let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
+    // SAFETY: `algorithm` is a valid out pointer, the algorithm id is a static wide string, and a null implementation name selects the default provider.
     let status =
         unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, null(), 0) };
     nt_success(status, "snapshot SHA-256 provider open")?;
     let mut output = [0_u8; 32];
+    // SAFETY: `algorithm` was opened above; the input and output slices outlive the call and their lengths are passed alongside the pointers.
     let status = unsafe {
         BCryptHash(
             algorithm,
             null(),
             0,
             bytes.as_ptr(),
-            u32::try_from(bytes.len())
-                .map_err(|_| StorageError::Integrity("snapshot is too large to hash".to_owned()))?,
+            length,
             output.as_mut_ptr(),
             output.len() as u32,
         )
     };
+    // SAFETY: `algorithm` was opened above and is not used after this call.
     unsafe {
         BCryptCloseAlgorithmProvider(algorithm, 0);
     }
@@ -61,6 +67,7 @@ pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
 
 pub(crate) fn encrypt_snapshot(key: &[u8], plain: &[u8], hash: &[u8; 32]) -> Result<Vec<u8>> {
     let mut nonce = [0_u8; SNAPSHOT_NONCE_BYTES];
+    // SAFETY: `nonce` is a live stack buffer and the length passed is exactly its size.
     let status = unsafe {
         BCryptGenRandom(
             null_mut(),
@@ -112,10 +119,12 @@ fn aes_gcm(
         ));
     }
     let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
+    // SAFETY: `algorithm` is a valid out pointer, the algorithm id is a static wide string, and a null implementation name selects the default provider.
     let status =
         unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_AES_ALGORITHM, null(), 0) };
     nt_success(status, "snapshot AES provider open")?;
     let mode = "ChainingModeGCM\0".encode_utf16().collect::<Vec<_>>();
+    // SAFETY: `algorithm` is open, and `mode` is a NUL-terminated UTF-16 buffer whose byte length is passed.
     let status = unsafe {
         BCryptSetProperty(
             algorithm.cast(),
@@ -126,12 +135,14 @@ fn aes_gcm(
         )
     };
     if let Err(error) = nt_success(status, "snapshot AES-GCM mode") {
+        // SAFETY: `algorithm` is open and this error path returns without using it again.
         unsafe {
             BCryptCloseAlgorithmProvider(algorithm, 0);
         }
         return Err(error);
     }
     let mut key: BCRYPT_KEY_HANDLE = null_mut();
+    // SAFETY: `algorithm` is open, `key` is a valid out pointer, a null key object asks CNG to allocate it, and the key bytes outlive the call.
     let status = unsafe {
         BCryptGenerateSymmetricKey(
             algorithm,
@@ -144,6 +155,7 @@ fn aes_gcm(
         )
     };
     if let Err(error) = nt_success(status, "snapshot AES key import") {
+        // SAFETY: `algorithm` is open and this error path returns without using it again.
         unsafe {
             BCryptCloseAlgorithmProvider(algorithm, 0);
         }
@@ -166,6 +178,7 @@ fn aes_gcm(
     let mut output = vec![0_u8; input.len()];
     let mut output_bytes = 0_u32;
     let status = if encrypting {
+        // SAFETY: `key` is a live AES-GCM key; `auth` points at the nonce, AAD and tag buffers, which all outlive the call, and `output` is as long as `input`, as GCM requires.
         unsafe {
             BCryptEncrypt(
                 key,
@@ -181,6 +194,7 @@ fn aes_gcm(
             )
         }
     } else {
+        // SAFETY: `key` is a live AES-GCM key; `auth` points at the nonce, AAD and tag buffers, which all outlive the call, and `output` is as long as `input`, as GCM requires.
         unsafe {
             BCryptDecrypt(
                 key,
@@ -196,6 +210,7 @@ fn aes_gcm(
             )
         }
     };
+    // SAFETY: Both handles were created above, are released exactly once here and are not used afterwards.
     unsafe {
         BCryptDestroyKey(key);
         BCryptCloseAlgorithmProvider(algorithm, 0);

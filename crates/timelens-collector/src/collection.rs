@@ -313,11 +313,13 @@ fn system(
 }
 fn awake_ms() -> u64 {
     let mut n = 0;
+    // SAFETY: `n` is a live local the call writes once.
     unsafe { QueryUnbiasedInterruptTimePrecise(&mut n) };
     n / 10000
 }
 fn interrupt_ms() -> u64 {
     let mut n = 0;
+    // SAFETY: `n` is a live local the call writes once.
     unsafe { QueryInterruptTimePrecise(&mut n) };
     n / 10000
 }
@@ -331,6 +333,7 @@ fn clock_gap(utc_elapsed: i64, interrupt_elapsed: u64, awake_elapsed: u64) -> (b
     )
 }
 fn session_kind() -> Option<&'static str> {
+    // SAFETY: The query uses the current server and session; `data` is only read when it holds at least one `WTSINFOEXW` (read unaligned, since WTS does not promise alignment) and is released with WTSFreeMemory.
     unsafe {
         let mut data = std::ptr::null_mut();
         let mut len = 0;

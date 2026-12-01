@@ -64,6 +64,7 @@ pub fn show_and_activate(window: &AppWindow) -> Result<(), slint::PlatformError>
     window.window().set_minimized(false);
     crate::window_placement::open_main(window);
     if let Some(hwnd) = native_handle(window.window()) {
+        // SAFETY: `hwnd` is the main window's handle; showing and foregrounding take it by value.
         unsafe {
             // SW_SHOW preserves a maximized window. Only a minimized native
             // window needs SW_RESTORE; showing alone does not foreground it.
@@ -125,6 +126,7 @@ pub fn hook(window: &AppWindow) {
         return;
     };
     if !HOOKED.swap(true, Ordering::AcqRel) {
+        // SAFETY: The subclass procedure is a plain `extern "system"` function that lives for the whole program, installed on this thread's window.
         let _ = unsafe { SetWindowSubclass(hwnd, Some(subclass), 1, 0) };
     }
     // The show that created the native window came before the hook.
@@ -145,6 +147,7 @@ unsafe extern "system" fn subclass(
         let _ = slint::invoke_from_event_loop(seen_changed);
     }
     crate::ui_scale::observe(hwnd, message, w);
+    // SAFETY: Passes the subclass procedure's own arguments on unchanged.
     let result = unsafe { DefSubclassProc(hwnd, message, w, l) };
     if message == WM_GETMINMAXINFO {
         crate::ui_scale::limit(hwnd, l);
@@ -161,6 +164,7 @@ fn seen_changed() {
         let Some(window) = watch.window.upgrade() else {
             return;
         };
+        // SAFETY: Window handles are passed by value; a stale handle only makes the calls return false.
         let shown = native_handle(window.window()).is_some_and(|hwnd| unsafe {
             IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
         });
@@ -190,6 +194,7 @@ fn colorref((r, g, b): (u8, u8, u8)) -> COLORREF {
 }
 
 fn set<T>(hwnd: HWND, attribute: i32, value: T) {
+    // SAFETY: The pointer and size describe `value`, which lives until the call returns; callers pass the type each DWM attribute expects.
     let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,

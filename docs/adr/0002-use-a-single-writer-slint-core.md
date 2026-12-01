@@ -13,3 +13,11 @@ A separate headless core plus UI was rejected because the elevated collector alr
 ## Consequences
 
 `Timelens.exe` is a single normal per-user instance with an asynchronous SQLite writer and typed UI queries. Snapshot capture runs on a bounded worker thread, while AI work runs as an on-demand normal child process. `Timelens.Collector.exe` has no database, UI, update, AI, or network capability. The normal core and elevated collector start through separate logon tasks, restart after crashes, and both stop on an explicit user exit. Only one Windows session for a user may own the local dataset at a time.
+
+## Consequences as implemented
+
+The decision above still holds; these notes record where the implementation differs from the consequences first written down.
+
+- There is no separate asynchronous writer. `Storage` lives in an `Arc<Mutex<Storage>>` shared by the UI thread, the named-pipe service thread that ingests collector batches, the snapshot scheduler and the once-a-minute maintenance thread. Writes are serialized by that mutex, so there is still exactly one writing connection; slow queries run on background threads and hand their results back to the UI thread over `mpsc` channels.
+- AI summaries were removed ([ticket 18](../wayfinder/timelens-v1/issues/18-remove-ai-summaries.md)). There is no AI child process, and the core makes no network requests.
+- Requests from the core for the collector to stop or to pause are not pipe messages but sentinel files in the data directory, whose names are defined in `timelens-ipc`: `collector-stop.request` asks the collector to drain and exit, and `collector-reset.request` / `collector-reset.paused` coordinate pausing it while data is cleared. They work even when the pipe is down. The user's pause and exclusions take a file route too: the core writes them to `collection-policy.dpapi` in the data directory (DPAPI-protected, fixed fields only), and the collector rereads it when the file changes.

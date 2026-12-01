@@ -479,6 +479,7 @@ mod tests {
         let mut kernel = created;
         let mut user = created;
         assert_ne!(
+            // SAFETY: The current-process pseudo handle needs no closing, and all four out pointers are live locals.
             unsafe {
                 GetProcessTimes(
                     GetCurrentProcess(),

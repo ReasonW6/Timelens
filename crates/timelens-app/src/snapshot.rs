@@ -40,9 +40,9 @@ use windows::{
             },
             Gdi::{
                 BI_RGB, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-                HGDIOBJ, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
-                ReleaseDC, SRCCOPY, SelectObject,
+                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
+                GetDIBits, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+                MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::FileSystem::GetDiskFreeSpaceExW,
@@ -549,17 +549,21 @@ fn record_missing(
 }
 
 fn enumerate_outputs() -> Result<Vec<OutputTarget>> {
+    // SAFETY: Creating a DXGI factory takes no arguments; the result is a reference-counted interface.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
     let mut targets = Vec::new();
     for adapter_index in 0.. {
+        // SAFETY: `factory` is a live DXGI factory; an out-of-range index returns an error that ends the loop.
         let Ok(adapter1) = (unsafe { factory.EnumAdapters1(adapter_index) }) else {
             break;
         };
         let adapter: IDXGIAdapter = adapter1.cast()?;
         for output_index in 0.. {
+            // SAFETY: `adapter` is a live DXGI adapter; an out-of-range index returns an error that ends the loop.
             let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else {
                 break;
             };
+            // SAFETY: `output` is a live DXGI output.
             let desc = unsafe { output.GetDesc() }?;
             if desc.AttachedToDesktop.as_bool() {
                 targets.push(OutputTarget {
@@ -596,6 +600,7 @@ fn select_targets(
         .iter()
         .map(|output| output.desc.DesktopCoordinates)
         .collect::<Vec<_>>();
+    // SAFETY: Takes a point by value and always returns a monitor.
     let primary_monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let primary_index = outputs
         .iter()
@@ -628,6 +633,7 @@ fn display_has_excluded_window(
 
 fn window_rect(window: &WindowObservation) -> Option<RECT> {
     let mut rect = RECT::default();
+    // SAFETY: The window handle is passed by value and `rect` is a live out value; a stale handle only makes the call fail.
     unsafe {
         GetWindowRect(
             windows::Win32::Foundation::HWND(window.window_id as *mut c_void),
@@ -640,7 +646,9 @@ fn window_rect(window: &WindowObservation) -> Option<RECT> {
 
 fn cursor_position() -> Option<POINT> {
     let mut point = POINT::default();
+    // SAFETY: `point` is a live out value.
     unsafe { GetCursorPos(&mut point) }.ok()?;
+    // SAFETY: Takes a point by value; no pointers are involved.
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
     (!monitor.is_invalid()).then_some(point)
 }
@@ -727,11 +735,13 @@ fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
             return Ok(None);
         }
         let wait = remaining.as_millis().min(500) as u32;
+        // SAFETY: `duplication` is live on this thread, and both out values are live locals.
         match unsafe { duplication.AcquireNextFrame(wait, &mut frame_info, &mut resource) } {
             // The first frame after duplicating often carries only the pointer and
             // a black texture; wait for one that presented the desktop.
             Ok(()) if frame_info.LastPresentTime == 0 => {
                 resource = None;
+                // SAFETY: A frame was acquired just above, so it is released exactly once here.
                 unsafe { duplication.ReleaseFrame() }?;
             }
             Ok(()) => break,
@@ -745,6 +755,7 @@ fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
             .context("desktop duplication returned no texture")?
             .cast()?;
         let mut source_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `texture` is a live D3D11 texture and `source_desc` is a live out value.
         unsafe { texture.GetDesc(&mut source_desc) };
         let mut staging_desc = source_desc;
         staging_desc.Usage = D3D11_USAGE_STAGING;
@@ -752,18 +763,23 @@ fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
         staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         staging_desc.MiscFlags = 0;
         let mut staging = None;
+        // SAFETY: `device` is live, `staging_desc` outlives the call and `staging` is a live out value.
         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }?;
         let staging = staging.context("failed to create desktop staging texture")?;
+        // SAFETY: Both textures are live and were created with the same size and format.
         unsafe { context.CopyResource(&staging, &texture) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` is a CPU-readable staging texture created above, and `mapped` is a live out value.
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
         let converted = copy_mapped_rgba_rotated(&source_desc, &mapped, target.desc.Rotation);
+        // SAFETY: `staging` was mapped above and is unmapped once, after the copy that read it.
         unsafe { context.Unmap(&staging, 0) };
         let (width, height) =
             rotated_dimensions(source_desc.Width, source_desc.Height, target.desc.Rotation);
         RgbaImage::from_raw(width, height, converted?)
             .context("captured desktop buffer has inconsistent dimensions")
     })();
+    // SAFETY: The frame acquired above is released once, after its texture is no longer used.
     let released = unsafe { duplication.ReleaseFrame() };
     result.and_then(|image| released.map(|_| Some(image)).map_err(Into::into))
 }
@@ -774,17 +790,22 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
     if width <= 0 || height <= 0 {
         bail!("display has no area to copy");
     }
+    // SAFETY: A null window asks for the whole-screen DC, which is released below.
     let screen = unsafe { GetDC(None) };
     if screen.is_invalid() {
         bail!("failed to open the screen for copying");
     }
+    // SAFETY: `screen` is a live DC; the new DC is deleted below.
     let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+    // SAFETY: `screen` is a live DC; the new bitmap is deleted below.
     let bitmap = unsafe { CreateCompatibleBitmap(screen, width, height) };
     let result = (|| {
         if memory.is_invalid() || bitmap.is_invalid() {
             bail!("failed to create a screen copy");
         }
+        // SAFETY: `memory` and `bitmap` are live; the previous object is selected back below.
         let old = unsafe { SelectObject(memory, HGDIOBJ(bitmap.0)) };
+        // SAFETY: Both DCs are live, and the copied rectangle is the bitmap's own size.
         let copied = unsafe {
             BitBlt(
                 memory,
@@ -798,6 +819,7 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
                 SRCCOPY | CAPTUREBLT,
             )
         };
+        // SAFETY: Puts back the object that the earlier SelectObject returned.
         unsafe { SelectObject(memory, old) };
         copied?;
         let mut info = BITMAPINFO::default();
@@ -808,6 +830,7 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB.0;
         let mut pixels = vec![0_u8; width as usize * height as usize * 4];
+        // SAFETY: `memory` and `bitmap` are live; `info` describes 32-bit top-down rows of `width`, so `pixels` holds exactly `height` rows.
         let lines = unsafe {
             GetDIBits(
                 memory,
@@ -829,6 +852,7 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
         RgbaImage::from_raw(width as u32, height as u32, pixels)
             .context("screen copy has inconsistent dimensions")
     })();
+    // SAFETY: Each GDI object created above is released once here, whether or not the copy succeeded.
     unsafe {
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
         let _ = DeleteDC(memory);
@@ -840,6 +864,7 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
 fn create_device(adapter: &IDXGIAdapter) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
+    // SAFETY: `adapter` is live and the out values are live locals; the feature levels slice outlives the call.
     unsafe {
         D3D11CreateDevice(
             adapter,
@@ -862,11 +887,13 @@ fn create_device(adapter: &IDXGIAdapter) -> Result<(ID3D11Device, ID3D11DeviceCo
 fn duplicate_output(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOutputDuplication> {
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
         let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+        // SAFETY: `output5` and `device` are live, and `formats` outlives the call.
         if let Ok(duplication) = unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
             return Ok(duplication);
         }
     }
     let output1: IDXGIOutput1 = output.cast()?;
+    // SAFETY: `output1` and `device` are live.
     unsafe { output1.DuplicateOutput(device) }.map_err(Into::into)
 }
 
@@ -888,6 +915,7 @@ fn copy_mapped_rgba(
     let pixel_count = desc.Width as usize * desc.Height as usize;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     for y in 0..desc.Height as usize {
+        // SAFETY: `pData` is non-null and each mapped row holds at least `row_bytes` (both checked above); rows `0..Height` lie inside the mapped subresource, which stays mapped until the caller unmaps it.
         let row = unsafe {
             std::slice::from_raw_parts(
                 (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
@@ -943,6 +971,7 @@ fn copy_mapped_rgba_rotated(
     let (output_width, _) = rotated_dimensions(desc.Width, desc.Height, rotation);
     let mut rgba = vec![0; width * height * 4];
     for y in 0..height {
+        // SAFETY: `pData` is non-null and each mapped row holds at least `width * stride` bytes (both checked above); rows `0..height` lie inside the mapped subresource, which stays mapped until the caller unmaps it.
         let row = unsafe {
             std::slice::from_raw_parts(
                 (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
@@ -1006,6 +1035,7 @@ fn overlay_cursor(image: &mut RgbaImage, desktop_rect: &RECT) -> Result<()> {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `cursor.cbSize` is set and `cursor` is a live out value.
     unsafe { GetCursorInfo(&mut cursor) }?;
     if cursor.flags != CURSOR_SHOWING
         || cursor.ptScreenPos.x < desktop_rect.left
@@ -1025,43 +1055,64 @@ fn overlay_cursor(image: &mut RgbaImage, desktop_rect: &RECT) -> Result<()> {
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB.0;
+    // SAFETY: A null DC asks for one compatible with the screen; it is deleted below.
     let dc = unsafe { CreateCompatibleDC(None) };
     if dc.is_invalid() {
         bail!("failed to create cursor composition context");
     }
     let mut bits = null_mut();
+    // SAFETY: `info` outlives the call and `bits` is a live out pointer; the DIB memory belongs to `bitmap`, which is deleted below.
     let bitmap = match unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }
     {
         Ok(bitmap) => bitmap,
         Err(error) => {
+            // SAFETY: `dc` was created above and is deleted once on this error path.
             let _ = unsafe { DeleteDC(dc) };
             return Err(error.into());
         }
     };
+    // SAFETY: `dc` and `bitmap` are live; the previous object is selected back below.
     let old = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
     let byte_count = width as usize * height as usize * 4;
+    // SAFETY: CreateDIBSection succeeded, so `bits` points at the DIB's pixels, owned
+    // by `bitmap` until it is deleted below. At 32 bits per pixel every row is
+    // already DWORD-aligned, so the top-down DIB is exactly `width * height * 4`
+    // bytes with no row padding. Nothing has drawn into it yet, and this slice is
+    // last used before DrawIconEx writes the same memory through `dc`.
     let dib = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, byte_count) };
     for (source, destination) in image.as_raw().chunks_exact(4).zip(dib.chunks_exact_mut(4)) {
         destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
     }
     let mut icon_info = ICONINFO::default();
+    // SAFETY: The cursor handle is passed by value and `icon_info` is a live out value whose bitmaps are deleted below.
     let draw_result =
         unsafe { GetIconInfo(cursor.hCursor.into(), &mut icon_info) }.and_then(|_| {
             let x = cursor.ptScreenPos.x - desktop_rect.left - icon_info.xHotspot as i32;
             let y = cursor.ptScreenPos.y - desktop_rect.top - icon_info.yHotspot as i32;
+            // SAFETY: `dc` holds the selected DIB, and the cursor handle is passed by value.
             unsafe { DrawIconEx(dc, x, y, cursor.hCursor.into(), 0, 0, 0, None, DI_NORMAL) }
         });
     if !icon_info.hbmMask.is_invalid() {
+        // SAFETY: GetIconInfo created this mask bitmap for the caller, which deletes it once.
         let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmMask.0)) };
     }
     if !icon_info.hbmColor.is_invalid() {
+        // SAFETY: GetIconInfo created this colour bitmap for the caller, which deletes it once.
         let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmColor.0)) };
     }
     if draw_result.is_ok() {
+        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have
+        // batched, so the DIB's memory holds the cursor before it is read below.
+        let _ = unsafe { GdiFlush() };
+        // SAFETY: The same `byte_count` bytes as above, still owned by `bitmap`, which
+        // is deleted only after this read. GDI has finished writing (flushed above),
+        // and no mutable reference to the memory is alive any more.
+        let dib = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_count) };
         for (source, destination) in dib.chunks_exact(4).zip(image.as_mut().chunks_exact_mut(4)) {
             destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
         }
     }
+    // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once; no slice over the DIB outlives this point.
     unsafe {
         SelectObject(dc, old);
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
@@ -1074,6 +1125,7 @@ fn session_missing_reason() -> Option<SnapshotMissingReason> {
     classify_session_state(
         session_is_disconnected(),
         session_is_locked(),
+        // SAFETY: Takes a metric index by value; no pointers are involved.
         unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0,
         input_desktop_name().as_deref(),
     )
@@ -1112,10 +1164,12 @@ fn session_is_locked() -> Option<bool> {
     if bytes.len() < std::mem::size_of::<WTSINFOEXW>() {
         return None;
     }
+    // SAFETY: `bytes` holds at least one WTSINFOEXW (checked above); the read is unaligned because a Vec<u8> promises no alignment.
     let info = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<WTSINFOEXW>()) };
     if info.Level != 1 {
         return None;
     }
+    // SAFETY: `Level` is 1, which WTS defines as meaning the level-1 member of the union is the one filled in.
     let level = unsafe { info.Data.WTSInfoExLevel1 };
     Some(level.SessionFlags == WTS_SESSIONSTATE_LOCK as i32)
 }
@@ -1123,6 +1177,7 @@ fn session_is_locked() -> Option<bool> {
 fn query_wts(class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> Option<Vec<u8>> {
     let mut buffer = PWSTR::null();
     let mut bytes = 0_u32;
+    // SAFETY: The query uses the current server and session; both out values are live locals, and the buffer is freed below.
     unsafe {
         WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, class, &mut buffer, &mut bytes)
     }
@@ -1130,21 +1185,26 @@ fn query_wts(class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> Op
     if buffer.is_null() || bytes == 0 {
         return None;
     }
+    // SAFETY: WTS returned `bytes` bytes at the non-null `buffer`, which stay valid until the free below.
     let result =
         unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) }
             .to_vec();
+    // SAFETY: `buffer` was allocated by WTS, is freed once and not used again.
     unsafe { WTSFreeMemory(buffer.as_ptr().cast()) };
     Some(result)
 }
 
 fn input_desktop_name() -> Option<String> {
     let access = DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0 | DESKTOP_SWITCHDESKTOP.0);
+    // SAFETY: Takes only flags; the desktop handle is closed below.
     let desktop = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) }.ok()?;
     let mut required = 0_u32;
+    // SAFETY: A null buffer of size 0 asks only for the required size, written into the live `required`.
     let _ = unsafe {
         GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, None, 0, Some(&mut required))
     };
     let mut buffer = vec![0_u16; (required as usize / 2).max(1)];
+    // SAFETY: `buffer` holds at least `required` bytes, and the size passed is its byte length.
     let result = unsafe {
         GetUserObjectInformationW(
             HANDLE(desktop.0),
@@ -1154,6 +1214,7 @@ fn input_desktop_name() -> Option<String> {
             Some(&mut required),
         )
     };
+    // SAFETY: `desktop` was opened above and is closed once.
     unsafe { CloseDesktop(desktop) }.ok()?;
     result.ok()?;
     let length = buffer
@@ -1170,6 +1231,7 @@ fn free_disk_bytes(directory: &Path) -> Option<u64> {
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
     let mut available = 0_u64;
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call, and the out values are live locals.
     unsafe {
         GetDiskFreeSpaceExW(
             PCWSTR::from_raw(wide.as_ptr()),
@@ -1235,6 +1297,7 @@ fn next_boundary(cycle_started_utc_ms: i64, interval_ms: i64, now_utc_ms: i64) -
 }
 
 fn unbiased_interrupt_time_100ns() -> u64 {
+    // SAFETY: Takes no arguments and returns the unbiased interrupt time.
     unsafe { QueryUnbiasedInterruptTimePrecise() }
 }
 

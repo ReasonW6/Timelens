@@ -87,6 +87,7 @@ pub fn from_tag(tag: &str) -> Language {
 fn system_tag() -> Option<String> {
     use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
     let (mut count, mut length) = (0_u32, 0_u32);
+    // SAFETY: A null buffer asks only for the sizes, written into the live `count` and `length`.
     let sized = unsafe {
         GetUserPreferredUILanguages(
             MUI_LANGUAGE_NAME,
@@ -99,6 +100,7 @@ fn system_tag() -> Option<String> {
         return None;
     }
     let mut names = vec![0_u16; length as usize];
+    // SAFETY: `names` holds `length` UTF-16 units, as the call above asked for.
     let read = unsafe {
         GetUserPreferredUILanguages(
             MUI_LANGUAGE_NAME,

@@ -44,17 +44,20 @@ struct Installation {
 struct ComApartment;
 impl ComApartment {
     fn new(model: COINIT) -> Result<Self> {
+        // SAFETY: Initializes COM for this thread; Drop calls CoUninitialize on the same thread.
         unsafe { CoInitializeEx(None, model) }.ok()?;
         Ok(Self)
     }
 }
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        // SAFETY: Balances the successful CoInitializeEx in `new`, on the same thread.
         unsafe { CoUninitialize() };
     }
 }
 
 fn executable(task: &IRegisteredTask) -> Result<PathBuf> {
+    // SAFETY: COM is initialized on this thread and `task` is a live Task Scheduler interface; `count` is a live out value.
     unsafe {
         let actions = task.Definition()?.Actions()?;
         let mut count = 0;
@@ -72,6 +75,7 @@ fn executable(task: &IRegisteredTask) -> Result<PathBuf> {
 }
 
 fn logon_enabled(task: &IRegisteredTask) -> Result<bool> {
+    // SAFETY: COM is initialized on this thread and `task` is a live Task Scheduler interface; `count` is a live out value.
     unsafe {
         let triggers = task.Definition()?.Triggers()?;
         let mut count = 0;
@@ -109,6 +113,7 @@ fn installed_state(collector_task: &str) -> Result<(StartupState, Installation)>
     let collector = crate::collector_task::open_task(collector_task)
         .context(tr!("未找到 Timelens 采集器启动任务，请重新安装"))?;
     let mut collector_level = TASK_RUNLEVEL_TYPE::default();
+    // SAFETY: COM is initialized on this thread and `collector` is a live Task Scheduler interface.
     unsafe {
         collector
             .Definition()?
@@ -177,6 +182,7 @@ pub fn set(collector_task: &str, enabled: bool) -> Result<()> {
         bail!(tr!("启动设置组件缺失，请重新安装 Timelens"));
     }
     let mut system = vec![0_u16; 32768];
+    // SAFETY: `system` is a live buffer and the length passed is exactly its size.
     let count = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
     if count == 0 || count >= system.len() {
         bail!(tr!("无法定位 Windows 系统目录"));
@@ -207,6 +213,7 @@ pub fn set(collector_task: &str, enabled: bool) -> Result<()> {
         nShow: SW_HIDE,
         ..Default::default()
     };
+    // SAFETY: `execute` and the wide strings it points at outlive the call.
     if unsafe { ShellExecuteExW(&mut execute) } == 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
@@ -217,9 +224,12 @@ pub fn set(collector_task: &str, enabled: bool) -> Result<()> {
     if execute.hProcess.is_null() {
         bail!(tr!("无法确认启动设置是否完成，请重新打开常规查看状态"));
     }
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS made ShellExecuteExW return an open process handle.
     let waited = unsafe { WaitForSingleObject(execute.hProcess, INFINITE) };
     let mut code = 0;
+    // SAFETY: `execute.hProcess` is still open and `code` is a live out value.
     let exited = unsafe { GetExitCodeProcess(execute.hProcess, &mut code) };
+    // SAFETY: `execute.hProcess` is closed once here and not used again.
     unsafe { CloseHandle(execute.hProcess) };
     if waited != WAIT_OBJECT_0 || exited == 0 || code != 0 {
         bail!(tr!(
@@ -255,6 +265,7 @@ mod tests {
                 .join(" ")
         );
         let command: Vec<_> = command.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `command` is NUL-terminated; CommandLineToArgvW returns `count` pointers to NUL-terminated strings, and only those are read.
         unsafe {
             let mut count = 0;
             let args = CommandLineToArgvW(command.as_ptr(), &mut count);

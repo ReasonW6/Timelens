@@ -105,6 +105,7 @@ pub fn choose_named(save: bool, extension: &str, name: Option<&str>) -> Result<O
             | if save { 0 } else { OFN_FILEMUSTEXIST },
         ..Default::default()
     };
+    // SAFETY: `dialog` points at the path, filter, extension and title buffers, which all outlive the call, and `nMaxFile` is the path buffer's length.
     let okay = unsafe {
         if save {
             GetSaveFileNameW(&mut dialog)
@@ -113,6 +114,7 @@ pub fn choose_named(save: bool, extension: &str, name: Option<&str>) -> Result<O
         }
     };
     if okay == 0 {
+        // SAFETY: Takes no arguments and returns the last common-dialog error code.
         let code = unsafe { CommDlgExtendedError() };
         if code != 0 {
             bail!(tr!("文件选择窗口失败：{}", code));
@@ -152,24 +154,31 @@ pub(crate) fn choose_folder(title: &str) -> Result<Option<PathBuf>> {
         },
         core::{HRESULT, HSTRING},
     };
+    // SAFETY: Initializes COM for this dialog thread; an existing initialization is fine.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: COM is initialized on this thread and the CLSID is a static GUID.
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
             .context(tr!("无法打开文件夹选择窗口"))?;
+    // SAFETY: `dialog` is a live COM interface on this thread; the options are plain flags.
     unsafe {
         dialog.SetOptions(
             dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
         )?;
         dialog.SetTitle(&HSTRING::from(title))?;
     }
+    // SAFETY: `dialog` is a live COM interface on this thread; no owner window is needed.
     if let Err(error) = unsafe { dialog.Show(None) } {
         if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
             return Ok(None);
         }
         bail!(tr!("文件夹选择窗口失败：{}", error));
     }
+    // SAFETY: `dialog` is a live COM interface whose Show succeeded, so it has a result.
     let name = unsafe { dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)? };
+    // SAFETY: GetDisplayName returned a NUL-terminated string that stays allocated until the free below.
     let text = unsafe { name.to_string() };
+    // SAFETY: `name` was allocated with CoTaskMemAlloc, is freed once and not used again.
     unsafe { CoTaskMemFree(Some(name.0.cast())) };
     Ok(Some(PathBuf::from(text?)))
 }

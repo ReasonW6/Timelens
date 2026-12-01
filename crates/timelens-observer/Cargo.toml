@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 windows.workspace = true
+
+[lints]
+workspace = true

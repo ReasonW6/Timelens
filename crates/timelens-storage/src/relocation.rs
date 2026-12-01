@@ -32,6 +32,7 @@ pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
     let root = plain
         .get(..3)
         .ok_or_else(|| StorageError::Refused(Refusal::DestinationRootInvalid))?;
+    // SAFETY: The temporary wide string is NUL-terminated and outlives the call.
     if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide(root).as_ptr()) } != 3 {
         return Err(StorageError::Refused(Refusal::DestinationNotFixedDisk));
     }
@@ -47,6 +48,7 @@ pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
     }
     let mut info = [0_u8; 1024];
     let mut returned = 0;
+    // SAFETY: The temporary path string outlives the call, and the output buffer and its byte size describe the same live stack value.
     let status = unsafe {
         windows_sys::Win32::Storage::CloudFilters::CfGetSyncRootInfoByPath(
             wide(&existing).as_ptr(),

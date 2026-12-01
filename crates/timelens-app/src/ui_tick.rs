@@ -338,6 +338,7 @@ fn release_hidden_memory(storage: &Arc<Mutex<Storage>>) {
     if let Ok(storage) = storage.try_lock() {
         let _ = storage.maintenance().release_memory();
     }
+    // SAFETY: Both calls take pseudo handles for this process and plain values; neither touches Rust-owned memory.
     unsafe {
         HeapCompact(GetProcessHeap(), 0);
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
