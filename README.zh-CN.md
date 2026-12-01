@@ -177,6 +177,7 @@ cargo build --release -p timelens-app -p timelens-collector
 - 采集器自检：`cargo run -p timelens-collector -- --observe-windows-once`，或 `-- --observe-window-events-seconds 10`。
 - 生成合成数据：`cargo run -p timelens-storage --example design_fixture -- <空目录>`。
 - 无头截图：在调试构建里设置 `TIMELENS_QA_CAPTURE=<截图目录>` 和 `TIMELENS_QA_HEADLESS=1`，程序会在内存里依次渲染主要页面并保存截图，不弹窗口，也不影响已安装的 Timelens。本页的配图就是这样生成的。
+- PR 截图：改到代码的 PR 会自动跑 UI capture 工作流，用合成数据截下主要页面，截图在运行页面的 `ui-capture` artifact 里（保留 3 天）。
 - 安装器回归：`Invoke-Pester -Script .\installer\tests\startup.Tests.ps1`（Pester 3.4.0）。
 - 发布：先改 `Cargo.toml` 里的 `version`，再推送 `v<版本>` 标签（例如 `v0.1.1`）。Release workflow 会核对标签与版本一致、构建安装包，并创建附带 SHA-256 的 GitHub 草稿发布；说明文字改好后手动发布。
 - `coordinated_clear_removes_offline_collector_artifacts` 需要拿到采集器的单实例锁，已安装的采集器在运行时这项测试会失败。

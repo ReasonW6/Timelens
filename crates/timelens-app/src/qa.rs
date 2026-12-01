@@ -266,6 +266,9 @@ pub fn install(window: &AppWindow) -> Option<Timer> {
     fs::create_dir_all(&directory).ok()?;
     let weak = window.as_weak();
     let step = Rc::new(Cell::new(0_usize));
+    // A frame that could not be taken or written makes the run exit with 1 at the end,
+    // so a capture that misses a page does not look like a complete one.
+    let failed = Rc::new(Cell::new(false));
     let timer = Timer::default();
     // Each tick saves the previous step's frame, then performs the next step.
     timer.start(
@@ -276,12 +279,19 @@ pub fn install(window: &AppWindow) -> Option<Timer> {
                 return;
             };
             let index = step.get();
-            if index > 0
-                && let Ok(frame) = window.window().take_snapshot()
-            {
+            if index > 0 {
                 let path = directory.join(format!("{}.bmp", STEPS[index - 1].0));
-                if let Err(error) = write_bmp(&path, &frame) {
-                    eprintln!("QA capture failed for {}: {error}", path.display());
+                match window.window().take_snapshot() {
+                    Ok(frame) => {
+                        if let Err(error) = write_bmp(&path, &frame) {
+                            eprintln!("QA capture failed for {}: {error}", path.display());
+                            failed.set(true);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("QA snapshot failed for {}: {error}", path.display());
+                        failed.set(true);
+                    }
                 }
             }
             match STEPS.get(index) {
@@ -289,7 +299,7 @@ pub fn install(window: &AppWindow) -> Option<Timer> {
                     action(&window);
                     step.set(index + 1);
                 }
-                None => std::process::exit(0),
+                None => std::process::exit(i32::from(failed.get())),
             }
         },
     );

@@ -1,0 +1,142 @@
+# Renders the main pages with the debug build's visual QA (TIMELENS_QA_CAPTURE, headless:
+# software renderer, no window, tray or collector) over the synthetic design_fixture
+# dataset, and uploads the frames as PNGs. Build, lint and tests stay in ci.yml.
+name: UI capture
+
+# Pushes to main only build, so that rust-cache saves a cache there that pull requests
+# can restore (a pull request can read its own caches and its base branch's).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ui-capture.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ui-capture.yml'
+  workflow_dispatch:
+    inputs:
+      screenshots_in_log:
+        description: Also write the PNGs into the job log as base64
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-capture-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # SQLCipher's vendored OpenSSL needs a native Perl; Git for Windows' Perl is not enough.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+
+jobs:
+  capture:
+    name: Windows (headless capture)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build
+        run: |
+          cargo build -p timelens-app
+          cargo build -p timelens-storage --example design_fixture
+
+      # The runner signs in as an administrator with UAC off, so every process it starts
+      # is elevated, and Timelens refuses to run elevated (runas /trustlevel still gives
+      # an elevated token here). So the dataset and the capture run as a throwaway
+      # standard user created on this runner, from copies of the two programs.
+      - name: Dataset and capture as a standard user
+        if: github.event_name != 'push'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $work = 'C:\qa'
+          $data = Join-Path $work 'data'
+          $frames = Join-Path $work 'frames'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          Copy-Item target\debug\timelens.exe, target\debug\examples\design_fixture.exe $work
+
+          $name = 'timelensqa'
+          $plain = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) + 'a1!'
+          $secure = ConvertTo-SecureString $plain -AsPlainText -Force
+          New-LocalUser -Name $name -Password $secure -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Users -Member $name
+          icacls $work /grant "${name}:(OI)(CI)F" | Out-Null
+          $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $secure)
+
+          # The wrapper sets the environment itself: whether Start-Process passes this
+          # shell's environment to another user's process is not something to rely on,
+          # and Timelens finds its control directory through LOCALAPPDATA.
+          @(
+            '@echo off',
+            "set LOCALAPPDATA=$work\local",
+            "mkdir `"$work\local`" `"$data`"",
+            "`"$work\design_fixture.exe`" `"$data`" || exit /b 1",
+            'set TIMELENS_QA_HEADLESS=1',
+            "set TIMELENS_QA_CAPTURE=$frames",
+            "`"$work\timelens.exe`" --data-dir `"$data`"",
+            'exit /b %errorlevel%'
+          ) | Set-Content -Encoding ascii (Join-Path $work 'run.cmd')
+          $out = Join-Path $work 'run.out'
+          $err = Join-Path $work 'run.err'
+          $p = Start-Process -FilePath cmd.exe -ArgumentList '/c', (Join-Path $work 'run.cmd') `
+            -Credential $credential -LoadUserProfile -WorkingDirectory $work -Wait -PassThru `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+          Get-Content $out, $err -ErrorAction SilentlyContinue
+
+          # Convert whatever was written before checking the exit code, so a failed run
+          # still shows which page it got to. The QA run exits with 1 if any frame failed.
+          $bmps = @(Get-ChildItem $frames -Filter *.bmp -ErrorAction SilentlyContinue)
+          Add-Type -AssemblyName System.Drawing
+          New-Item -ItemType Directory -Force shots | Out-Null
+          foreach ($f in $bmps) {
+            $img = [System.Drawing.Image]::FromFile($f.FullName)
+            $img.Save((Join-Path (Resolve-Path shots) ($f.BaseName + '.png')), [System.Drawing.Imaging.ImageFormat]::Png)
+            $img.Dispose()
+          }
+          Write-Host "$($bmps.Count) frames"
+          if ($p.ExitCode -ne 0) { Write-Error "the standard-user run exited with $($p.ExitCode)"; exit 1 }
+          if ($bmps.Count -eq 0) { Write-Error 'no frames were written'; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name != 'push'
+        with:
+          name: ui-capture
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 3
+
+      # The same PNGs, base64 in a collapsed log group, for readers that can reach the
+      # job log but not the artifact storage. Lines: "PNG <name>", the data, "END PNG".
+      # Only on request: the log is public and outlives the 3-day artifact.
+      - name: Screenshots in the log
+        if: always() && inputs.screenshots_in_log
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem shots -Filter *.png -ErrorAction SilentlyContinue) {
+            Write-Host "::group::$($f.Name)"
+            Write-Host "PNG $($f.Name)"
+            $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            for ($i = 0; $i -lt $b64.Length; $i += 4000) { Write-Host $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
+            Write-Host "END PNG"
+            Write-Host "::endgroup::"
+          }
