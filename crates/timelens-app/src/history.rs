@@ -122,9 +122,9 @@ fn load_day(storage: &Storage, offset: i32, previous: Option<&Day>) -> anyhow::R
     };
     let end = end.min(unix_time_ms()).max(start + 1);
     let snapshot = if offset == 0 {
-        storage.timeline_snapshot_cached(start, end)?
+        storage.timeline().cached(start, end)?
     } else {
-        Arc::new(storage.timeline_snapshot(start, end)?)
+        Arc::new(storage.timeline().between(start, end)?)
     };
     let date = Local
         .timestamp_millis_opt(start)
@@ -133,7 +133,7 @@ fn load_day(storage: &Storage, offset: i32, previous: Option<&Day>) -> anyhow::R
         .unwrap_or_default();
     let mut day = build_day(offset, date, &snapshot, previous);
     day.source = (offset == 0).then_some(snapshot);
-    day.system = storage.system_intervals_between(start, end)?;
+    day.system = storage.timeline().system_intervals_between(start, end)?;
     Ok(Some(day))
 }
 
@@ -783,8 +783,8 @@ fn row_tops(items: impl Iterator<Item = HistoryItem>) -> Vec<(SharedString, f32,
 }
 
 fn reach(storage: &Storage) -> Option<i32> {
-    let policy = storage.retention_policy().ok()?;
-    let oldest = match storage.earliest_activity_utc_ms().ok()? {
+    let policy = storage.maintenance().retention_policy().ok()?;
+    let oldest = match storage.timeline().earliest_activity_utc_ms().ok()? {
         Some(timestamp) => {
             let date = Local.timestamp_millis_opt(timestamp).single()?.date_naive();
             (Local::now().date_naive() - date)
@@ -874,7 +874,7 @@ fn select(
         let result = storage
             .lock()
             .map_err(|_| anyhow::anyhow!("storage lock poisoned"))
-            .and_then(|storage| Ok(storage.timeline_snapshot(start, end.max(start + 1))?));
+            .and_then(|storage| Ok(storage.timeline().between(start, end.max(start + 1))?));
         if sender.send(result).is_ok() {
             let _ = weak.upgrade_in_event_loop(|window| window.invoke_history_detail_ready());
         }

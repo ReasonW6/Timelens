@@ -160,18 +160,21 @@ pub(crate) fn request_apps(
         let now = unix_time_ms();
         let result = lock_storage(&storage).and_then(|storage| {
             let snapshot = match scope {
-                AppsScope::All => Arc::new(storage.timeline_snapshot(1, now)?),
-                AppsScope::Range(start, end) => {
-                    storage.timeline_snapshot_cached(start, end.min(now).max(start + 1))?
-                }
-                AppsScope::Recent(length) => {
-                    Arc::new(storage.timeline_snapshot(now.saturating_sub(length).max(1), now)?)
-                }
+                AppsScope::All => Arc::new(storage.timeline().between(1, now)?),
+                AppsScope::Range(start, end) => storage
+                    .timeline()
+                    .cached(start, end.min(now).max(start + 1))?,
+                AppsScope::Recent(length) => Arc::new(
+                    storage
+                        .timeline()
+                        .between(now.saturating_sub(length).max(1), now)?,
+                ),
             };
             let coverage = stats_range(&storage, scope, now)?
                 .map(|(start, end)| {
                     storage
-                        .data_coverage(start, end)
+                        .timeline()
+                        .coverage(start, end)
                         .map(|(covered, gaps)| (end - start, covered, gaps))
                 })
                 .transpose()?;
@@ -186,6 +189,7 @@ pub(crate) fn request_apps(
 fn stats_range(storage: &Storage, scope: AppsScope, now: i64) -> Result<Option<(i64, i64)>> {
     Ok(match scope {
         AppsScope::All => storage
+            .timeline()
             .earliest_activity_utc_ms()?
             .map(|first| (first, now.max(first + 1))),
         AppsScope::Range(start, end) => Some((start, end.min(now).max(start + 1))),
@@ -579,7 +583,7 @@ pub(crate) fn install_export_callback(
                 } else {
                     ExportFormat::Csv
                 };
-                Ok(storage.export_range(range, now, &path, format)?)
+                Ok(storage.backup().export_range(range, now, &path, format)?)
             });
             busy.store(false, Ordering::Release);
             let message = match result {

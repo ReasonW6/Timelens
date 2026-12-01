@@ -107,8 +107,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     flush(&storage, &run_id, &mut next_sequence, &mut batch)?;
 
-    let timeline =
-        storage.timeline_snapshot(BASE_UTC_MS + RANGE_MS - 86_400_000, BASE_UTC_MS + RANGE_MS)?;
+    let timeline = storage
+        .timeline()
+        .between(BASE_UTC_MS + RANGE_MS - 86_400_000, BASE_UTC_MS + RANGE_MS)?;
     if timeline.applications.len() != APP_COUNT {
         return Err(format!(
             "capacity timeline projected {} applications; expected {APP_COUNT}",
@@ -116,8 +117,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    storage.verify_integrity()?;
-    storage.checkpoint()?;
+    storage.maintenance().verify_integrity()?;
+    storage.maintenance().checkpoint()?;
     let database_path = storage.database_path().to_owned();
     drop(storage);
 
@@ -236,7 +237,7 @@ fn flush(
         first_sequence: *next_sequence,
         events: std::mem::take(events),
     };
-    storage.ingest_event_batch(&batch)?;
+    storage.ingest().event_batch(&batch)?;
     *next_sequence += event_count;
     Ok(())
 }

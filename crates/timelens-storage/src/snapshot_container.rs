@@ -13,13 +13,11 @@ use chrono::{Days, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::milestone3::{
-    SnapshotDeletion, SnapshotRetentionOutcome, decrypt_snapshot, encrypt_snapshot,
-    random_snapshot_file_name, row_u64, sha256, snapshot_pixel_hash,
-};
+use super::crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256};
+use super::snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash};
 use super::{
     Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError, load_key,
-    random_key, to_sql_u64,
+    random_key, row_u64, to_sql_u64,
 };
 
 pub(crate) const MAGIC: &[u8; 8] = b"TLSDAY\0\x01";
@@ -446,7 +444,7 @@ impl Storage {
         };
         if has_legacy {
             self.verify_snapshot_containers()?;
-            self.checkpoint()?;
+            self.maintenance().checkpoint()?;
         }
         Ok(())
     }
@@ -464,7 +462,7 @@ impl Storage {
             return Err(invalid("snapshot migration has unindexed images"));
         }
         for id in ids {
-            self.load_snapshot_image(id)?;
+            self.snapshots().load_image(id)?;
         }
         Ok(())
     }
@@ -569,7 +567,7 @@ impl Storage {
                 tx.execute("UPDATE snapshot_slots SET captured_at_utc_ms=NULL,pixel_width=0,pixel_height=0,blob_id=NULL,capture_method='none',result='cleaned',missing_reason='capture_failed' WHERE blob_id=?",[blob])?;
                 tx.execute("DELETE FROM snapshot_blobs WHERE blob_id=?", [blob])?;
                 tx.commit()?;
-                self.checkpoint()?;
+                self.maintenance().checkpoint()?;
             }
         }
         self.migrate_snapshot_containers()?;
@@ -638,7 +636,7 @@ impl Storage {
         if let Err(error) = self.settle_snapshot_files() {
             eprintln!("snapshot cleanup postponed: {error}");
         }
-        let policy = self.snapshot_policy()?;
+        let policy = self.snapshots().policy()?;
         let today = local_day(now_utc_ms)?;
         let cutoff = policy
             .retention_days
@@ -1153,7 +1151,7 @@ pub(crate) mod tests {
             let bytes =
                 encrypt_snapshot(&load_key(&storage.key_path).unwrap(), &plain, &hash).unwrap();
             let path = storage.snapshot_directory().join(name);
-            super::super::milestone3::write_new_file(&path, &bytes).unwrap();
+            super::super::snapshots::write_new_file(&path, &bytes).unwrap();
             originals.push((path, bytes));
         }
         for name in storage.snapshot_container_files().unwrap() {
@@ -1175,7 +1173,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch(&reports[reports.find("CREATE TABLE local_reports").unwrap()..])
             .unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         originals
     }
 
@@ -1184,17 +1182,17 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 17);
-        let first = storage.store_snapshot(&a).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
         let path = files(&storage)[0].clone();
         let prefix = fs::read(&path).unwrap();
         let b = request(a.slot_started_utc_ms + 1000, 89);
-        let second = storage.store_snapshot(&b).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         assert_eq!(files(&storage), vec![path.clone()]);
         let content = fs::read(path).unwrap();
         assert_eq!(&content[..prefix.len()], prefix);
         assert!(!content.windows(a.webp.len()).any(|w| w == a.webp));
-        assert_eq!(storage.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(storage.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(storage.snapshots().load_image(second).unwrap().webp, b.webp);
         assert_eq!(storage.snapshot_live_bytes().unwrap(), content.len() as u64);
         let keys = storage
             .connection
@@ -1249,8 +1247,8 @@ pub(crate) mod tests {
             .timestamp_millis();
         let a = request(local_midnight - 20, 7);
         let b = request(local_midnight, 8);
-        storage.store_snapshot(&a).unwrap();
-        storage.store_snapshot(&b).unwrap();
+        storage.snapshots().store(&a).unwrap();
+        storage.snapshots().store(&b).unwrap();
         assert_eq!(storage.snapshot_container_files().unwrap().len(), 2);
     }
 
@@ -1267,15 +1265,15 @@ pub(crate) mod tests {
         let last = store_on_day(&storage, &request(now - 900, 11), "2026-10-09");
         let yesterday = store_on_day(&storage, &request(now - 800, 12), "2026-10-10");
         let today = store_on_day(&storage, &request(now - 700, 13), "2026-10-11");
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = Some(2);
-        storage.set_snapshot_policy(policy, now).unwrap();
+        storage.snapshots().set_policy(policy, now).unwrap();
         let result = storage.apply_snapshot_day_retention(now).unwrap();
         assert_eq!(result.snapshot_items, 2);
-        assert!(storage.load_snapshot_image(first).is_err());
-        assert!(storage.load_snapshot_image(last).is_err());
-        assert!(storage.load_snapshot_image(yesterday).is_ok());
-        assert!(storage.load_snapshot_image(today).is_ok());
+        assert!(storage.snapshots().load_image(first).is_err());
+        assert!(storage.snapshots().load_image(last).is_err());
+        assert!(storage.snapshots().load_image(yesterday).is_ok());
+        assert!(storage.snapshots().load_image(today).is_ok());
         assert_eq!(files(&storage).len(), 2);
     }
 
@@ -1302,11 +1300,12 @@ pub(crate) mod tests {
         duplicate.slot_started_utc_ms += 2000;
         duplicate.captured_at_utc_ms += 2000;
         let new = store_on_day(&storage, &duplicate, "2023-11-15");
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = None;
         policy.max_bytes = 1024 * 1024;
         storage
-            .set_snapshot_policy(policy, a.captured_at_utc_ms)
+            .snapshots()
+            .set_policy(policy, a.captured_at_utc_ms)
             .unwrap();
         // Both days must be in the past in every time zone; today is never cleaned by capacity.
         let now = Local
@@ -1316,9 +1315,9 @@ pub(crate) mod tests {
             .timestamp_millis();
         let outcome = storage.apply_snapshot_day_retention(now).unwrap();
         assert_eq!(outcome.snapshot_items, 2);
-        assert!(storage.load_snapshot_image(old).is_err());
-        assert!(storage.load_snapshot_image(old_last).is_err());
-        assert_eq!(storage.load_snapshot_image(new).unwrap().webp, a.webp);
+        assert!(storage.snapshots().load_image(old).is_err());
+        assert!(storage.snapshots().load_image(old_last).is_err());
+        assert_eq!(storage.snapshots().load_image(new).unwrap().webp, a.webp);
         assert_eq!(files(&storage).len(), 1);
         assert!(storage.snapshot_live_bytes().unwrap() <= policy.max_bytes);
     }
@@ -1337,7 +1336,7 @@ pub(crate) mod tests {
         later.slot_started_utc_ms += 86_400_000;
         later.captured_at_utc_ms += 86_400_000;
         let id = store_on_day(&storage, &later, "2023-11-15");
-        assert_eq!(storage.load_snapshot_image(id).unwrap().webp, a.webp);
+        assert_eq!(storage.snapshots().load_image(id).unwrap().webp, a.webp);
     }
 
     #[test]
@@ -1346,13 +1345,13 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 1000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         let now = b.captured_at_utc_ms + 1000;
         // Only a cleanup pass looks for unreferenced files, so this one marks when a pass ran.
         let stray = storage.snapshot_directory().join(container_name().unwrap());
         fs::write(&stray, MAGIC).unwrap();
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert!(stray.exists());
 
         storage
@@ -1366,19 +1365,19 @@ pub(crate) mod tests {
             .unwrap();
         // The deletion commits; its key cleanup and old-file removal wait for the reader.
         assert!(matches!(
-            storage.delete_snapshot(first),
+            storage.snapshots().delete(first),
             Err(StorageError::SnapshotCleanupPending(_))
         ));
         assert_eq!(files(&storage).len(), 3);
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(files(&storage).len(), 3);
 
         drop(reader);
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert!(!stray.exists());
         assert_eq!(files(&storage).len(), 1);
-        assert!(storage.load_snapshot_image(first).is_err());
-        assert_eq!(storage.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert!(storage.snapshots().load_image(first).is_err());
+        assert_eq!(storage.snapshots().load_image(second).unwrap().webp, b.webp);
     }
 
     #[test]
@@ -1392,9 +1391,9 @@ pub(crate) mod tests {
             .timestamp_millis();
         let old = store_on_day(&storage, &request(now - 2000, 10), "2026-10-09");
         let today = store_on_day(&storage, &request(now - 1000, 11), "2026-10-11");
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = Some(1);
-        storage.set_snapshot_policy(policy, now).unwrap();
+        storage.snapshots().set_policy(policy, now).unwrap();
         storage
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
@@ -1404,15 +1403,15 @@ pub(crate) mod tests {
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
-        let report = storage.apply_retention(now).unwrap();
+        let report = storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(report.snapshot_items, 1);
-        assert!(storage.load_snapshot_image(old).is_err());
+        assert!(storage.snapshots().load_image(old).is_err());
         assert_eq!(files(&storage).len(), 2);
 
         drop(reader);
-        storage.apply_retention(now).unwrap();
+        storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(files(&storage).len(), 1);
-        assert!(storage.load_snapshot_image(today).is_ok());
+        assert!(storage.snapshots().load_image(today).is_ok());
     }
 
     fn large_request(utc: i64, seed: usize) -> SnapshotStoreRequest {
@@ -1447,15 +1446,15 @@ pub(crate) mod tests {
             store_on_day(&storage, &morning, "2026-10-11"),
             store_on_day(&storage, &noon, "2026-10-11"),
         ];
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = None;
         policy.max_bytes = 1024 * 1024;
-        storage.set_snapshot_policy(policy, now).unwrap();
+        storage.snapshots().set_policy(policy, now).unwrap();
         let outcome = storage.apply_snapshot_day_retention(now).unwrap();
         assert_eq!(outcome.snapshot_items, 1);
-        assert!(storage.load_snapshot_image(older).is_err());
+        assert!(storage.snapshots().load_image(older).is_err());
         for (id, image) in today.into_iter().zip([morning, noon]) {
-            assert_eq!(storage.load_snapshot_image(id).unwrap().webp, image.webp);
+            assert_eq!(storage.snapshots().load_image(id).unwrap().webp, image.webp);
         }
         assert!(storage.snapshot_live_bytes().unwrap() > policy.max_bytes);
     }
@@ -1468,10 +1467,11 @@ pub(crate) mod tests {
         let b = request(a.slot_started_utc_ms + 1000, 20);
         let damaged = store_on_day(&storage, &a, "2023-11-13");
         let intact = store_on_day(&storage, &b, "2023-11-14");
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = None;
         storage
-            .set_snapshot_policy(policy, a.captured_at_utc_ms)
+            .snapshots()
+            .set_policy(policy, a.captured_at_utc_ms)
             .unwrap();
         let blob = storage
             .connection
@@ -1488,8 +1488,11 @@ pub(crate) mod tests {
         fs::write(&path, &truncated).unwrap();
 
         let reopened = Storage::open(directory.path()).unwrap();
-        assert!(reopened.load_snapshot_image(damaged).is_err());
-        assert_eq!(reopened.load_snapshot_image(intact).unwrap().webp, b.webp);
+        assert!(reopened.snapshots().load_image(damaged).is_err());
+        assert_eq!(
+            reopened.snapshots().load_image(intact).unwrap().webp,
+            b.webp
+        );
         let c = request(a.slot_started_utc_ms + 2000, 30);
         let hash = snapshot_pixel_hash(&c.webp, c.pixel_width, c.pixel_height).unwrap();
         assert!(
@@ -1510,9 +1513,9 @@ pub(crate) mod tests {
         let a = request(1_700_000_000_000, 17);
         let b = request(a.slot_started_utc_ms + 1000, 89);
         let c = request(a.slot_started_utc_ms + 2000, 53);
-        let first = storage.store_snapshot(&a).unwrap();
-        let middle = storage.store_snapshot(&b).unwrap();
-        let last = storage.store_snapshot(&c).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let middle = storage.snapshots().store(&b).unwrap();
+        let last = storage.snapshots().store(&c).unwrap();
         let blob = storage
             .connection
             .query_row(
@@ -1526,7 +1529,7 @@ pub(crate) mod tests {
         let old_bytes = fs::read(&old).unwrap();
         let removed_cipher = &old_bytes[r.offset as usize..(r.offset + r.bytes) as usize];
         let size = storage.snapshot_live_bytes().unwrap();
-        assert!(storage.delete_snapshot(middle).unwrap());
+        assert!(storage.snapshots().delete(middle).unwrap());
         assert!(!old.exists());
         assert_eq!(files(&storage).len(), 1);
         assert_eq!(storage.snapshot_live_bytes().unwrap(), size - r.bytes);
@@ -1542,12 +1545,12 @@ pub(crate) mod tests {
             fs::metadata(super::super::wal_path(&storage.database_path)).map_or(0, |m| m.len()),
             0
         );
-        assert_eq!(storage.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(storage.load_snapshot_image(last).unwrap().webp, c.webp);
-        assert!(!storage.delete_snapshot(middle).unwrap());
+        assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(storage.snapshots().load_image(last).unwrap().webp, c.webp);
+        assert!(!storage.snapshots().delete(middle).unwrap());
         drop(storage);
         let reopened = Storage::open(directory.path()).unwrap();
-        assert_eq!(reopened.load_snapshot_image(last).unwrap().webp, c.webp);
+        assert_eq!(reopened.snapshots().load_image(last).unwrap().webp, c.webp);
     }
 
     #[test]
@@ -1579,18 +1582,22 @@ pub(crate) mod tests {
         assert_eq!(files(&storage).len(), 2);
 
         let deletion = storage
-            .delete_snapshots(&[first, second, next[0], next[1], 9_999])
+            .snapshots()
+            .delete_many(&[first, second, next[0], next[1], 9_999])
             .unwrap();
         assert_eq!(deletion.deleted, 4);
         assert!(deletion.released_bytes > 0);
         assert_eq!(deletion.cleanup_pending, None);
         for id in [first, second, next[0], next[1]] {
-            assert!(storage.load_snapshot_image(id).is_err());
+            assert!(storage.snapshots().load_image(id).is_err());
         }
-        assert_eq!(storage.load_snapshot_image(kept).unwrap().webp, c.webp);
-        assert_eq!(storage.load_snapshot_image(shared).unwrap().webp, a.webp);
+        assert_eq!(storage.snapshots().load_image(kept).unwrap().webp, c.webp);
+        assert_eq!(storage.snapshots().load_image(shared).unwrap().webp, a.webp);
         assert_eq!(files(&storage).len(), 1);
-        assert_eq!(storage.delete_snapshots(&[first]).unwrap().deleted, 0);
+        assert_eq!(
+            storage.snapshots().delete_many(&[first]).unwrap().deleted,
+            0
+        );
         storage.verify_snapshot_containers().unwrap();
     }
 
@@ -1599,24 +1606,26 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
-        let id = storage.store_snapshot(&a).unwrap();
+        let id = storage.snapshots().store(&a).unwrap();
         let path = files(&storage)[0].clone();
         let before = fs::read(&path).unwrap();
         FAILURE.with(|f| f.set(Some("after_append")));
         assert!(
             storage
-                .store_snapshot(&request(a.slot_started_utc_ms + 1000, 20))
+                .snapshots()
+                .store(&request(a.slot_started_utc_ms + 1000, 20))
                 .is_err()
         );
         assert_eq!(fs::read(path).unwrap(), before);
         assert_eq!(
             storage
-                .list_snapshot_slots(a.slot_started_utc_ms, a.slot_started_utc_ms + 2000, 10)
+                .snapshots()
+                .list_slots(a.slot_started_utc_ms, a.slot_started_utc_ms + 2000, 10)
                 .unwrap()
                 .len(),
             1
         );
-        assert_eq!(storage.load_snapshot_image(id).unwrap().webp, a.webp);
+        assert_eq!(storage.snapshots().load_image(id).unwrap().webp, a.webp);
     }
 
     #[test]
@@ -1624,7 +1633,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
-        let id = storage.store_snapshot(&a).unwrap();
+        let id = storage.snapshots().store(&a).unwrap();
         let path = files(&storage)[0].clone();
         let before = fs::read(&path).unwrap();
         OpenOptions::new()
@@ -1642,7 +1651,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(path).unwrap(), before);
         assert!(!orphan.exists());
         assert!(unrelated.exists());
-        assert_eq!(reopened.load_snapshot_image(id).unwrap().webp, a.webp);
+        assert_eq!(reopened.snapshots().load_image(id).unwrap().webp, a.webp);
     }
 
     #[test]
@@ -1651,26 +1660,26 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 1000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let last = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let last = storage.snapshots().store(&b).unwrap();
         let old = files(&storage)[0].clone();
         let before = fs::read(&old).unwrap();
         FAILURE.with(|f| f.set(Some("after_compaction_file")));
-        assert!(storage.delete_snapshot(first).is_err());
+        assert!(storage.snapshots().delete(first).is_err());
         assert_eq!(fs::read(&old).unwrap(), before);
-        assert_eq!(storage.load_snapshot_image(first).unwrap().webp, a.webp);
+        assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
         FAILURE.with(|f| f.set(Some("after_delete_commit")));
         assert!(matches!(
-            storage.delete_snapshot(first),
+            storage.snapshots().delete(first),
             Err(StorageError::SnapshotCleanupPending(_))
         ));
-        assert!(storage.load_snapshot_image(first).is_err());
+        assert!(storage.snapshots().load_image(first).is_err());
         assert!(old.exists());
         drop(storage);
         let reopened = Storage::open(directory.path()).unwrap();
         assert!(!old.exists());
         assert_eq!(files(&reopened).len(), 1);
-        assert_eq!(reopened.load_snapshot_image(last).unwrap().webp, b.webp);
+        assert_eq!(reopened.snapshots().load_image(last).unwrap().webp, b.webp);
     }
 
     #[test]
@@ -1686,16 +1695,16 @@ pub(crate) mod tests {
         let b = request(midnight + 1000, 10);
         let c = request(midnight + 2000, 20);
         let ids = [
-            storage.store_snapshot(&a).unwrap(),
-            storage.store_snapshot(&b).unwrap(),
-            storage.store_snapshot(&c).unwrap(),
+            storage.snapshots().store(&a).unwrap(),
+            storage.snapshots().store(&b).unwrap(),
+            storage.snapshots().store(&c).unwrap(),
         ];
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.enabled = false;
         policy.interval_minutes = 15;
         policy.retention_days = None;
-        storage.set_snapshot_policy(policy, midnight).unwrap();
-        let policy = storage.snapshot_policy().unwrap();
+        storage.snapshots().set_policy(policy, midnight).unwrap();
+        let policy = storage.snapshots().policy().unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         let migrated = Storage::open(directory.path()).unwrap();
@@ -1703,13 +1712,16 @@ pub(crate) mod tests {
             migrated.schema_version().unwrap(),
             crate::LATEST_SCHEMA_VERSION
         );
-        assert_eq!(migrated.snapshot_policy().unwrap(), policy);
+        assert_eq!(migrated.snapshots().policy().unwrap(), policy);
         assert_eq!(files(&migrated).len(), 2);
         assert!(originals.iter().all(|(p, _)| !p.exists()));
         for (id, image) in ids.into_iter().zip([a, b, c]) {
-            assert_eq!(migrated.load_snapshot_image(id).unwrap().webp, image.webp);
+            assert_eq!(
+                migrated.snapshots().load_image(id).unwrap().webp,
+                image.webp
+            );
         }
-        migrated.verify_integrity().unwrap();
+        migrated.maintenance().verify_integrity().unwrap();
         migrated.verify_snapshot_containers().unwrap();
     }
 
@@ -1720,8 +1732,8 @@ pub(crate) mod tests {
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
         let ids = [
-            storage.store_snapshot(&a).unwrap(),
-            storage.store_snapshot(&b).unwrap(),
+            storage.snapshots().store(&a).unwrap(),
+            storage.snapshots().store(&b).unwrap(),
         ];
         let originals = make_legacy(&storage);
         drop(storage);
@@ -1733,7 +1745,10 @@ pub(crate) mod tests {
         let recovered = Storage::open(directory.path()).unwrap();
         assert_eq!(files(&recovered).len(), 2);
         for (id, image) in ids.into_iter().zip([a, b]) {
-            assert_eq!(recovered.load_snapshot_image(id).unwrap().webp, image.webp);
+            assert_eq!(
+                recovered.snapshots().load_image(id).unwrap().webp,
+                image.webp
+            );
         }
     }
 
@@ -1742,14 +1757,14 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
-        let id = storage.store_snapshot(&a).unwrap();
+        let id = storage.snapshots().store(&a).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         let mut corrupt = originals[0].1.clone();
         corrupt[25] ^= 1;
         fs::write(&originals[0].0, &corrupt).unwrap();
         let opened = Storage::open(directory.path()).unwrap();
-        assert!(opened.load_snapshot_image(id).is_err());
+        assert!(opened.snapshots().load_image(id).is_err());
         opened
             .apply_snapshot_day_retention(a.captured_at_utc_ms)
             .unwrap();
@@ -1757,7 +1772,7 @@ pub(crate) mod tests {
         drop(opened);
         fs::write(&originals[0].0, &originals[0].1).unwrap();
         let repaired = Storage::open(directory.path()).unwrap();
-        assert_eq!(repaired.load_snapshot_image(id).unwrap().webp, a.webp);
+        assert_eq!(repaired.snapshots().load_image(id).unwrap().webp, a.webp);
     }
 
     #[test]
@@ -1766,8 +1781,8 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         // The earlier day is damaged, so migration stops before the later one.
@@ -1775,12 +1790,12 @@ pub(crate) mod tests {
         corrupt[25] ^= 1;
         fs::write(&originals[0].0, &corrupt).unwrap();
         let opened = Storage::open(directory.path()).unwrap();
-        assert_eq!(opened.load_snapshot_image(second).unwrap().webp, b.webp);
-        assert!(opened.delete_snapshot(second).unwrap());
-        assert!(opened.load_snapshot_image(second).is_err());
+        assert_eq!(opened.snapshots().load_image(second).unwrap().webp, b.webp);
+        assert!(opened.snapshots().delete(second).unwrap());
+        assert!(opened.snapshots().load_image(second).is_err());
         assert!(!originals[1].0.exists());
         assert_eq!(fs::read(&originals[0].0).unwrap(), corrupt);
-        assert!(opened.load_snapshot_image(first).is_err());
+        assert!(opened.snapshots().load_image(first).is_err());
     }
 
     #[test]
@@ -1789,18 +1804,18 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         let mut corrupt = originals[0].1.clone();
         corrupt[25] ^= 1;
         fs::write(&originals[0].0, &corrupt).unwrap();
         let opened = Storage::open(directory.path()).unwrap();
-        let deletion = opened.delete_snapshots(&[second]).unwrap();
+        let deletion = opened.snapshots().delete_many(&[second]).unwrap();
         assert_eq!(deletion.deleted, 1);
         assert_eq!(deletion.cleanup_pending, None);
-        assert!(opened.load_snapshot_image(second).is_err());
+        assert!(opened.snapshots().load_image(second).is_err());
         assert!(!originals[1].0.exists());
     }
 
@@ -1810,8 +1825,8 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        storage.store_snapshot(&a).unwrap();
-        storage.store_snapshot(&b).unwrap();
+        storage.snapshots().store(&a).unwrap();
+        storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         let mut corrupt = originals[0].1.clone();
@@ -1821,9 +1836,9 @@ pub(crate) mod tests {
         assert!(opened.snapshot_container_files().unwrap().is_empty());
         assert!(opened.snapshot_live_bytes().unwrap() > 0);
         let now = b.captured_at_utc_ms + 3 * 86_400_000;
-        let mut policy = opened.snapshot_policy().unwrap();
+        let mut policy = opened.snapshots().policy().unwrap();
         policy.retention_days = Some(1);
-        opened.set_snapshot_policy(policy, now).unwrap();
+        opened.snapshots().set_policy(policy, now).unwrap();
         let outcome = opened.apply_snapshot_day_retention(now).unwrap();
         assert_eq!(outcome.snapshot_items, 2);
         assert!(originals.iter().all(|(path, _)| !path.exists()));
@@ -1853,7 +1868,7 @@ pub(crate) mod tests {
         fs::write(&damaged, bytes).unwrap();
         let resumed = Storage::open(directory.path()).unwrap();
         assert_eq!(resumed.snapshot_container_files().unwrap().len(), 2);
-        assert_eq!(resumed.load_snapshot_image(second).unwrap().webp, a.webp);
+        assert_eq!(resumed.snapshots().load_image(second).unwrap().webp, a.webp);
     }
 
     #[test]
@@ -1862,8 +1877,8 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         FAILURE.with(|f| f.set(Some("after_migration_day")));
@@ -1873,8 +1888,8 @@ pub(crate) mod tests {
         opened
             .relocate(moved.path(), |_| Ok(()), |_, _, _| {})
             .unwrap();
-        assert_eq!(opened.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(opened.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(opened.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(opened.snapshots().load_image(second).unwrap().webp, b.webp);
         assert_eq!(opened.snapshot_container_files().unwrap().len(), 2);
         assert!(originals.iter().all(|(path, _)| !path.exists()));
     }
@@ -1885,8 +1900,8 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         make_legacy(&storage);
         drop(storage);
         FAILURE.with(|f| f.set(Some("after_migration_day")));
@@ -1894,7 +1909,7 @@ pub(crate) mod tests {
         let containers = opened.snapshot_container_files().unwrap();
         assert_eq!(containers.len(), 1);
         let damaged = opened.snapshot_directory().join(&containers[0]);
-        opened.checkpoint().unwrap();
+        opened.maintenance().checkpoint().unwrap();
         drop(opened);
         let mut bytes = fs::read(&damaged).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
@@ -1904,8 +1919,14 @@ pub(crate) mod tests {
             Storage::recover_to_new_directory(directory.path(), &parent.path().join("recovered"))
                 .unwrap();
         assert_eq!(report.unavailable_images, 0);
-        assert_eq!(recovered.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(recovered.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(
+            recovered.snapshots().load_image(first).unwrap().webp,
+            a.webp
+        );
+        assert_eq!(
+            recovered.snapshots().load_image(second).unwrap().webp,
+            b.webp
+        );
     }
 
     #[test]
@@ -1933,7 +1954,8 @@ pub(crate) mod tests {
         let backup_dir = tempfile::tempdir().unwrap();
         let backup = backup_dir.path().join("snapshot.zip");
         source
-            .export_backup(
+            .backup()
+            .export(
                 &backup,
                 BackupOptions {
                     include_snapshots: true,
@@ -1944,9 +1966,9 @@ pub(crate) mod tests {
         let target_dir = tempfile::tempdir().unwrap();
         let target = Storage::open(target_dir.path()).unwrap();
         let prepared = Storage::prepare_restore(&backup, None, target_dir.path()).unwrap();
-        target.replace_from_backup(prepared, true).unwrap();
-        assert_eq!(target.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(target.load_snapshot_image(second).unwrap().webp, a.webp);
+        target.backup().replace(prepared, true).unwrap();
+        assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(target.snapshots().load_image(second).unwrap().webp, a.webp);
     }
 
     #[test]
@@ -1960,7 +1982,8 @@ pub(crate) mod tests {
         let backup_dir = tempfile::tempdir().unwrap();
         let backup = backup_dir.path().join("snapshot.zip");
         source
-            .export_backup(
+            .backup()
+            .export(
                 &backup,
                 BackupOptions {
                     include_snapshots: true,
@@ -1989,16 +2012,17 @@ pub(crate) mod tests {
         let target_dir = tempfile::tempdir().unwrap();
         let target = Storage::open(target_dir.path()).unwrap();
         target
-            .store_snapshot(&request(a.slot_started_utc_ms - 1000, 3))
+            .snapshots()
+            .store(&request(a.slot_started_utc_ms - 1000, 3))
             .unwrap();
         let old = files(&target);
         let prepared =
             Storage::prepare_restore(&backup, Some("test password"), target_dir.path()).unwrap();
-        target.replace_from_backup(prepared, true).unwrap();
+        target.backup().replace(prepared, true).unwrap();
         assert!(old.iter().all(|p| !p.exists()));
         assert_eq!(files(&target).len(), 2);
-        assert_eq!(target.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(target.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(target.snapshots().load_image(second).unwrap().webp, b.webp);
         assert_eq!(
             target
                 .connection
@@ -2012,7 +2036,8 @@ pub(crate) mod tests {
         );
         let without = backup_dir.path().join("without.zip");
         source
-            .export_backup(
+            .backup()
+            .export(
                 &without,
                 BackupOptions {
                     include_snapshots: false,
@@ -2021,9 +2046,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         let prepared = Storage::prepare_restore(&without, None, target_dir.path()).unwrap();
-        target.replace_from_backup(prepared, true).unwrap();
+        target.backup().replace(prepared, true).unwrap();
         assert!(files(&target).is_empty());
-        assert!(target.load_snapshot_image(first).is_err());
+        assert!(target.snapshots().load_image(first).is_err());
     }
 
     #[test]
@@ -2032,9 +2057,9 @@ pub(crate) mod tests {
         let mut storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
-        storage.checkpoint().unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let originals = files(&storage)
             .into_iter()
             .map(|p| {
@@ -2047,8 +2072,14 @@ pub(crate) mod tests {
             Storage::recover_to_new_directory(directory.path(), recovered_dir.path()).unwrap();
         assert_eq!(report.unavailable_images, 0);
         assert_eq!(files(&recovered).len(), 2);
-        assert_eq!(recovered.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(recovered.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(
+            recovered.snapshots().load_image(first).unwrap().webp,
+            a.webp
+        );
+        assert_eq!(
+            recovered.snapshots().load_image(second).unwrap().webp,
+            b.webp
+        );
         for (path, bytes) in originals {
             assert_eq!(fs::read(path).unwrap(), bytes);
         }
@@ -2057,7 +2088,7 @@ pub(crate) mod tests {
             .relocate(moved.path(), |_| Ok(()), |_, _, _| {})
             .unwrap();
         assert_eq!(files(&storage).len(), 2);
-        assert_eq!(storage.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(storage.snapshots().load_image(second).unwrap().webp, b.webp);
         assert!(fs::read_dir(directory.path().join("snapshots")).is_err());
     }
 
@@ -2067,8 +2098,8 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
         FAILURE.with(|f| f.set(Some("after_migration_dates")));
@@ -2097,8 +2128,14 @@ pub(crate) mod tests {
         );
         drop(db);
         let recovered = Storage::open(directory.path()).unwrap();
-        assert_eq!(recovered.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(recovered.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(
+            recovered.snapshots().load_image(first).unwrap().webp,
+            a.webp
+        );
+        assert_eq!(
+            recovered.snapshots().load_image(second).unwrap().webp,
+            b.webp
+        );
     }
 
     #[test]
@@ -2107,8 +2144,8 @@ pub(crate) mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 1000, 20);
-        let first = storage.store_snapshot(&a).unwrap();
-        let second = storage.store_snapshot(&b).unwrap();
+        let first = storage.snapshots().store(&a).unwrap();
+        let second = storage.snapshots().store(&b).unwrap();
         let blob = storage
             .connection
             .query_row(
@@ -2122,9 +2159,9 @@ pub(crate) mod tests {
         let mut content = fs::read(&path).unwrap();
         content[(r.offset + 25) as usize] ^= 1;
         fs::write(path, content).unwrap();
-        assert!(storage.load_snapshot_image(first).is_err());
+        assert!(storage.snapshots().load_image(first).is_err());
         assert!(storage.verify_snapshot_containers().is_err());
-        assert_eq!(storage.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(storage.snapshots().load_image(second).unwrap().webp, b.webp);
     }
 
     #[test]
@@ -2133,8 +2170,8 @@ pub(crate) mod tests {
         let source = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
-        let first = source.store_snapshot(&a).unwrap();
-        let second = source.store_snapshot(&b).unwrap();
+        let first = source.snapshots().store(&a).unwrap();
+        let second = source.snapshots().store(&b).unwrap();
         let blobs = [first, second].map(|id| {
             source
                 .connection
@@ -2196,13 +2233,13 @@ pub(crate) mod tests {
         let target_directory = tempfile::tempdir().unwrap();
         let target = Storage::open(target_directory.path()).unwrap();
         let prepared = Storage::prepare_restore(&backup, None, target_directory.path()).unwrap();
-        target.replace_from_backup(prepared, false).unwrap();
+        target.backup().replace(prepared, false).unwrap();
         assert_eq!(
             target.schema_version().unwrap(),
             crate::LATEST_SCHEMA_VERSION
         );
         assert_eq!(files(&target).len(), 2);
-        assert_eq!(target.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(target.load_snapshot_image(second).unwrap().webp, b.webp);
+        assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(target.snapshots().load_image(second).unwrap().webp, b.webp);
     }
 }

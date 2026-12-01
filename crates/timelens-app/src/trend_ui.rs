@@ -240,7 +240,11 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
 fn read(storage: &Storage, scope: AppsScope, now: i64) -> anyhow::Result<Read> {
     let stretch = match scope {
         AppsScope::All => {
-            let first = storage.earliest_activity_utc_ms()?.unwrap_or(now).min(now);
+            let first = storage
+                .timeline()
+                .earliest_activity_utc_ms()?
+                .unwrap_or(now)
+                .min(now);
             let end = now.max(first + 1);
             Stretch {
                 start: first,
@@ -259,18 +263,23 @@ fn read(storage: &Storage, scope: AppsScope, now: i64) -> anyhow::Result<Read> {
             until: now,
         },
     };
-    let spans = storage.focused_spans(stretch.start, stretch.until)?;
+    let spans = storage
+        .categories()
+        .focused_spans(stretch.start, stretch.until)?;
     let previous = previous(scope, stretch)
         .map(|(start, end)| {
             storage
+                .categories()
                 .focused_spans(start, end)
                 .map(|spans| ((start, end), total(&spans)))
         })
         .transpose()?;
     Ok(Read {
         stretch,
-        chosen: storage.application_categories(spans.keys().map(String::as_str))?,
-        categories: storage.categories()?,
+        chosen: storage
+            .categories()
+            .of_applications(spans.keys().map(String::as_str))?,
+        categories: storage.categories().list()?,
         spans,
         previous,
     })

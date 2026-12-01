@@ -65,10 +65,10 @@ fn install_retention_callback(
             thread::spawn(move || {
                 let result = snapshot::run_heavy_task(|| -> Result<String> {
                     let storage = lock_storage(&storage)?;
-                    let mut policy = storage.retention_policy()?;
+                    let mut policy = storage.maintenance().retention_policy()?;
                     policy.max_bytes = u64::try_from(mib)? * 1024 * 1024;
-                    storage.set_retention_policy(policy)?;
-                    let report = storage.apply_retention(unix_time_ms())?;
+                    storage.maintenance().set_retention_policy(policy)?;
+                    let report = storage.maintenance().apply_retention(unix_time_ms())?;
                     Ok(if report.activity_items + report.input_items == 0 {
                         tr!("空间上限已改为 {}", format_bytes(policy.max_bytes))
                     } else {
@@ -98,10 +98,10 @@ fn install_retention_callback(
         thread::spawn(move || {
             let result = snapshot::run_heavy_task(|| -> Result<String> {
                 let storage = lock_storage(&storage)?;
-                let mut policy = storage.retention_policy()?;
+                let mut policy = storage.maintenance().retention_policy()?;
                 policy.days = (days > 0).then_some(days as u32);
-                storage.set_retention_policy(policy)?;
-                let report = storage.apply_retention(unix_time_ms())?;
+                storage.maintenance().set_retention_policy(policy)?;
+                let report = storage.maintenance().apply_retention(unix_time_ms())?;
                 Ok(tr!(
                     "保留策略已更新；清理快照 {} 项、活动 {} 项、输入 {} 项",
                     report.snapshot_items,
@@ -133,8 +133,12 @@ fn install_cleanup_callback(
         let sender = sender.clone();
         thread::spawn(move || {
             let result = snapshot::run_heavy_task(|| {
-                lock_storage(&storage)
-                    .and_then(|storage| storage.apply_retention(unix_time_ms()).map_err(Into::into))
+                lock_storage(&storage).and_then(|storage| {
+                    storage
+                        .maintenance()
+                        .apply_retention(unix_time_ms())
+                        .map_err(Into::into)
+                })
             });
             busy.store(false, Ordering::Release);
             let message = match result {
@@ -175,7 +179,9 @@ fn install_clear_callback(
         thread::spawn(move || {
             let result = snapshot::run_heavy_task(|| -> Result<String> {
                 let storage = lock_storage(&storage)?;
-                let report = storage.clear_all_coordinated(Duration::from_secs(12))?;
+                let report = storage
+                    .maintenance()
+                    .clear_all_coordinated(Duration::from_secs(12))?;
                 data_ui::dataset_changed();
                 storage.record_component_health("core", PROTOCOL_VERSION, None)?;
                 Ok(trn!(

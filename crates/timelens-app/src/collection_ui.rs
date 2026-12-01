@@ -91,7 +91,8 @@ fn origin(identity: &str) -> String {
 fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
     let g = w.global::<CollectionState>();
     let apps = s
-        .known_applications()?
+        .applications()
+        .known()?
         .into_iter()
         .map(|(identity, name)| {
             let name = crate::app_icon::display_name(&identity, &name);
@@ -116,7 +117,7 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
             .cmp(&b.1.to_lowercase())
             .then_with(|| a.0.cmp(&b.0))
     });
-    d.links = s.merge_links()?;
+    d.links = s.applications().merge_links()?;
     g.set_apps(strings(d.apps.iter().map(|(_, name)| name.clone())));
     g.set_links(strings(d.links.iter().map(|(a, b)| {
         let name = |id: &str| {
@@ -127,7 +128,7 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
         };
         format!("{} ↔ {}", name(a), name(b))
     })));
-    let p = s.collection_policy()?;
+    let p = s.collection().policy()?;
     g.set_paused(p.paused);
     let names = |ids: &std::collections::BTreeSet<String>| {
         d.apps
@@ -142,7 +143,7 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
             "活动名单：{}\n输入名单：{}\n快照名单：{}",
             names(&p.activity),
             names(&p.input),
-            names(&s.snapshot_exclusions()?.into_iter().collect())
+            names(&s.snapshots().exclusions()?.into_iter().collect())
         )
         .into(),
     );
@@ -152,9 +153,9 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
 /// has it, as the collector leaves out what any of them is excluded from.
 fn select(w: &AppWindow, d: &mut Data, s: &Storage, index: i32) -> Result<()> {
     let (id, name) = d.apps.get(index as usize).context(tr!("请选择应用"))?;
-    let p = s.collection_policy()?;
-    let shots = s.snapshot_exclusions()?;
-    let members = s.merged_members(id)?;
+    let p = s.collection().policy()?;
+    let shots = s.snapshots().exclusions()?;
+    let members = s.applications().merged_members(id)?;
     let any = |has: &dyn Fn(&String) -> bool| members.iter().any(has);
     d.shown = (
         any(&|m| p.activity.contains(m)),
@@ -167,7 +168,7 @@ fn select(w: &AppWindow, d: &mut Data, s: &Storage, index: i32) -> Result<()> {
     g.set_activity(d.shown.0);
     g.set_input(d.shown.1);
     g.set_snapshots(d.shown.2);
-    let windows = s.application_deletion_impact(id)?;
+    let windows = s.applications().deletion_impact(id)?;
     g.set_impact(trn!(windows, "将删除「{}」的 {} 个窗口实例。", name, windows).into());
     let identity = id.clone();
     show_category(w, d, s, &identity)?;
@@ -190,8 +191,8 @@ fn category_choice(index: i32, categories: &[i64]) -> Option<CategoryChoice> {
 }
 /// Offer the categories for the application chosen, with how its own was chosen.
 fn show_category(w: &AppWindow, d: &mut Data, s: &Storage, identity: &str) -> Result<()> {
-    let categories = s.categories()?;
-    let decided = s.application_category(identity)?;
+    let categories = s.categories().list()?;
+    let decided = s.categories().of_application(identity)?;
     let named = |id: Option<i64>| {
         categories
             .iter()
@@ -240,8 +241,8 @@ fn merge_preview(d: &Data, s: &Storage, first: i32, second: i32) -> Result<Strin
         .apps
         .get(second as usize)
         .context(tr!("请选择另一个应用"))?;
-    let p = s.collection_policy()?;
-    let shots = s.snapshot_exclusions()?;
+    let p = s.collection().policy()?;
+    let shots = s.snapshots().exclusions()?;
     let rule = |label: &str, has: &dyn Fn(&str) -> bool| match (has(a), has(b)) {
         (false, false) => format!("{label} ✗"),
         (true, true) => format!("{label} ✓"),
@@ -393,7 +394,7 @@ pub fn install(
                         .context(tr!("请选择应用"))?;
                     let saved = category_choice(index, &d.categories)
                         .context(tr!("这个分类已不存在"))
-                        .and_then(|choice| Ok(s.set_application_category(&id, choice)?));
+                        .and_then(|choice| Ok(s.categories().set_for_application(&id, choice)?));
                     if saved.is_ok() {
                         crate::trend_ui::invalidate();
                     }
@@ -484,14 +485,14 @@ pub fn install(
                     let s = lock(&storage)?;
                     match action {
                         0 => {
-                            let mut p = s.collection_policy()?;
+                            let mut p = s.collection().policy()?;
                             p.paused = flags.0;
-                            s.set_collection_policy(p)?;
+                            s.collection().set_policy(p)?;
                         }
                         2 => {
                             let id = id.context(tr!("请选择应用"))?;
-                            let mut p = s.collection_policy()?;
-                            let members = s.merged_members(&id)?;
+                            let mut p = s.collection().policy()?;
+                            let members = s.applications().merged_members(&id)?;
                             for (list, on, was) in [
                                 (&mut p.activity, flags.1, shown.0),
                                 (&mut p.input, flags.2, shown.1),
@@ -508,20 +509,20 @@ pub fn install(
                             }
                             if let Some(excluded) = rule_change(flags.3, shown.2) {
                                 for member in &members {
-                                    s.set_snapshot_excluded(
+                                    s.snapshots().set_excluded(
                                         member,
                                         excluded,
                                         crate::unix_time_ms(),
                                     )?;
                                 }
                             }
-                            s.set_collection_policy(p)?;
+                            s.collection().set_policy(p)?;
                         }
                         3 => {
                             if !merge_confirmed {
                                 return Err(anyhow!(tr!("请确认三份规则各自取并集")));
                             }
-                            s.set_application_merge(
+                            s.applications().set_merge(
                                 &id.context(tr!("请选择应用"))?,
                                 &other.context(tr!("请选择另一个应用"))?,
                                 true,
@@ -530,12 +531,12 @@ pub fn install(
                         }
                         4 => {
                             let (a, b) = link.context(tr!("请选择合并关联"))?;
-                            s.set_application_merge(&a, &b, false)?;
+                            s.applications().set_merge(&a, &b, false)?;
                             crate::history::invalidate();
                         }
                         6 => {
                             let (start, end) = stretch.context(tr!("请选择要删除的时段"))?;
-                            if s.delete_application_activity_between(
+                            if s.applications().delete_activity_between(
                                 &id.context(tr!("请选择应用"))?,
                                 start,
                                 end,
@@ -551,7 +552,8 @@ pub fn install(
                             if !confirmed {
                                 return Err(anyhow!(tr!("请确认删除影响")));
                             }
-                            s.delete_application_history(&id.context(tr!("请选择应用"))?)?;
+                            s.applications()
+                                .delete_history(&id.context(tr!("请选择应用"))?)?;
                             crate::data_ui::dataset_changed();
                         }
                         _ => return Err(anyhow!(tr!("未知操作"))),
@@ -719,15 +721,16 @@ thread_local! {
 
 fn read_statistics(s: &Storage, ask: &StatisticsAsk) -> Result<Statistics> {
     let (first, last) = &ask.dates;
-    let [_, left, middle, right] = s.input_totals_between(first, last)?;
+    let [_, left, middle, right] = s.input().totals_between(first, last)?;
     let now = crate::unix_time_ms();
     let keys = KeyTotals {
         keys: s
-            .physical_key_frequencies_between(first, last)?
+            .input()
+            .key_frequencies_between(first, last)?
             .into_iter()
             .collect(),
         mouse: [left, middle, right],
-        stored_minutes: s.stored_input_minutes_near(now)?,
+        stored_minutes: s.input().stored_minutes_near(now)?,
         refreshed: std::time::Instant::now(),
     };
     // All records start with the first one, not at the query's lower bound.
@@ -735,23 +738,27 @@ fn read_statistics(s: &Storage, ask: &StatisticsAsk) -> Result<Statistics> {
         Some(range) => range,
         None => {
             // System states may start before the first application window.
-            let first = [s.earliest_activity_utc_ms()?, s.earliest_system_utc_ms()?]
-                .into_iter()
-                .flatten()
-                .min();
+            let first = [
+                s.timeline().earliest_activity_utc_ms()?,
+                s.timeline().earliest_system_utc_ms()?,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             (first.unwrap_or(now), now)
         }
     };
     Ok(Statistics {
         keys,
-        totals: s.permanent_input_totals()?,
+        totals: s.input().permanent_totals()?,
         length: end.saturating_sub(start).max(1) as f64,
         system: s
+            .timeline()
             .system_totals(start, end)?
             .into_iter()
             .filter(|(_, ms)| *ms > 0)
             .collect(),
-        marks: s.system_marks(start, end)?,
+        marks: s.timeline().system_marks(start, end)?,
     })
 }
 

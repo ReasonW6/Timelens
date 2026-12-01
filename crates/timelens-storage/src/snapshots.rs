@@ -1,26 +1,15 @@
 use std::{
-    ffi::c_void,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
 };
 
 use rusqlite::{OptionalExtension, params};
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE, BCRYPT_KEY_HANDLE,
-    BCRYPT_SHA256_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCloseAlgorithmProvider,
-    BCryptDecrypt, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey,
-    BCryptHash, BCryptOpenAlgorithmProvider, BCryptSetProperty,
-};
 
-use super::{Result, Storage, StorageError, to_sql_u64};
+use super::crypto::sha256;
+use super::{Result, Snapshots, Storage, StorageError, row_u64, to_sql_u64};
 
 const SNAPSHOT_DIRECTORY: &str = "snapshots";
-const SNAPSHOT_MAGIC: &[u8; 8] = b"TLSNAP\0\x01";
-const SNAPSHOT_NONCE_BYTES: usize = 12;
-const SNAPSHOT_TAG_BYTES: usize = 16;
 const VALID_INTERVALS: &[u32] = &[1, 3, 5, 10, 15, 30, 60];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,14 +175,6 @@ pub struct SnapshotImage {
     pub webp: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CoverageGap {
-    pub data_class: String,
-    pub started_utc_ms: i64,
-    pub ended_utc_ms: i64,
-    pub reason: String,
-}
-
 /// The outcome of deleting several snapshot images at once.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotDeletion {
@@ -210,327 +191,6 @@ pub(crate) struct SnapshotRetentionOutcome {
 }
 
 impl Storage {
-    pub fn snapshot_policy(&self) -> Result<SnapshotPolicy> {
-        self.connection
-            .query_row(
-                "SELECT enabled, interval_minutes, capture_all_displays,
-                        cycle_started_utc_ms, retention_days, max_snapshot_bytes
-                 FROM snapshot_policy WHERE singleton_id = 1",
-                [],
-                |row| {
-                    Ok(SnapshotPolicy {
-                        enabled: row.get::<_, i64>(0)? != 0,
-                        interval_minutes: row.get::<_, u32>(1)?,
-                        capture_all_displays: row.get::<_, i64>(2)? != 0,
-                        cycle_started_utc_ms: row.get(3)?,
-                        retention_days: row.get(4)?,
-                        max_bytes: row_u64(row, 5)?,
-                    })
-                },
-            )
-            .map_err(Into::into)
-    }
-
-    pub fn set_snapshot_policy(&self, mut policy: SnapshotPolicy, now_utc_ms: i64) -> Result<()> {
-        validate_policy(policy)?;
-        let current = self.snapshot_policy()?;
-        if policy.enabled != current.enabled
-            || policy.interval_minutes != current.interval_minutes
-            || policy.capture_all_displays != current.capture_all_displays
-        {
-            policy.cycle_started_utc_ms = now_utc_ms;
-        } else {
-            policy.cycle_started_utc_ms = current.cycle_started_utc_ms;
-        }
-        self.connection.execute(
-            "UPDATE snapshot_policy SET
-                enabled = ?1,
-                interval_minutes = ?2,
-                capture_all_displays = ?3,
-                cycle_started_utc_ms = ?4,
-                retention_days = ?5,
-                max_snapshot_bytes = ?6
-             WHERE singleton_id = 1",
-            params![
-                i64::from(policy.enabled),
-                policy.interval_minutes,
-                i64::from(policy.capture_all_displays),
-                policy.cycle_started_utc_ms,
-                policy.retention_days,
-                to_sql_u64(policy.max_bytes, "snapshot retention bytes")?,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn snapshot_exclusions(&self) -> Result<Vec<String>> {
-        let mut statement = self.connection.prepare(
-            "SELECT application_identity FROM snapshot_exclusions
-             ORDER BY application_identity",
-        )?;
-        statement
-            .query_map([], |row| row.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
-    pub fn set_snapshot_excluded(
-        &self,
-        application_identity: &str,
-        excluded: bool,
-        now_utc_ms: i64,
-    ) -> Result<()> {
-        if application_identity.is_empty() || application_identity.len() > 4096 {
-            return Err(StorageError::Integrity(
-                "snapshot exclusion identity is outside supported bounds".to_owned(),
-            ));
-        }
-        if excluded {
-            self.connection.execute(
-                "INSERT INTO snapshot_exclusions (application_identity, added_utc_ms)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(application_identity) DO NOTHING",
-                params![application_identity, now_utc_ms],
-            )?;
-        } else {
-            self.connection.execute(
-                "DELETE FROM snapshot_exclusions WHERE application_identity = ?1",
-                params![application_identity],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn record_snapshot_missing(
-        &self,
-        slot_started_utc_ms: i64,
-        display: &SnapshotDisplay,
-        trigger: SnapshotTrigger,
-        reason: SnapshotMissingReason,
-    ) -> Result<Option<i64>> {
-        validate_slot(slot_started_utc_ms, display, trigger)?;
-        let inserted = self.connection.execute(
-            "INSERT INTO snapshot_slots (
-                slot_started_utc_ms, captured_at_utc_ms, display_key,
-                display_x, display_y, display_width, display_height,
-                orientation_degrees, pixel_width, pixel_height, blob_id,
-                trigger, capture_method, result, missing_reason,
-                timeline_started_utc_ms, timeline_ended_utc_ms
-             ) VALUES (
-                ?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, NULL,
-                ?8, 'none', 'missing', ?9, ?1, ?10
-             )
-             ON CONFLICT(slot_started_utc_ms, display_key, trigger) DO NOTHING",
-            params![
-                slot_started_utc_ms,
-                display.key,
-                display.x,
-                display.y,
-                display.width,
-                display.height,
-                display.orientation_degrees,
-                trigger.as_str(),
-                reason.as_str(),
-                slot_started_utc_ms.saturating_add(1),
-            ],
-        )?;
-        Ok((inserted == 1).then(|| self.connection.last_insert_rowid()))
-    }
-
-    pub fn store_snapshot(&self, request: &SnapshotStoreRequest) -> Result<i64> {
-        validate_slot(
-            request.slot_started_utc_ms,
-            &request.display,
-            request.trigger,
-        )?;
-        if request.captured_at_utc_ms < request.slot_started_utc_ms
-            || request.pixel_width == 0
-            || request.pixel_height == 0
-            || request.webp.len() > u32::MAX as usize
-            || !is_webp(&request.webp)
-        {
-            return Err(StorageError::Integrity(
-                "snapshot image request is invalid".to_owned(),
-            ));
-        }
-        if let Some(existing) = self.existing_slot_id(
-            request.slot_started_utc_ms,
-            &request.display.key,
-            request.trigger,
-        )? {
-            return Ok(existing);
-        }
-
-        let content_sha256 =
-            snapshot_pixel_hash(&request.webp, request.pixel_width, request.pixel_height)?;
-        self.append_snapshot(request, &content_sha256)
-    }
-
-    /// Snapshots saved and stretches without one in `start..end`.
-    pub fn count_snapshot_slots(&self, start: i64, end: i64) -> Result<(u64, u64)> {
-        Ok(self.connection.query_row(
-            "SELECT COALESCE(SUM(result = 'success'), 0), COALESCE(SUM(result != 'success'), 0)
-             FROM snapshot_slots WHERE slot_started_utc_ms >= ?1 AND slot_started_utc_ms < ?2",
-            params![start, end],
-            |row| Ok((row_u64(row, 0)?, row_u64(row, 1)?)),
-        )?)
-    }
-
-    pub fn list_snapshot_slots(
-        &self,
-        range_started_utc_ms: i64,
-        range_ended_utc_ms: i64,
-        limit: usize,
-    ) -> Result<Vec<SnapshotSlot>> {
-        if range_ended_utc_ms <= range_started_utc_ms || limit == 0 || limit > 10_000 {
-            return Err(StorageError::Integrity(
-                "snapshot list range or limit is invalid".to_owned(),
-            ));
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT slots.slot_id, slots.slot_started_utc_ms, slots.captured_at_utc_ms,
-                    slots.display_key, slots.display_x, slots.display_y,
-                    slots.display_width, slots.display_height, slots.orientation_degrees,
-                    slots.pixel_width, slots.pixel_height, slots.trigger,
-                    slots.result, slots.missing_reason,
-                    COALESCE(blobs.plaintext_bytes, 0)
-             FROM snapshot_slots AS slots
-             LEFT JOIN snapshot_blobs AS blobs ON blobs.blob_id = slots.blob_id
-             WHERE slots.slot_started_utc_ms >= ?1
-               AND slots.slot_started_utc_ms < ?2
-             ORDER BY slots.slot_started_utc_ms DESC, slots.display_key
-             LIMIT ?3",
-        )?;
-        statement
-            .query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, limit as i64],
-                snapshot_slot_from_row,
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
-    pub fn load_snapshot_image(&self, slot_id: i64) -> Result<SnapshotImage> {
-        let (slot, blob_id, expected_hash, expected_bytes) = self.connection.query_row(
-            "SELECT slots.slot_id, slots.slot_started_utc_ms, slots.captured_at_utc_ms,
-                    slots.display_key, slots.display_x, slots.display_y,
-                    slots.display_width, slots.display_height, slots.orientation_degrees,
-                    slots.pixel_width, slots.pixel_height, slots.trigger,
-                    slots.result, slots.missing_reason, blobs.plaintext_bytes,
-                    blobs.blob_id, blobs.content_sha256, blobs.plaintext_bytes
-             FROM snapshot_slots AS slots
-             JOIN snapshot_blobs AS blobs ON blobs.blob_id = slots.blob_id
-             WHERE slots.slot_id = ?1 AND slots.result = 'success'",
-            params![slot_id],
-            |row| {
-                Ok((
-                    snapshot_slot_from_row(row)?,
-                    row.get::<_, i64>(15)?,
-                    row.get::<_, Vec<u8>>(16)?,
-                    row_u64(row, 17)?,
-                ))
-            },
-        )?;
-        if expected_hash.len() != 32 {
-            return Err(StorageError::Integrity(
-                "snapshot hash has an invalid length".to_owned(),
-            ));
-        }
-        let mut hash = [0_u8; 32];
-        hash.copy_from_slice(&expected_hash);
-        let webp = self.read_snapshot_payload(blob_id, Some(slot_id))?;
-        if webp.len() as u64 != expected_bytes
-            || snapshot_pixel_hash(&webp, slot.pixel_width, slot.pixel_height)? != hash
-        {
-            return Err(StorageError::Integrity(
-                "snapshot image failed integrity verification".to_owned(),
-            ));
-        }
-        Ok(SnapshotImage { slot, webp })
-    }
-
-    pub fn delete_snapshot(&self, slot_id: i64) -> Result<bool> {
-        self.delete_snapshot_from_container(slot_id, SnapshotMissingReason::UserDeleted)
-            .map(|outcome| outcome.is_some())
-    }
-
-    pub fn delete_snapshots(&self, slot_ids: &[i64]) -> Result<SnapshotDeletion> {
-        self.delete_snapshots_from_containers(slot_ids, SnapshotMissingReason::UserDeleted)
-    }
-
-    /// How much of the range was observed, and every interval with missing data.
-    pub fn data_coverage(&self, start: i64, end: i64) -> Result<(u64, Vec<CoverageGap>)> {
-        let mut observed = self.connection.prepare("SELECT first_observed_utc_ms,last_observed_utc_ms FROM collector_runs WHERE first_observed_utc_ms<?2 AND last_observed_utc_ms>?1")?;
-        let mut intervals = observed
-            .query_map(params![start, end], |r| {
-                Ok((r.get::<_, i64>(0)?.max(start), r.get::<_, i64>(1)?.min(end)))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        intervals.sort_unstable();
-        let mut union = Vec::<(i64, i64)>::new();
-        for (s, e) in intervals {
-            if let Some(last) = union.last_mut()
-                && s <= last.1
-            {
-                last.1 = last.1.max(e);
-            } else {
-                union.push((s, e));
-            }
-        }
-        let mut missing = vec![];
-        let mut cursor = start;
-        for (s, e) in &union {
-            if *s > cursor {
-                missing.push(CoverageGap {
-                    started_utc_ms: cursor,
-                    ended_utc_ms: *s,
-                    data_class: "activity".into(),
-                    reason: "unobserved".into(),
-                });
-            }
-            cursor = cursor.max(*e);
-        }
-        if cursor < end {
-            missing.push(CoverageGap {
-                started_utc_ms: cursor,
-                ended_utc_ms: end,
-                data_class: "activity".into(),
-                reason: "unobserved".into(),
-            });
-        }
-        let mut gaps = self.connection.prepare("SELECT data_class,started_utc_ms,ended_utc_ms,reason FROM data_availability WHERE started_utc_ms<?2 AND ended_utc_ms>?1")?;
-        for row in gaps.query_map(params![start, end], |r| {
-            Ok(CoverageGap {
-                data_class: r.get(0)?,
-                started_utc_ms: r.get::<_, i64>(1)?.max(start),
-                ended_utc_ms: r.get::<_, i64>(2)?.min(end),
-                reason: r.get(3)?,
-            })
-        })? {
-            missing.push(row?);
-        }
-        let mut system=self.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE kind IN ('global_pause','privacy_exclusion','session_disconnected','secure_desktop','clock_discontinuity') AND started_utc_ms<?2 AND ended_utc_ms>?1")?;
-        for row in system.query_map(params![start, end], |r| {
-            Ok(CoverageGap {
-                data_class: "activity".into(),
-                reason: r.get(0)?,
-                started_utc_ms: r.get::<_, i64>(1)?.max(start),
-                ended_utc_ms: r.get::<_, i64>(2)?.min(end),
-            })
-        })? {
-            missing.push(row?);
-        }
-        let uncovered = missing
-            .iter()
-            .filter(|g| g.data_class == "activity")
-            .map(|g| (g.started_utc_ms, g.ended_utc_ms))
-            .collect::<Vec<_>>();
-        Ok((
-            (end - start) as u64 - super::union_duration_ms(&uncovered).min((end - start) as u64),
-            missing,
-        ))
-    }
-
     pub(crate) fn remove_all_snapshot_files(&self) -> Result<()> {
         let directory = self.snapshot_directory();
         let Ok(entries) = fs::read_dir(&directory) else {
@@ -605,17 +265,6 @@ fn validate_slot(
     Ok(())
 }
 
-pub(crate) fn row_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
-    let value = row.get::<_, i64>(index)?;
-    u64::try_from(value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Integer,
-            Box::new(error),
-        )
-    })
-}
-
 fn snapshot_slot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotSlot> {
     let trigger = row.get::<_, String>(11)?;
     let result = row.get::<_, String>(12)?;
@@ -672,20 +321,6 @@ pub(crate) fn snapshot_pixel_hash(webp: &[u8], width: u32, height: u32) -> Resul
     sha256(pixels.as_raw())
 }
 
-pub(crate) fn random_snapshot_file_name() -> Result<String> {
-    let mut random = [0_u8; 16];
-    let status = unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            random.as_mut_ptr(),
-            random.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    nt_success(status, "snapshot file-name generation")?;
-    Ok(format!("{}.tlsnap", hex::encode(random)))
-}
-
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
@@ -693,191 +328,256 @@ pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
-    let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
-    let status =
-        unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, null(), 0) };
-    nt_success(status, "snapshot SHA-256 provider open")?;
-    let mut output = [0_u8; 32];
-    let status = unsafe {
-        BCryptHash(
-            algorithm,
-            null(),
-            0,
-            bytes.as_ptr(),
-            u32::try_from(bytes.len())
-                .map_err(|_| StorageError::Integrity("snapshot is too large to hash".to_owned()))?,
-            output.as_mut_ptr(),
-            output.len() as u32,
-        )
-    };
-    unsafe {
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-    }
-    nt_success(status, "snapshot SHA-256")?;
-    Ok(output)
-}
-
-pub(crate) fn encrypt_snapshot(key: &[u8], plain: &[u8], hash: &[u8; 32]) -> Result<Vec<u8>> {
-    let mut nonce = [0_u8; SNAPSHOT_NONCE_BYTES];
-    let status = unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            nonce.as_mut_ptr(),
-            nonce.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    nt_success(status, "snapshot nonce generation")?;
-    let mut tag = [0_u8; SNAPSHOT_TAG_BYTES];
-    let cipher = aes_gcm(key, plain, hash, &mut nonce, &mut tag, true)?;
-    let mut output = Vec::with_capacity(
-        SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES + SNAPSHOT_TAG_BYTES + cipher.len(),
-    );
-    output.extend_from_slice(SNAPSHOT_MAGIC);
-    output.extend_from_slice(&nonce);
-    output.extend_from_slice(&tag);
-    output.extend_from_slice(&cipher);
-    Ok(output)
-}
-
-pub(crate) fn decrypt_snapshot(key: &[u8], encrypted: &[u8], hash: &[u8; 32]) -> Result<Vec<u8>> {
-    let header = SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES + SNAPSHOT_TAG_BYTES;
-    if encrypted.len() <= header || &encrypted[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC {
-        return Err(StorageError::Integrity(
-            "snapshot encrypted file header is invalid".to_owned(),
-        ));
-    }
-    let mut nonce = [0_u8; SNAPSHOT_NONCE_BYTES];
-    nonce.copy_from_slice(
-        &encrypted[SNAPSHOT_MAGIC.len()..SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES],
-    );
-    let mut tag = [0_u8; SNAPSHOT_TAG_BYTES];
-    tag.copy_from_slice(&encrypted[SNAPSHOT_MAGIC.len() + SNAPSHOT_NONCE_BYTES..header]);
-    aes_gcm(key, &encrypted[header..], hash, &mut nonce, &mut tag, false)
-}
-
-fn aes_gcm(
-    key_bytes: &[u8],
-    input: &[u8],
-    hash: &[u8; 32],
-    nonce: &mut [u8; SNAPSHOT_NONCE_BYTES],
-    tag: &mut [u8; SNAPSHOT_TAG_BYTES],
-    encrypting: bool,
-) -> Result<Vec<u8>> {
-    if key_bytes.len() != 32 || input.len() > u32::MAX as usize {
-        return Err(StorageError::Integrity(
-            "snapshot encryption input is invalid".to_owned(),
-        ));
-    }
-    let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
-    let status =
-        unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_AES_ALGORITHM, null(), 0) };
-    nt_success(status, "snapshot AES provider open")?;
-    let mode = "ChainingModeGCM\0".encode_utf16().collect::<Vec<_>>();
-    let status = unsafe {
-        BCryptSetProperty(
-            algorithm.cast(),
-            BCRYPT_CHAINING_MODE,
-            mode.as_ptr().cast(),
-            (mode.len() * 2) as u32,
-            0,
-        )
-    };
-    if let Err(error) = nt_success(status, "snapshot AES-GCM mode") {
-        unsafe {
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-        }
-        return Err(error);
-    }
-    let mut key: BCRYPT_KEY_HANDLE = null_mut();
-    let status = unsafe {
-        BCryptGenerateSymmetricKey(
-            algorithm,
-            &mut key,
-            null_mut(),
-            0,
-            key_bytes.as_ptr(),
-            key_bytes.len() as u32,
-            0,
-        )
-    };
-    if let Err(error) = nt_success(status, "snapshot AES key import") {
-        unsafe {
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-        }
-        return Err(error);
-    }
-    let mut aad = Vec::with_capacity(SNAPSHOT_MAGIC.len() + hash.len());
-    aad.extend_from_slice(SNAPSHOT_MAGIC);
-    aad.extend_from_slice(hash);
-    let mut auth = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
-        cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
-        dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-        pbNonce: nonce.as_mut_ptr(),
-        cbNonce: nonce.len() as u32,
-        pbAuthData: aad.as_mut_ptr(),
-        cbAuthData: aad.len() as u32,
-        pbTag: tag.as_mut_ptr(),
-        cbTag: tag.len() as u32,
-        ..Default::default()
-    };
-    let mut output = vec![0_u8; input.len()];
-    let mut output_bytes = 0_u32;
-    let status = if encrypting {
-        unsafe {
-            BCryptEncrypt(
-                key,
-                input.as_ptr(),
-                input.len() as u32,
-                (&mut auth as *mut BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO).cast::<c_void>(),
-                null_mut(),
-                0,
-                output.as_mut_ptr(),
-                output.len() as u32,
-                &mut output_bytes,
-                0,
+impl Snapshots<'_> {
+    pub fn policy(&self) -> Result<SnapshotPolicy> {
+        self.storage
+            .connection
+            .query_row(
+                "SELECT enabled, interval_minutes, capture_all_displays,
+                        cycle_started_utc_ms, retention_days, max_snapshot_bytes
+                 FROM snapshot_policy WHERE singleton_id = 1",
+                [],
+                |row| {
+                    Ok(SnapshotPolicy {
+                        enabled: row.get::<_, i64>(0)? != 0,
+                        interval_minutes: row.get::<_, u32>(1)?,
+                        capture_all_displays: row.get::<_, i64>(2)? != 0,
+                        cycle_started_utc_ms: row.get(3)?,
+                        retention_days: row.get(4)?,
+                        max_bytes: row_u64(row, 5)?,
+                    })
+                },
             )
-        }
-    } else {
-        unsafe {
-            BCryptDecrypt(
-                key,
-                input.as_ptr(),
-                input.len() as u32,
-                (&mut auth as *mut BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO).cast::<c_void>(),
-                null_mut(),
-                0,
-                output.as_mut_ptr(),
-                output.len() as u32,
-                &mut output_bytes,
-                0,
-            )
-        }
-    };
-    unsafe {
-        BCryptDestroyKey(key);
-        BCryptCloseAlgorithmProvider(algorithm, 0);
+            .map_err(Into::into)
     }
-    nt_success(
-        status,
-        if encrypting {
-            "snapshot encryption"
+
+    pub fn set_policy(&self, mut policy: SnapshotPolicy, now_utc_ms: i64) -> Result<()> {
+        validate_policy(policy)?;
+        let current = self.policy()?;
+        if policy.enabled != current.enabled
+            || policy.interval_minutes != current.interval_minutes
+            || policy.capture_all_displays != current.capture_all_displays
+        {
+            policy.cycle_started_utc_ms = now_utc_ms;
         } else {
-            "snapshot decryption"
-        },
-    )?;
-    output.truncate(output_bytes as usize);
-    Ok(output)
-}
-
-fn nt_success(status: i32, operation: &str) -> Result<()> {
-    if status < 0 {
-        Err(StorageError::Integrity(format!(
-            "{operation} failed with NTSTATUS {status:#010x}"
-        )))
-    } else {
+            policy.cycle_started_utc_ms = current.cycle_started_utc_ms;
+        }
+        self.storage.connection.execute(
+            "UPDATE snapshot_policy SET
+                enabled = ?1,
+                interval_minutes = ?2,
+                capture_all_displays = ?3,
+                cycle_started_utc_ms = ?4,
+                retention_days = ?5,
+                max_snapshot_bytes = ?6
+             WHERE singleton_id = 1",
+            params![
+                i64::from(policy.enabled),
+                policy.interval_minutes,
+                i64::from(policy.capture_all_displays),
+                policy.cycle_started_utc_ms,
+                policy.retention_days,
+                to_sql_u64(policy.max_bytes, "snapshot retention bytes")?,
+            ],
+        )?;
         Ok(())
+    }
+
+    pub fn exclusions(&self) -> Result<Vec<String>> {
+        let mut statement = self.storage.connection.prepare(
+            "SELECT application_identity FROM snapshot_exclusions
+             ORDER BY application_identity",
+        )?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn set_excluded(
+        &self,
+        application_identity: &str,
+        excluded: bool,
+        now_utc_ms: i64,
+    ) -> Result<()> {
+        if application_identity.is_empty() || application_identity.len() > 4096 {
+            return Err(StorageError::Integrity(
+                "snapshot exclusion identity is outside supported bounds".to_owned(),
+            ));
+        }
+        if excluded {
+            self.storage.connection.execute(
+                "INSERT INTO snapshot_exclusions (application_identity, added_utc_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(application_identity) DO NOTHING",
+                params![application_identity, now_utc_ms],
+            )?;
+        } else {
+            self.storage.connection.execute(
+                "DELETE FROM snapshot_exclusions WHERE application_identity = ?1",
+                params![application_identity],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn record_missing(
+        &self,
+        slot_started_utc_ms: i64,
+        display: &SnapshotDisplay,
+        trigger: SnapshotTrigger,
+        reason: SnapshotMissingReason,
+    ) -> Result<Option<i64>> {
+        validate_slot(slot_started_utc_ms, display, trigger)?;
+        let inserted = self.storage.connection.execute(
+            "INSERT INTO snapshot_slots (
+                slot_started_utc_ms, captured_at_utc_ms, display_key,
+                display_x, display_y, display_width, display_height,
+                orientation_degrees, pixel_width, pixel_height, blob_id,
+                trigger, capture_method, result, missing_reason,
+                timeline_started_utc_ms, timeline_ended_utc_ms
+             ) VALUES (
+                ?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, NULL,
+                ?8, 'none', 'missing', ?9, ?1, ?10
+             )
+             ON CONFLICT(slot_started_utc_ms, display_key, trigger) DO NOTHING",
+            params![
+                slot_started_utc_ms,
+                display.key,
+                display.x,
+                display.y,
+                display.width,
+                display.height,
+                display.orientation_degrees,
+                trigger.as_str(),
+                reason.as_str(),
+                slot_started_utc_ms.saturating_add(1),
+            ],
+        )?;
+        Ok((inserted == 1).then(|| self.storage.connection.last_insert_rowid()))
+    }
+
+    pub fn store(&self, request: &SnapshotStoreRequest) -> Result<i64> {
+        validate_slot(
+            request.slot_started_utc_ms,
+            &request.display,
+            request.trigger,
+        )?;
+        if request.captured_at_utc_ms < request.slot_started_utc_ms
+            || request.pixel_width == 0
+            || request.pixel_height == 0
+            || request.webp.len() > u32::MAX as usize
+            || !is_webp(&request.webp)
+        {
+            return Err(StorageError::Integrity(
+                "snapshot image request is invalid".to_owned(),
+            ));
+        }
+        if let Some(existing) = self.storage.existing_slot_id(
+            request.slot_started_utc_ms,
+            &request.display.key,
+            request.trigger,
+        )? {
+            return Ok(existing);
+        }
+
+        let content_sha256 =
+            snapshot_pixel_hash(&request.webp, request.pixel_width, request.pixel_height)?;
+        self.storage.append_snapshot(request, &content_sha256)
+    }
+
+    /// Snapshots saved and stretches without one in `start..end`.
+    pub fn count_slots(&self, start: i64, end: i64) -> Result<(u64, u64)> {
+        Ok(self.storage.connection.query_row(
+            "SELECT COALESCE(SUM(result = 'success'), 0), COALESCE(SUM(result != 'success'), 0)
+             FROM snapshot_slots WHERE slot_started_utc_ms >= ?1 AND slot_started_utc_ms < ?2",
+            params![start, end],
+            |row| Ok((row_u64(row, 0)?, row_u64(row, 1)?)),
+        )?)
+    }
+
+    pub fn list_slots(
+        &self,
+        range_started_utc_ms: i64,
+        range_ended_utc_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<SnapshotSlot>> {
+        if range_ended_utc_ms <= range_started_utc_ms || limit == 0 || limit > 10_000 {
+            return Err(StorageError::Integrity(
+                "snapshot list range or limit is invalid".to_owned(),
+            ));
+        }
+        let mut statement = self.storage.connection.prepare(
+            "SELECT slots.slot_id, slots.slot_started_utc_ms, slots.captured_at_utc_ms,
+                    slots.display_key, slots.display_x, slots.display_y,
+                    slots.display_width, slots.display_height, slots.orientation_degrees,
+                    slots.pixel_width, slots.pixel_height, slots.trigger,
+                    slots.result, slots.missing_reason,
+                    COALESCE(blobs.plaintext_bytes, 0)
+             FROM snapshot_slots AS slots
+             LEFT JOIN snapshot_blobs AS blobs ON blobs.blob_id = slots.blob_id
+             WHERE slots.slot_started_utc_ms >= ?1
+               AND slots.slot_started_utc_ms < ?2
+             ORDER BY slots.slot_started_utc_ms DESC, slots.display_key
+             LIMIT ?3",
+        )?;
+        statement
+            .query_map(
+                params![range_started_utc_ms, range_ended_utc_ms, limit as i64],
+                snapshot_slot_from_row,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn load_image(&self, slot_id: i64) -> Result<SnapshotImage> {
+        let (slot, blob_id, expected_hash, expected_bytes) = self.storage.connection.query_row(
+            "SELECT slots.slot_id, slots.slot_started_utc_ms, slots.captured_at_utc_ms,
+                    slots.display_key, slots.display_x, slots.display_y,
+                    slots.display_width, slots.display_height, slots.orientation_degrees,
+                    slots.pixel_width, slots.pixel_height, slots.trigger,
+                    slots.result, slots.missing_reason, blobs.plaintext_bytes,
+                    blobs.blob_id, blobs.content_sha256, blobs.plaintext_bytes
+             FROM snapshot_slots AS slots
+             JOIN snapshot_blobs AS blobs ON blobs.blob_id = slots.blob_id
+             WHERE slots.slot_id = ?1 AND slots.result = 'success'",
+            params![slot_id],
+            |row| {
+                Ok((
+                    snapshot_slot_from_row(row)?,
+                    row.get::<_, i64>(15)?,
+                    row.get::<_, Vec<u8>>(16)?,
+                    row_u64(row, 17)?,
+                ))
+            },
+        )?;
+        if expected_hash.len() != 32 {
+            return Err(StorageError::Integrity(
+                "snapshot hash has an invalid length".to_owned(),
+            ));
+        }
+        let mut hash = [0_u8; 32];
+        hash.copy_from_slice(&expected_hash);
+        let webp = self.storage.read_snapshot_payload(blob_id, Some(slot_id))?;
+        if webp.len() as u64 != expected_bytes
+            || snapshot_pixel_hash(&webp, slot.pixel_width, slot.pixel_height)? != hash
+        {
+            return Err(StorageError::Integrity(
+                "snapshot image failed integrity verification".to_owned(),
+            ));
+        }
+        Ok(SnapshotImage { slot, webp })
+    }
+
+    pub fn delete_many(&self, slot_ids: &[i64]) -> Result<SnapshotDeletion> {
+        self.storage
+            .delete_snapshots_from_containers(slot_ids, SnapshotMissingReason::UserDeleted)
+    }
+
+    pub fn delete(&self, slot_id: i64) -> Result<bool> {
+        self.storage
+            .delete_snapshot_from_container(slot_id, SnapshotMissingReason::UserDeleted)
+            .map(|outcome| outcome.is_some())
     }
 }
 
@@ -932,7 +632,7 @@ mod tests {
     fn snapshot_defaults_match_the_five_minute_active_display_contract() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
-        let policy = storage.snapshot_policy().unwrap();
+        let policy = storage.snapshots().policy().unwrap();
         assert_eq!(policy, SnapshotPolicy::default());
         assert!(policy.enabled);
         assert_eq!(policy.interval_minutes, 5);
@@ -947,7 +647,8 @@ mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let webp = test_webp(32, 24, 19);
         let first = storage
-            .store_snapshot(&SnapshotStoreRequest {
+            .snapshots()
+            .store(&SnapshotStoreRequest {
                 slot_started_utc_ms: 1_700_000_000_000,
                 captured_at_utc_ms: 1_700_000_000_010,
                 display: display(),
@@ -958,7 +659,8 @@ mod tests {
             })
             .unwrap();
         let second = storage
-            .store_snapshot(&SnapshotStoreRequest {
+            .snapshots()
+            .store(&SnapshotStoreRequest {
                 slot_started_utc_ms: 1_700_000_001_000,
                 captured_at_utc_ms: 1_700_000_001_010,
                 display: display(),
@@ -983,10 +685,10 @@ mod tests {
         let encrypted = fs::read(&encrypted_path).unwrap();
         assert!(!is_webp(&encrypted));
         assert!(!contains_bytes(&encrypted, &webp));
-        assert_eq!(storage.load_snapshot_image(first).unwrap().webp, webp);
-        assert!(storage.delete_snapshot(first).unwrap());
+        assert_eq!(storage.snapshots().load_image(first).unwrap().webp, webp);
+        assert!(storage.snapshots().delete(first).unwrap());
         assert!(encrypted_path.exists());
-        assert!(storage.delete_snapshot(second).unwrap());
+        assert!(storage.snapshots().delete(second).unwrap());
         assert!(!encrypted_path.exists());
     }
 
@@ -995,16 +697,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .set_snapshot_excluded("path:c:\\private.exe", true, 1_700_000_000_000)
+            .snapshots()
+            .set_excluded("path:c:\\private.exe", true, 1_700_000_000_000)
             .unwrap();
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.enabled = true;
         policy.retention_days = Some(1);
         storage
-            .set_snapshot_policy(policy, 1_700_000_000_000)
+            .snapshots()
+            .set_policy(policy, 1_700_000_000_000)
             .unwrap();
         storage
-            .store_snapshot(&SnapshotStoreRequest {
+            .snapshots()
+            .store(&SnapshotStoreRequest {
                 slot_started_utc_ms: 1_700_000_000_000,
                 captured_at_utc_ms: 1_700_000_000_010,
                 display: display(),
@@ -1019,12 +724,13 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.snapshot_items, 1);
         assert_eq!(
-            storage.snapshot_exclusions().unwrap(),
+            storage.snapshots().exclusions().unwrap(),
             vec!["path:c:\\private.exe"]
         );
-        assert!(storage.snapshot_policy().unwrap().enabled);
+        assert!(storage.snapshots().policy().unwrap().enabled);
         let slots = storage
-            .list_snapshot_slots(1_699_999_000_000, 1_700_001_000_000, 10)
+            .snapshots()
+            .list_slots(1_699_999_000_000, 1_700_001_000_000, 10)
             .unwrap();
         assert_eq!(
             slots[0].missing_reason,
@@ -1036,14 +742,16 @@ mod tests {
     fn snapshot_byte_cap_cleans_the_oldest_live_blob_automatically() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
-        let mut policy = storage.snapshot_policy().unwrap();
+        let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = None;
         policy.max_bytes = 1024 * 1024;
         storage
-            .set_snapshot_policy(policy, 1_700_000_000_000)
+            .snapshots()
+            .set_policy(policy, 1_700_000_000_000)
             .unwrap();
         storage
-            .store_snapshot(&SnapshotStoreRequest {
+            .snapshots()
+            .store(&SnapshotStoreRequest {
                 slot_started_utc_ms: 1_700_000_000_000,
                 captured_at_utc_ms: 1_700_000_000_010,
                 display: display(),
@@ -1062,7 +770,8 @@ mod tests {
         assert_eq!(outcome.snapshot_items, 1);
         assert!(storage.snapshot_live_bytes().unwrap() <= policy.max_bytes);
         let slots = storage
-            .list_snapshot_slots(1_699_999_000_000, 1_700_001_000_000, 10)
+            .snapshots()
+            .list_slots(1_699_999_000_000, 1_700_001_000_000, 10)
             .unwrap();
         assert_eq!(
             slots[0].missing_reason,
@@ -1075,7 +784,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         let slot_id = storage
-            .store_snapshot(&SnapshotStoreRequest {
+            .snapshots()
+            .store(&SnapshotStoreRequest {
                 slot_started_utc_ms: 1_700_000_000_000,
                 captured_at_utc_ms: 1_700_000_000_010,
                 display: display(),
@@ -1108,7 +818,14 @@ mod tests {
         let recovered = Storage::open(directory.path()).unwrap();
         assert!(original.exists());
         assert!(!staged.exists());
-        assert!(recovered.load_snapshot_image(slot_id).unwrap().slot.success);
+        assert!(
+            recovered
+                .snapshots()
+                .load_image(slot_id)
+                .unwrap()
+                .slot
+                .success
+        );
         assert!(
             !recovered
                 .snapshot_directory()
@@ -1120,7 +837,8 @@ mod tests {
 
         let repaired = Storage::open(directory.path()).unwrap();
         let slots = repaired
-            .list_snapshot_slots(1_699_999_000_000, 1_700_001_000_000, 10)
+            .snapshots()
+            .list_slots(1_699_999_000_000, 1_700_001_000_000, 10)
             .unwrap();
         assert_eq!(slots.len(), 1);
         assert_eq!(

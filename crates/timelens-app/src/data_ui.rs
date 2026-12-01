@@ -365,7 +365,7 @@ pub fn install(
                         crate::snapshot::run_heavy_task(|| {
                             let parent = {
                                 let s = lock(&storage)?;
-                                s.export_backup(
+                                s.backup().export(
                                     &path,
                                     BackupOptions {
                                         include_snapshots: images,
@@ -433,7 +433,7 @@ pub fn install(
                         crate::snapshot::run_heavy_task(|| {
                             let directory = lock(&storage)?.control_directory().to_path_buf();
                             let _collector = pause_collector(&directory)?;
-                            lock(&storage)?.replace_from_backup(prepared, true)?;
+                            lock(&storage)?.backup().replace(prepared, true)?;
                             dataset_changed();
                             Ok(Update::Done(tr!("数据集已恢复。").into()))
                         })
@@ -444,7 +444,7 @@ pub fn install(
                             return Ok(Update::Canceled);
                         };
                         crate::snapshot::run_heavy_task(|| {
-                            let bytes = lock(&storage)?.load_snapshot_image(id)?.webp;
+                            let bytes = lock(&storage)?.snapshots().load_image(id)?.webp;
                             let mut file = fs::OpenOptions::new()
                                 .create_new(true)
                                 .write(true)
@@ -455,7 +455,7 @@ pub fn install(
                         })
                     }
                     8 => crate::snapshot::run_heavy_task(|| {
-                        lock(&storage)?.verify_integrity()?;
+                        lock(&storage)?.maintenance().verify_integrity()?;
                         Ok(Update::Checked(tr!(
                             "上次检查：{} · 通过",
                             chrono::Local::now().format("%H:%M")

@@ -76,7 +76,7 @@
 ## 可复现入口
 
 - [数据集检查工具](../../../../crates/timelens-storage/examples/inspect_dataset.rs)
-- [快照与报告存储实现](../../../../crates/timelens-storage/src/milestone3.rs)
+- [快照与报告存储实现](../../../../crates/timelens-storage/src/snapshots.rs)
 - [Windows 捕获与调度实现](../../../../crates/timelens-app/src/snapshot.rs)
 - [正式 Slint UI 与主进程接线](../../../../crates/timelens-app/src/main.rs)
 - [里程碑 2 验收报告](milestone-2-report.md)

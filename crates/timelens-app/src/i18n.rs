@@ -6,7 +6,6 @@
 //! `@tr` strings in `.slint` files; text written in Rust goes through [`tr!`]
 //! and [`trn!`], which look it up in `lang/<language>/LC_MESSAGES/messages.po`.
 use std::{
-    borrow::Cow,
     fmt::Display,
     fs,
     path::{Path, PathBuf},
@@ -239,7 +238,7 @@ pub fn fill(template: &str, args: &[&dyn Display]) -> String {
         });
         match argument {
             Some((close, argument)) => {
-                output.push_str(&localize(&argument.to_string()));
+                output.push_str(&argument.to_string());
                 rest = &rest[close + 1..];
             }
             None => {
@@ -276,75 +275,6 @@ macro_rules! trn {
     };
 }
 pub(crate) use trn;
-
-/// Failures storage describes in Simplified Chinese. They reach the interface
-/// inside its errors, and read in the current language there.
-const STORAGE_DETAILS: [&str; 49] = [
-    "请选择两个不同应用",
-    "恢复目录必须与原数据目录分开",
-    "请选择一个新的空恢复目录",
-    "恢复目录无效",
-    "无法读取原数据库的数据结构",
-    "恢复引用包含未知表",
-    "无法定位损坏的引用记录",
-    "恢复引用无法修复",
-    "快照记录无效",
-    "快照哈希无效",
-    "快照像素无法校验",
-    "请选择本地固定磁盘的绝对路径",
-    "目标父目录不可用",
-    "数据位置不能经过符号链接、联接或云占位目录",
-    "数据位置必须是目录",
-    "不支持网络数据目录",
-    "磁盘根路径无效",
-    "数据目录必须位于本地固定磁盘",
-    "数据目录不能放在云同步目录",
-    "目标位于已注册的云同步根目录",
-    "数据路径无法规范化",
-    "新旧数据目录不能相同或互相包含",
-    "目标目录必须为空；V1 不合并数据集",
-    "无法在这个位置创建目录。请选择有写入权限的位置，或先建好一个空目录再迁移",
-    "数据集快照路径无效",
-    "切换未完成，原数据仍使用；已验证的副本位于",
-    "数据库引用完整性检查失败",
-    "数据库完整性检查失败",
-    "备份数据库版本无效",
-    "备份包含未知或被修改的数据库结构",
-    "检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。",
-    "独立密码不能为空或超过 1024 字节",
-    "目标文件已存在，请选择新文件名",
-    "备份路径无效",
-    "ZIP 文件数量超出限制",
-    "ZIP 包含重复、越界或未知路径",
-    "ZIP 容量溢出",
-    "ZIP 解压大小超出限制",
-    "备份清单无效或密码错误",
-    "不兼容的备份格式版本",
-    "清单与 ZIP 内容不一致",
-    "数据库版本与备份清单不一致",
-    "图片数量与数据库不一致",
-    "快照像素大小超出限制",
-    "快照像素校验失败",
-    "图片哈希无效",
-    "这个分类不能使用这个名称",
-    "目录不能为空",
-    "分类名称不能为空或过长",
-];
-
-/// A storage error as it reads in the current language.
-pub fn localize(text: &str) -> Cow<'_, str> {
-    let cjk = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
-    if current() == Language::ZhCn || !text.chars().any(cjk) {
-        return Cow::Borrowed(text);
-    }
-    let mut text = text.to_owned();
-    for detail in STORAGE_DETAILS {
-        if text.contains(detail) {
-            text = text.replace(detail, self::text(detail));
-        }
-    }
-    Cow::Owned(text)
-}
 
 /// Words that mark a failure in each language. A status that has one stays in
 /// the toast until dismissed, whichever language it was written in.
@@ -552,9 +482,6 @@ mod tests {
                 }
             }
         }
-        for detail in STORAGE_DETAILS {
-            texts.push(("storage".to_owned(), MESSAGES, detail.to_owned()));
-        }
         for (file, code) in files("ui", "slint") {
             for text in sources(&code, "@tr(") {
                 texts.push((file.clone(), INTERFACE, text));
@@ -598,10 +525,10 @@ mod tests {
     #[test]
     fn failures_and_work_in_progress_read_alike_in_every_language() {
         let mut problems = Vec::new();
-        // Toasts show what Rust writes; a storage detail is always part of a
+        // Toasts show what Rust writes; a storage refusal is always part of a
         // status that already says it failed.
         for (file, catalog, text) in shown_texts() {
-            if file == "storage" || file.ends_with(".slint") {
+            if file == "storage_errors.rs" || file.ends_with(".slint") {
                 continue;
             }
             let Ok(index) = catalog.binary_search_by(|(key, _)| (*key).cmp(text.as_str())) else {
@@ -616,18 +543,5 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
-    }
-
-    #[test]
-    fn storage_details_read_in_the_current_language() {
-        // Only the source language is safe to set while other tests run.
-        assert_eq!(
-            localize("database integrity check failed: 备份路径无效"),
-            "database integrity check failed: 备份路径无效"
-        );
-        assert_eq!(
-            lookup(MESSAGES, Language::En, "备份路径无效", 1),
-            "The backup path is invalid"
-        );
     }
 }

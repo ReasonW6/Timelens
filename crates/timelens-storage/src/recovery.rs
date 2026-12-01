@@ -17,10 +17,6 @@ pub struct RecoveryReport {
 /// without clearing these first a deleted row would come back.
 const SEEDED_TABLES: &[&str] = &["application_categories"];
 
-fn invalid(text: impl Into<String>) -> StorageError {
-    StorageError::Integrity(text.into())
-}
-
 impl Storage {
     /// The schema version a dataset has and the one it would be upgraded to,
     /// when the upgrade needs the user's consent first.
@@ -56,14 +52,14 @@ impl Storage {
             || destination.starts_with(&source)
             || source.starts_with(&destination)
         {
-            return Err(invalid("恢复目录必须与原数据目录分开"));
+            return Err(StorageError::Refused(Refusal::RecoveryDirectoryOverlaps));
         }
         if destination.exists() && fs::read_dir(&destination)?.next().is_some() {
-            return Err(invalid("请选择一个新的空恢复目录"));
+            return Err(StorageError::Refused(Refusal::RecoveryDirectoryNotEmpty));
         }
         let parent = destination
             .parent()
-            .ok_or_else(|| invalid("恢复目录无效"))?;
+            .ok_or_else(|| StorageError::Refused(Refusal::RecoveryDirectoryInvalid))?;
         fs::create_dir_all(parent)?;
         let working = tempfile::Builder::new()
             .prefix("timelens-recovery-read-")
@@ -79,7 +75,7 @@ impl Storage {
         original.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
         let version = schema_version(&original)?;
         if version < 1 {
-            return Err(invalid("无法读取原数据库的数据结构"));
+            return Err(StorageError::Refused(Refusal::SourceSchemaUnreadable));
         }
         if version > LATEST_SCHEMA_VERSION {
             return Err(StorageError::SchemaTooNew {
@@ -191,9 +187,10 @@ impl Storage {
                 let mut removed = 0;
                 for (table, row) in broken {
                     if !tables.contains(&table) {
-                        return Err(invalid("恢复引用包含未知表"));
+                        return Err(StorageError::Refused(Refusal::RecoveryUnknownTable));
                     }
-                    let row = row.ok_or_else(|| invalid("无法定位损坏的引用记录"))?;
+                    let row = row
+                        .ok_or_else(|| StorageError::Refused(Refusal::RecoveryReferenceNotFound))?;
                     removed += tx.execute(
                         &format!("DELETE FROM {} WHERE rowid=?", quoted(&table)),
                         [row],
@@ -201,7 +198,9 @@ impl Storage {
                 }
                 report.discarded_rows += removed as u64;
                 if removed == 0 {
-                    return Err(invalid("恢复引用无法修复"));
+                    return Err(StorageError::Refused(
+                        Refusal::RecoveryReferenceUnrepairable,
+                    ));
                 }
             }
             tx.commit()?;
@@ -230,16 +229,18 @@ impl Storage {
                     || size > 4 * 1024 * 1024
                     || u64::from(width) * u64::from(height) > 33_554_432
                 {
-                    return Err(invalid("快照记录无效"));
+                    return Err(StorageError::Refused(Refusal::SnapshotRecordInvalid));
                 }
                 let directory = relocation::validate_fixed_directory(&source.join("snapshots"))?;
-                let hash: [u8; 32] = hash.try_into().map_err(|_| invalid("快照哈希无效"))?;
+                let hash: [u8; 32] = hash
+                    .try_into()
+                    .map_err(|_| StorageError::Refused(Refusal::SnapshotHashInvalid))?;
                 // Each day keeps its own copy of a shared image, and any authenticated
                 // copy restores it. The blob-wide read stays as the final attempt.
                 let days = repaired.connection.prepare("SELECT MIN(s.slot_id) FROM snapshot_slots s JOIN snapshot_slot_days d USING(slot_id) WHERE s.blob_id=? GROUP BY d.local_day ORDER BY d.local_day")?
                     .query_map([id], |r| r.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut plain = Err(invalid("快照记录无效"));
+                let mut plain = Err(StorageError::Refused(Refusal::SnapshotRecordInvalid));
                 for slot in days.into_iter().map(Some).chain([None]) {
                     plain = snapshot_container::read_payload(
                         &repaired.connection,
@@ -264,13 +265,13 @@ impl Storage {
                 }
                 let plain = plain?;
                 if plain.len() as u64 != size
-                    || milestone3::snapshot_pixel_hash(&plain, width, height)? != hash
+                    || snapshots::snapshot_pixel_hash(&plain, width, height)? != hash
                 {
-                    return Err(invalid("快照像素无法校验"));
+                    return Err(StorageError::Refused(Refusal::SnapshotPixelsUnverifiable));
                 }
-                let name = milestone3::random_snapshot_file_name()?;
-                let bytes = milestone3::encrypt_snapshot(&key, &plain, &hash)?;
-                milestone3::write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
+                let name = crypto::random_snapshot_file_name()?;
+                let bytes = crypto::encrypt_snapshot(&key, &plain, &hash)?;
+                snapshots::write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
                 repaired.connection.execute(
                     "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                     params![name, bytes.len() as i64, id],
@@ -300,14 +301,14 @@ impl Storage {
         }
         // Exclusions may have been on an unreadable page. Review them before any
         // collection resumes.
-        let mut policy = repaired.collection_policy()?;
+        let mut policy = repaired.collection().policy()?;
         policy.paused = true;
-        repaired.set_collection_policy(policy)?;
-        let mut snapshots = repaired.snapshot_policy()?;
+        repaired.collection().set_policy(policy)?;
+        let mut snapshots = repaired.snapshots().policy()?;
         snapshots.enabled = false;
-        repaired.set_snapshot_policy(snapshots, now)?;
-        repaired.verify_integrity()?;
-        repaired.checkpoint()?;
+        repaired.snapshots().set_policy(snapshots, now)?;
+        repaired.maintenance().verify_integrity()?;
+        repaired.maintenance().checkpoint()?;
         drop(repaired);
         if destination.exists() {
             fs::remove_dir(&destination)?;
@@ -340,7 +341,7 @@ mod tests {
                 .is_err()
         );
         assert!(s.ensure_writable().is_err());
-        s.timeline_snapshot(1000, 6000).unwrap();
+        s.timeline().between(1000, 6000).unwrap();
     }
     #[test]
     fn recovery_keeps_original_and_removes_orphans_without_inventing_parents() {
@@ -350,7 +351,7 @@ mod tests {
                 "PRAGMA foreign_keys=OFF; DELETE FROM window_instances; PRAGMA foreign_keys=ON;",
             )
             .unwrap();
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         let before = fs::read(s.database_path()).unwrap();
         let key = fs::read(source.path().join(KEY_FILE)).unwrap();
         drop(s);
@@ -358,9 +359,9 @@ mod tests {
         let dest = parent.path().join("recovered");
         let (repaired, report) = Storage::recover_to_new_directory(source.path(), &dest).unwrap();
         assert!(report.discarded_rows > 0);
-        repaired.verify_integrity().unwrap();
-        assert!(repaired.collection_policy().unwrap().paused);
-        assert!(!repaired.snapshot_policy().unwrap().enabled);
+        repaired.maintenance().verify_integrity().unwrap();
+        assert!(repaired.collection().policy().unwrap().paused);
+        assert!(!repaired.snapshots().policy().unwrap().enabled);
         assert_eq!(fs::read(source.path().join(DATABASE_FILE)).unwrap(), before);
         assert_eq!(fs::read(source.path().join(KEY_FILE)).unwrap(), key);
         assert_ne!(fs::read(dest.join(KEY_FILE)).unwrap(), key);
@@ -394,7 +395,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         drop(s);
         let damaged = source.path().join("snapshots").join(name);
         let mut bytes = fs::read(&damaged).unwrap();
@@ -405,8 +406,11 @@ mod tests {
             Storage::recover_to_new_directory(source.path(), &parent.path().join("recovered"))
                 .unwrap();
         assert_eq!(report.unavailable_images, 0);
-        assert_eq!(repaired.load_snapshot_image(first).unwrap().webp, a.webp);
-        assert_eq!(repaired.load_snapshot_image(second).unwrap().webp, a.webp);
+        assert_eq!(repaired.snapshots().load_image(first).unwrap().webp, a.webp);
+        assert_eq!(
+            repaired.snapshots().load_image(second).unwrap().webp,
+            a.webp
+        );
     }
     #[test]
     fn unreadable_header_does_not_replace_original_or_publish_target() {
@@ -424,7 +428,7 @@ mod tests {
     #[test]
     fn startup_recovers_interrupted_upgrade_before_inspecting_pending_upgrade() {
         let (source, s) = fixtures::storage();
-        s.checkpoint().unwrap();
+        s.maintenance().checkpoint().unwrap();
         drop(s);
         let db = source.path().join(DATABASE_FILE);
         let backup = source.path().join(BACKUP_FILE);
@@ -434,6 +438,7 @@ mod tests {
         assert!(!backup.exists());
         Storage::open(source.path())
             .unwrap()
+            .maintenance()
             .verify_integrity()
             .unwrap();
     }

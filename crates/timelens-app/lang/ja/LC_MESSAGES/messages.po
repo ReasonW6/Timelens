@@ -120,19 +120,19 @@ msgstr "Timelens コレクターの起動タスクのプログラム設定が正
 msgid "WebP 图片"
 msgstr "WebP 画像"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 包含重复、越界或未知路径"
 msgstr "ZIP に重複・範囲外・不明なパスがあります"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 容量溢出"
 msgstr "ZIP の容量がオーバーフローしました"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 文件数量超出限制"
 msgstr "ZIP のファイル数が上限を超えています"
 
-#: storage
+#: storage_errors.rs
 msgid "ZIP 解压大小超出限制"
 msgstr "ZIP の展開後のサイズが上限を超えています"
 
@@ -271,7 +271,7 @@ msgstr "前回のチェック: {} · 合格"
 msgid "下午"
 msgstr "午後"
 
-#: storage
+#: storage_errors.rs
 msgid "不兼容的备份格式版本"
 msgstr "互換性のないバックアップ形式のバージョンです"
 
@@ -283,7 +283,7 @@ msgstr "スナップショットなし。該当する枠は省略として表示
 msgid "不拍摄快照"
 msgstr "スナップショットを撮らない"
 
-#: storage
+#: storage_errors.rs
 msgid "不支持网络数据目录"
 msgstr "ネットワーク上のデータ フォルダーには対応していません"
 
@@ -391,10 +391,6 @@ msgstr "すべての記録 · {}から"
 #: history.rs
 msgid "凌晨"
 msgstr "深夜"
-
-#: storage
-msgid "切换未完成，原数据仍使用；已验证的副本位于"
-msgstr "切り替えは未完了で、元のデータを使い続けます。検証済みのコピーの場所:"
 
 #: collection_ui.rs
 msgid "切换记录状态失败"
@@ -523,7 +519,7 @@ msgstr "日"
 msgid "命中 {}"
 msgstr "一致 {}"
 
-#: storage
+#: storage_errors.rs
 msgid "图片哈希无效"
 msgstr "画像のハッシュが無効です"
 
@@ -531,11 +527,11 @@ msgstr "画像のハッシュが無効です"
 msgid "图片损坏，无法恢复"
 msgstr "画像が破損していて復元できません"
 
-#: storage
+#: storage_errors.rs
 msgid "图片数量与数据库不一致"
 msgstr "画像の数がデータベースと一致しません"
 
-#: storage
+#: storage_errors.rs
 msgid "备份包含未知或被修改的数据库结构"
 msgstr "バックアップに不明または改変されたデータベース構造があります"
 
@@ -552,7 +548,7 @@ msgstr[0] "バックアップを作成して検証しました · {} ファイ�
 msgid "备份已恢复并通过校验。"
 msgstr "バックアップを復元して検証しました。"
 
-#: storage
+#: storage_errors.rs
 msgid "备份数据库版本无效"
 msgstr "バックアップのデータベースのバージョンが無効です"
 
@@ -560,11 +556,11 @@ msgstr "バックアップのデータベースのバージョンが無効です
 msgid "备份未包含图片"
 msgstr "バックアップに画像は含まれていません"
 
-#: storage
+#: storage_errors.rs
 msgid "备份清单无效或密码错误"
 msgstr "バックアップの一覧が無効か、パスワードが間違っています"
 
-#: storage
+#: storage_errors.rs
 msgid "备份路径无效"
 msgstr "バックアップのパスが無効です"
 
@@ -765,15 +761,15 @@ msgstr "現在のディスプレイ"
 msgid "当前程序与已安装的 Timelens 不同，请在安装版中设置开机自启动"
 msgstr "このプログラムはインストール済みの Timelens と異なります。サインイン時の起動はインストール版で設定してください"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素大小超出限制"
 msgstr "スナップショットのピクセル サイズが上限を超えています"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素无法校验"
 msgstr "スナップショットのピクセルを検証できません"
 
-#: storage
+#: storage_errors.rs
 msgid "快照像素校验失败"
 msgstr "スナップショットのピクセルの検証に失敗しました"
 
@@ -785,7 +781,7 @@ msgstr "スナップショット一覧の更新に失敗しました: {}"
 msgid "快照删除失败：{}"
 msgstr "スナップショットの削除に失敗しました: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "快照哈希无效"
 msgstr "スナップショットのハッシュが無効です"
 
@@ -801,7 +797,7 @@ msgstr "スナップショットの設定に失敗しました: {}"
 msgid "快照策略已更新；固定周期从现在重新开始"
 msgstr "スナップショットの設定を更新しました。周期は今から数え直します"
 
-#: storage
+#: storage_errors.rs
 msgid "快照记录无效"
 msgstr "スナップショットの記録が無効です"
 
@@ -809,11 +805,11 @@ msgstr "スナップショットの記録が無効です"
 msgid "快照设置刷新失败：{}"
 msgstr "スナップショットの設定の更新に失敗しました: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复引用包含未知表"
 msgstr "復元の参照に不明なテーブルがあります"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复引用无法修复"
 msgstr "復元の参照を修復できません"
 
@@ -821,11 +817,11 @@ msgstr "復元の参照を修復できません"
 msgid "恢复状态不可用"
 msgstr "復元の状態を使えません"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复目录必须与原数据目录分开"
 msgstr "復元先のフォルダーは元のデータ フォルダーと別にしてください"
 
-#: storage
+#: storage_errors.rs
 msgid "恢复目录无效"
 msgstr "復元先のフォルダーが無効です"
 
@@ -898,11 +894,11 @@ msgstr "ハンドシェイクに失敗しました: {}"
 msgid "操作失败：{}"
 msgstr "操作に失敗しました: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "数据位置不能经过符号链接、联接或云占位目录"
 msgstr "データの場所にシンボリック リンク、ジャンクション、クラウドのプレースホルダー フォルダーは使えません"
 
-#: storage
+#: storage_errors.rs
 msgid "数据位置必须是目录"
 msgstr "データの場所はフォルダーである必要があります"
 
@@ -918,15 +914,15 @@ msgstr "データの場所の設定が大きすぎます"
 msgid "数据已变更，请重新选择快照"
 msgstr "データが変わりました。スナップショットを選び直してください"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库完整性检查失败"
 msgstr "データベースの整合性チェックに失敗しました"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库引用完整性检查失败"
 msgstr "データベースの参照整合性チェックに失敗しました"
 
-#: storage
+#: storage_errors.rs
 msgid "数据库版本与备份清单不一致"
 msgstr "データベースのバージョンがバックアップの一覧と一致しません"
 
@@ -942,15 +938,15 @@ msgstr "データの親フォルダーを使えません"
 msgid "数据现在保存在：\n{}\n{}"
 msgstr "データの保存場所:\n{}\n{}"
 
-#: storage
+#: storage_errors.rs
 msgid "数据目录不能放在云同步目录"
 msgstr "データ フォルダーはクラウド同期フォルダーに置けません"
 
-#: storage
+#: storage_errors.rs
 msgid "数据目录必须位于本地固定磁盘"
 msgstr "データ フォルダーはローカル固定ディスクに置いてください"
 
-#: storage
+#: storage_errors.rs
 msgid "数据路径无法规范化"
 msgstr "データのパスを正規化できません"
 
@@ -958,7 +954,7 @@ msgstr "データのパスを正規化できません"
 msgid "数据集已恢复。"
 msgstr "データセットを復元しました。"
 
-#: storage
+#: storage_errors.rs
 msgid "数据集快照路径无效"
 msgstr "データセットのスナップショットのパスが無効です"
 
@@ -970,7 +966,7 @@ msgstr "フォルダー選択ウィンドウでエラー: {}"
 msgid "文件选择窗口失败：{}"
 msgstr "ファイル選択ウィンドウでエラー: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "新旧数据目录不能相同或互相包含"
 msgstr "新旧のデータ フォルダーを同じにしたり入れ子にしたりはできません"
 
@@ -982,7 +978,7 @@ msgstr "新旧のフォルダーは別々にし、入れ子にしないでくだ
 msgid "新目录无效"
 msgstr "新しいフォルダーが無効です"
 
-#: storage
+#: storage_errors.rs
 msgid "无法在这个位置创建目录。请选择有写入权限的位置，或先建好一个空目录再迁移"
 msgstr "この場所にフォルダーを作成できません。書き込み権限のある場所を選ぶか、先に空のフォルダーを作ってから移動してください"
 
@@ -990,7 +986,7 @@ msgstr "この場所にフォルダーを作成できません。書き込み権
 msgid "无法定位 Windows 系统目录"
 msgstr "Windows のシステム フォルダーを特定できません"
 
-#: storage
+#: storage_errors.rs
 msgid "无法定位损坏的引用记录"
 msgstr "破損した参照の記録を特定できません"
 
@@ -1010,7 +1006,7 @@ msgstr "Timelens のプロセス権限を確認できません"
 msgid "无法确认启动设置是否完成，请重新打开常规查看状态"
 msgstr "起動設定が完了したか確認できません。「一般」を開き直して状態を確認してください"
 
-#: storage
+#: storage_errors.rs
 msgid "无法读取原数据库的数据结构"
 msgstr "元のデータベースの構造を読み取ることができません"
 
@@ -1171,7 +1167,7 @@ msgstr[0] "検証に合格 · バックアップ作成日時 {} · {} ファイ�
 msgid "桌面空闲"
 msgstr "デスクトップのアイドル"
 
-#: storage
+#: storage_errors.rs
 msgid "检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。"
 msgstr "データの破損を検出したため書き込みを停止しました。復元画面を開き、元のデータを残して新しいフォルダーに復元してください。"
 
@@ -1247,7 +1243,7 @@ msgstr "活動リスト: {}\n入力リスト: {}\nスナップショット リ�
 msgid "活动排除"
 msgstr "活動の除外"
 
-#: storage
+#: storage_errors.rs
 msgid "清单与 ZIP 内容不一致"
 msgstr "一覧と ZIP の内容が一致しません"
 
@@ -1263,7 +1259,7 @@ msgstr "整理が終わりました: スナップショット {} 件、活動 {}
 msgid "清空失败：{}"
 msgstr "消去に失敗しました: {}"
 
-#: storage
+#: storage_errors.rs
 msgid "独立密码不能为空或超过 1024 字节"
 msgstr "パスワードは空にできず、1024 バイトを超えることもできません"
 
@@ -1279,19 +1275,19 @@ msgstr "データ復元ウィンドウが閉じられました。元のデータ
 msgid "用户已删除"
 msgstr "ユーザーが削除"
 
-#: storage
+#: storage_errors.rs
 msgid "目标位于已注册的云同步根目录"
 msgstr "移動先は登録済みのクラウド同期ルートの中にあります"
 
-#: storage
+#: storage_errors.rs
 msgid "目标文件已存在，请选择新文件名"
 msgstr "ファイルは既に存在します。新しい名前を選んでください"
 
-#: storage
+#: storage_errors.rs
 msgid "目标父目录不可用"
 msgstr "移動先の親フォルダーを使えません"
 
-#: storage
+#: storage_errors.rs
 msgid "目标目录必须为空；V1 不合并数据集"
 msgstr "移動先のフォルダーは空にしてください。V1 はデータセットを結合しません"
 
@@ -1311,7 +1307,7 @@ msgstr "スリープ"
 msgid "睡眠/恢复"
 msgstr "スリープ/復帰"
 
-#: storage
+#: storage_errors.rs
 msgid "磁盘根路径无效"
 msgstr "ディスクのルート パスが無効です"
 
@@ -1452,11 +1448,11 @@ msgstr "有効な開始時刻を HH:MM の形式で入力してください"
 msgid "请输入有效的结束时间，格式为 HH:MM"
 msgstr "有効な終了時刻を HH:MM の形式で入力してください"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择一个新的空恢复目录"
 msgstr "新しい空の復元先フォルダーを選んでください"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择两个不同应用"
 msgstr "異なる 2 つのアプリを選んでください"
 
@@ -1472,7 +1468,7 @@ msgstr "結合を選んでください"
 msgid "请选择应用"
 msgstr "アプリを選んでください"
 
-#: storage
+#: storage_errors.rs
 msgid "请选择本地固定磁盘的绝对路径"
 msgstr "ローカル固定ディスクの絶対パスを選んでください"
 
@@ -1844,15 +1840,15 @@ msgstr "この期間にフォーカスの記録はありません。"
 msgid "选择要归入分类的目录"
 msgstr "カテゴリに入れるフォルダーを選択"
 
-#: storage
+#: storage_errors.rs
 msgid "这个分类不能使用这个名称"
 msgstr "このカテゴリにはその名前を使えません"
 
-#: storage
+#: storage_errors.rs
 msgid "目录不能为空"
-msgstr "フォルダーが空です"
+msgstr "フォルダーを入力してください"
 
-#: storage
+#: storage_errors.rs
 msgid "分类名称不能为空或过长"
 msgstr "カテゴリ名が空か長すぎます"
 
@@ -1863,3 +1859,47 @@ msgstr "{}。ただし、カテゴリの再読み込みに失敗しました: {}
 #: trend_ui.rs
 msgid "未能读取这段时间的趋势。"
 msgstr "この期間のトレンドを読み込むことができませんでした。"
+
+#: storage_errors.rs
+msgid "替换非空数据集需要确认；可先主动导出安全备份"
+msgstr "データがあるデータセットを置き換えるには確認が必要です。先に安全のためのバックアップを書き出せます"
+
+#: storage_errors.rs
+msgid "恢复快照容器复制不完整"
+msgstr "復元したスナップショットコンテナーのコピーが不完全です"
+
+#: storage_errors.rs
+msgid "备份文件大小超出限制"
+msgstr "バックアップ内のファイルがサイズ上限を超えています"
+
+#: storage_errors.rs
+msgid "备份文件解压超出限制"
+msgstr "バックアップ内のファイルの展開後のサイズが上限を超えています"
+
+#: storage_errors.rs
+msgid "备份缺少必要文件"
+msgstr "バックアップに必要なファイルがありません"
+
+#: storage_errors.rs
+msgid "备份文件校验失败"
+msgstr "バックアップファイルの検証に失敗しました"
+
+#: storage_errors.rs
+msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
+msgstr "切り替えは未完了で、元のデータを使い続けます。検証済みのコピーの場所: {}。{}"
+
+#: storage_errors.rs
+msgid "没有权限写入数据位置记录。"
+msgstr "データの場所の記録を書き込む権限がありません。"
+
+#: storage_errors.rs
+msgid "数据位置记录正被其他程序占用。"
+msgstr "データの場所の記録を別のプログラムが使用しています。"
+
+#: storage_errors.rs
+msgid "磁盘空间不足。"
+msgstr "ディスクの空き容量が足りません。"
+
+#: storage_errors.rs
+msgid "无法更新数据位置记录。"
+msgstr "データの場所の記録を更新できませんでした。"

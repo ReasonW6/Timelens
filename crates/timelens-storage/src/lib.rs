@@ -2,25 +2,36 @@
 
 mod categories;
 mod collection;
-mod milestone3;
+mod coverage;
+mod crypto;
+mod ingest;
 mod portable;
 mod recovery;
+mod refusal;
 mod relocation;
 mod snapshot_container;
+mod snapshots;
+mod timeline;
 mod timeline_cache;
 mod timeline_series;
+mod views;
 pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
     FocusSpans, normalize_folder,
 };
 pub use portable::{BackupInfo, BackupOptions, ExportFormat, PreparedRestore};
 pub use recovery::RecoveryReport;
+pub use refusal::{Refusal, SwitchFailure, set_refusal_text};
 pub use relocation::RelocationStep;
 pub use timeline_series::TimelineSeries;
+pub use views::{
+    Applications, Backup, Categories, Collection, Ingest, Input, Maintenance, Snapshots, Timeline,
+};
 
-pub use milestone3::{
-    CoverageGap, SnapshotDeletion, SnapshotDisplay, SnapshotImage, SnapshotMissingReason,
-    SnapshotPolicy, SnapshotSlot, SnapshotStoreRequest, SnapshotTrigger,
+pub use coverage::CoverageGap;
+pub use snapshots::{
+    SnapshotDeletion, SnapshotDisplay, SnapshotImage, SnapshotMissingReason, SnapshotPolicy,
+    SnapshotSlot, SnapshotStoreRequest, SnapshotTrigger,
 };
 
 use std::{
@@ -87,6 +98,10 @@ pub enum StorageError {
     MigrationRolledBack(String),
     #[error("collector event batch is invalid: {0}")]
     InvalidBatch(String),
+    /// A request storage turned down for a named reason; the interface words it.
+    /// Not every reason is retryable: see [`Refusal`].
+    #[error("{0}")]
+    Refused(Refusal),
     /// The deletion is committed; a later cleanup pass removes its old encrypted data.
     #[error("snapshot deleted, but removing its old encrypted data is postponed: {0}")]
     SnapshotCleanupPending(String),
@@ -313,7 +328,7 @@ impl Storage {
         if let Err(error) = storage.reconcile_snapshot_files() {
             eprintln!("snapshot storage reconciliation failed; originals retained: {error}");
         }
-        storage.sync_collection_policy()?;
+        storage.collection().sync_policy()?;
         Ok(storage)
     }
 
@@ -362,159 +377,6 @@ impl Storage {
         Ok(())
     }
 
-    pub fn ingest_event_batch(&self, batch: &EventBatch) -> Result<WindowBatchOutcome> {
-        let before_changes = self.connection.total_changes();
-        let last_sequence = batch
-            .last_sequence()
-            .map_err(|error| StorageError::InvalidBatch(error.to_string()))?;
-        let first_event = batch
-            .events
-            .first()
-            .ok_or_else(|| StorageError::InvalidBatch("batch is empty".to_owned()))?;
-        validate_event_order(&batch.events)?;
-        let batch_checksum = i64::from(crc32fast::hash(&batch.encode_to_vec()));
-
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        if let Some((stored_last, stored_checksum)) = transaction
-            .query_row(
-                "SELECT last_sequence, batch_checksum FROM collector_batches
-                 WHERE run_id = ?1 AND first_sequence = ?2",
-                params![
-                    &batch.collector_run_id,
-                    to_i64(batch.first_sequence, "sequence")?
-                ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
-        {
-            if stored_last == to_i64(last_sequence, "sequence")?
-                && stored_checksum == batch_checksum
-            {
-                transaction.commit()?;
-                return Ok(WindowBatchOutcome::Duplicate);
-            }
-            return Err(StorageError::InvalidBatch(
-                "batch overlaps stored sequence numbers with different content".to_owned(),
-            ));
-        }
-
-        let prior_run = transaction
-            .query_row(
-                "SELECT last_sequence, last_observed_utc_ms, last_monotonic_ms
-                 FROM collector_runs WHERE run_id = ?1",
-                params![&batch.collector_run_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        match prior_run {
-            Some((prior_sequence, prior_utc_ms, prior_monotonic_ms)) => {
-                let expected = prior_sequence.checked_add(1).ok_or_else(|| {
-                    StorageError::InvalidBatch("stored sequence overflow".to_owned())
-                })?;
-                if to_i64(batch.first_sequence, "sequence")? != expected {
-                    return Err(StorageError::InvalidBatch(format!(
-                        "batch sequence is not contiguous; expected {expected}"
-                    )));
-                }
-                if first_event.observed_at_utc_ms < prior_utc_ms
-                    || to_i64(first_event.monotonic_ms, "monotonic timestamp")? < prior_monotonic_ms
-                {
-                    return Err(StorageError::InvalidBatch(
-                        "batch timestamps precede the prior durable event".to_owned(),
-                    ));
-                }
-            }
-            None => {
-                if batch.first_sequence != 1 {
-                    return Err(StorageError::InvalidBatch(
-                        "a new collector run must begin at sequence 1".to_owned(),
-                    ));
-                }
-                let has_explicit_gap = matches!(
-                    first_event.body,
-                    Some(collector_event::Body::MonitoringGap(_))
-                );
-                close_stale_runs(
-                    &transaction,
-                    first_event.observed_at_utc_ms,
-                    !has_explicit_gap,
-                )?;
-                transaction.execute(
-                    "INSERT INTO collector_runs (
-                        run_id, first_observed_utc_ms, last_observed_utc_ms,
-                        last_monotonic_ms, last_sequence
-                     ) VALUES (?1, ?2, ?2, ?3, 0)",
-                    params![
-                        &batch.collector_run_id,
-                        first_event.observed_at_utc_ms,
-                        to_i64(first_event.monotonic_ms, "monotonic timestamp")?
-                    ],
-                )?;
-            }
-        }
-
-        for (offset, event) in batch.events.iter().enumerate() {
-            let sequence = batch
-                .first_sequence
-                .checked_add(offset as u64)
-                .ok_or_else(|| StorageError::InvalidBatch("sequence overflow".to_owned()))?;
-            ingest_collector_event(&transaction, &batch.collector_run_id, sequence, event)?;
-        }
-
-        let last_event = batch.events.last().expect("non-empty batch checked above");
-        transaction.execute(
-            "UPDATE collector_runs SET
-                last_observed_utc_ms = ?2,
-                last_monotonic_ms = ?3,
-                last_sequence = ?4
-             WHERE run_id = ?1",
-            params![
-                &batch.collector_run_id,
-                last_event.observed_at_utc_ms,
-                to_i64(last_event.monotonic_ms, "monotonic timestamp")?,
-                to_i64(last_sequence, "sequence")?
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO collector_batches (
-                run_id, first_sequence, last_sequence, event_count,
-                batch_checksum, persisted_utc_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &batch.collector_run_id,
-                to_i64(batch.first_sequence, "sequence")?,
-                to_i64(last_sequence, "sequence")?,
-                batch.events.len() as i64,
-                batch_checksum,
-                unix_time_ms()
-            ],
-        )?;
-        transaction.commit()?;
-        self.timeline_cache.borrow_mut().ingested(
-            before_changes,
-            self.connection.total_changes(),
-            batch,
-            prior_run.is_none(),
-        );
-        Ok(WindowBatchOutcome::Stored)
-    }
-
-    /// When the earliest retained application window opened, if any.
-    pub fn earliest_activity_utc_ms(&self) -> Result<Option<i64>> {
-        Ok(self.connection.query_row(
-            "SELECT MIN(opened_utc_ms) FROM window_instances",
-            [],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Windows' own surfaces recorded before they were left out. Their history
     /// stays but is not shown, as they are not applications.
     fn system_component_identities(&self) -> Result<std::collections::BTreeSet<String>> {
@@ -534,450 +396,6 @@ impl Storage {
             }
         }
         Ok(hidden)
-    }
-
-    pub fn timeline_snapshot(
-        &self,
-        range_started_utc_ms: i64,
-        range_ended_utc_ms: i64,
-    ) -> Result<TimelineSnapshot> {
-        self.timeline_snapshot_selected(range_started_utc_ms, range_ended_utc_ms, None)
-    }
-
-    fn timeline_snapshot_selected(
-        &self,
-        range_started_utc_ms: i64,
-        range_ended_utc_ms: i64,
-        source_filter: Option<&str>,
-    ) -> Result<TimelineSnapshot> {
-        if range_started_utc_ms <= 0 || range_ended_utc_ms <= range_started_utc_ms {
-            return Err(StorageError::Integrity(
-                "timeline range is invalid".to_owned(),
-            ));
-        }
-        let mut applications = BTreeMap::<String, WorkingApplication>::new();
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT instance_id, application_identity, opened_utc_ms,
-                        COALESCE(closed_utc_ms, ?2)
-                 FROM window_instances
-                 WHERE opened_utc_ms < ?2
-                   AND COALESCE(closed_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))
-                 ORDER BY opened_utc_ms, instance_id",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (instance_id, identity, opened, ended) = row?;
-                let interval =
-                    clipped_interval(opened, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                application.open_intervals.push(interval);
-                application.windows.insert(
-                    instance_id,
-                    WorkingWindow {
-                        opened_utc_ms: interval.0,
-                        ended_utc_ms: interval.1,
-                        ..WorkingWindow::default()
-                    },
-                );
-            }
-        }
-        {
-            // The window receiving input is on screen, so focused time is always
-            // displayed time even when the collector saw it before the restore.
-            let mut statement = self.connection.prepare(
-                "SELECT states.window_instance_id, instances.application_identity,
-                        states.started_utc_ms, COALESCE(states.ended_utc_ms, ?2),
-                        states.displayed OR states.focused, states.focused
-                 FROM window_state_intervals AS states
-                 JOIN window_instances AS instances
-                   ON instances.instance_id = states.window_instance_id
-                 WHERE states.started_utc_ms < ?2
-                   AND COALESCE(states.ended_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR instances.application_identity IN (SELECT value FROM json_each(?3)))",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, bool>(5)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (instance_id, identity, started, ended, displayed, focused) = row?;
-                let interval =
-                    clipped_interval(started, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                if displayed {
-                    application.displayed_intervals.push(interval);
-                }
-                if focused {
-                    application.focused_intervals.push(interval);
-                }
-                application.segments.push(TimelineSegment {
-                    started_utc_ms: interval.0,
-                    ended_utc_ms: interval.1,
-                    displayed,
-                    focused,
-                    inferred_tray: false,
-                });
-                if let Some(window) = application.windows.get_mut(&instance_id) {
-                    if displayed {
-                        window.displayed_intervals.push(interval);
-                    }
-                    if focused {
-                        window.focused_intervals.push(interval);
-                    }
-                }
-            }
-        }
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT application_identity, started_utc_ms,
-                        COALESCE(ended_utc_ms, ?2)
-                 FROM tray_background_intervals
-                 WHERE started_utc_ms < ?2
-                   AND COALESCE(ended_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (identity, started, ended) = row?;
-                let interval =
-                    clipped_interval(started, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                application.open_intervals.push(interval);
-                application.segments.push(TimelineSegment {
-                    started_utc_ms: interval.0,
-                    ended_utc_ms: interval.1,
-                    displayed: false,
-                    focused: false,
-                    inferred_tray: true,
-                });
-            }
-        }
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT focused_application_identity,
-                        SUM(keyboard_count), SUM(left_click_count),
-                        SUM(middle_click_count), SUM(right_click_count)
-                 FROM input_minute_buckets
-                 WHERE minute_started_utc_ms < ?2
-                   AND minute_started_utc_ms + 60000 > ?1
-                   AND (?3 IS NULL OR focused_application_identity IN (SELECT value FROM json_each(?3)))
-                 GROUP BY focused_application_identity",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (Some(identity), keyboard, left, middle, right) = row? else {
-                    continue;
-                };
-                let application = applications.entry(identity).or_default();
-                application.keyboard_count = nonnegative_u64(keyboard);
-                application.left_click_count = nonnegative_u64(left);
-                application.middle_click_count = nonnegative_u64(middle);
-                application.right_click_count = nonnegative_u64(right);
-            }
-        }
-
-        let hidden = self.system_component_identities()?;
-        applications.retain(|identity, _| !hidden.contains(identity));
-        let mut timeline_applications = Vec::with_capacity(applications.len());
-        for (identity, mut working) in self.merge_working_applications(applications)? {
-            working
-                .segments
-                .sort_unstable_by_key(|segment| (segment.started_utc_ms, segment.ended_utc_ms));
-            let opened_ms = union_duration_ms(&working.open_intervals);
-            let displayed_ms = union_duration_ms(&working.displayed_intervals);
-            let focused_ms = union_duration_ms(&working.focused_intervals);
-            let mut windows = working.windows.into_iter().collect::<Vec<_>>();
-            windows
-                .sort_unstable_by_key(|(instance_id, window)| (window.opened_utc_ms, *instance_id));
-            let windows = windows
-                .into_iter()
-                .enumerate()
-                .map(|(index, (_, window))| {
-                    let opened_ms = duration_ms(window.opened_utc_ms, window.ended_utc_ms);
-                    let displayed_ms = union_duration_ms(&window.displayed_intervals);
-                    let focused_ms = union_duration_ms(&window.focused_intervals);
-                    TimelineWindow {
-                        number: index + 1,
-                        opened_utc_ms: window.opened_utc_ms,
-                        ended_utc_ms: window.ended_utc_ms,
-                        opened_ms,
-                        displayed_ms,
-                        focused_ms,
-                        background_ms: opened_ms.saturating_sub(displayed_ms),
-                    }
-                })
-                .collect::<Vec<_>>();
-            timeline_applications.push(TimelineApplication {
-                display_name: self.application_display_name(&identity)?,
-                identity,
-                opened_ms,
-                displayed_ms,
-                focused_ms,
-                background_ms: opened_ms.saturating_sub(displayed_ms),
-                window_count: windows.len(),
-                keyboard_count: working.keyboard_count,
-                left_click_count: working.left_click_count,
-                middle_click_count: working.middle_click_count,
-                right_click_count: working.right_click_count,
-                windows: windows.into(),
-                segments: working.segments.into(),
-            });
-        }
-        timeline_applications.sort_by(|left, right| {
-            right
-                .focused_ms
-                .cmp(&left.focused_ms)
-                .then_with(|| right.opened_ms.cmp(&left.opened_ms))
-                .then_with(|| left.display_name.cmp(&right.display_name))
-        });
-
-        let input_totals = self.connection.query_row(
-            "SELECT COALESCE(SUM(keyboard_count), 0),
-                    COALESCE(SUM(left_click_count), 0),
-                    COALESCE(SUM(middle_click_count), 0),
-                    COALESCE(SUM(right_click_count), 0)
-             FROM input_minute_buckets
-             WHERE minute_started_utc_ms < ?2
-               AND minute_started_utc_ms + 60000 > ?1",
-            params![range_started_utc_ms, range_ended_utc_ms],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )?;
-        let mut gap_statement = self.connection.prepare(
-            "SELECT data_class, started_utc_ms, ended_utc_ms, reason
-             FROM data_availability
-             WHERE status = 'monitoring_gap' AND started_utc_ms < ?2 AND ended_utc_ms > ?1
-             ORDER BY started_utc_ms",
-        )?;
-        let gaps = gap_statement
-            .query_map(params![range_started_utc_ms, range_ended_utc_ms], |row| {
-                Ok(TimelineGap {
-                    data_class: row.get(0)?,
-                    started_utc_ms: row.get(1)?,
-                    ended_utc_ms: row.get(2)?,
-                    reason: row.get(3)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Ok(TimelineSnapshot {
-            range_started_utc_ms,
-            range_ended_utc_ms,
-            applications: timeline_applications,
-            keyboard_count: nonnegative_u64(input_totals.0),
-            left_click_count: nonnegative_u64(input_totals.1),
-            middle_click_count: nonnegative_u64(input_totals.2),
-            right_click_count: nonnegative_u64(input_totals.3),
-            recent_input_minutes: self.stored_input_minutes_near(unix_time_ms())?,
-            monitoring_gaps: gaps,
-        })
-    }
-
-    fn application_display_name(&self, identity: &str) -> Result<String> {
-        let metadata = self
-            .connection
-            .query_row(
-                "SELECT executable_path, app_user_model_id, package_identity
-                 FROM application_metadata_revisions
-                 WHERE application_identity = ?1
-                 ORDER BY effective_utc_ms DESC, revision_id DESC LIMIT 1",
-                params![identity],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((Some(path), _, _)) = &metadata
-            && let Some(name) = Path::new(path).file_stem().and_then(OsStr::to_str)
-            && !name.is_empty()
-        {
-            return Ok(name.to_owned());
-        }
-        if let Some((_, Some(app_user_model_id), _)) = &metadata {
-            return Ok(app_user_model_id.clone());
-        }
-        if let Some((_, _, Some(package_identity))) = metadata {
-            return Ok(package_identity);
-        }
-        if let Some(path) = identity.strip_prefix("path:")
-            && let Some(name) = Path::new(path).file_stem().and_then(OsStr::to_str)
-            && !name.is_empty()
-        {
-            return Ok(name.to_owned());
-        }
-        Ok(identity
-            .split_once(':')
-            .map_or(identity, |(_, value)| value)
-            .to_owned())
-    }
-
-    /// Latest recorded sources for AUMIDs that may not be registered in AppsFolder.
-    pub fn application_icon_sources(&self) -> Result<Vec<ApplicationIconSource>> {
-        let mut statement = self.connection.prepare(ICON_SOURCES_QUERY)?;
-        statement
-            .query_map([], |row| {
-                Ok(ApplicationIconSource {
-                    identity: row.get(0)?,
-                    executable_path: row.get(1)?,
-                    app_user_model_id: row.get(2)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
-    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
-        self.connection
-            .query_row(
-                "SELECT retention_days, max_detail_bytes
-                 FROM retention_policy WHERE singleton_id = 1",
-                [],
-                |row| {
-                    let days = row.get::<_, Option<i64>>(0)?;
-                    let max_bytes = row.get::<_, i64>(1)?;
-                    Ok(RetentionPolicy {
-                        days: days.and_then(|value| u32::try_from(value).ok()),
-                        max_bytes: u64::try_from(max_bytes).unwrap_or_default(),
-                    })
-                },
-            )
-            .map_err(Into::into)
-    }
-
-    pub fn set_retention_policy(&self, policy: RetentionPolicy) -> Result<()> {
-        if policy.days.is_some_and(|days| days == 0 || days > 36_500)
-            || policy.max_bytes < 1024 * 1024
-            || policy.max_bytes > i64::MAX as u64
-        {
-            return Err(StorageError::Integrity(
-                "retention policy is outside supported bounds".to_owned(),
-            ));
-        }
-        self.connection.execute(
-            "UPDATE retention_policy SET retention_days = ?1, max_detail_bytes = ?2
-             WHERE singleton_id = 1",
-            params![policy.days.map(i64::from), policy.max_bytes as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
-        let before_changes = self.connection.total_changes();
-        let policy = self.retention_policy()?;
-        // Fold the WAL back first so the released-bytes figure does not count log
-        // pages that any checkpoint would reclaim anyway. This only sharpens that
-        // figure, so a read-only (quarantined) database still runs retention as before.
-        let _ = self.checkpoint();
-        let before_bytes = database_files_bytes(&self.database_path);
-        let mut outcome = CleanupOutcome::default();
-        let activity_cutoff = policy
-            .days
-            .map(|days| now_utc_ms.saturating_sub(i64::from(days) * 86_400_000));
-        // Every timeline record removed below ends before the latest cutoff used.
-        let mut pruned_before = activity_cutoff;
-        let snapshots = self.apply_snapshot_day_retention(now_utc_ms)?;
-        outcome.report.snapshot_items = snapshots.snapshot_items;
-        outcome.report.released_bytes = snapshots.released_bytes;
-        if let Some(cutoff) = activity_cutoff {
-            outcome.merge(self.cleanup_before(cutoff, "retention_time")?);
-        }
-        // What the collector had on its way when history was deleted arrives
-        // within moments; a day later nothing more will.
-        self.connection.execute(
-            "DELETE FROM deleted_application_stretches WHERE ended_utc_ms < ?1",
-            params![now_utc_ms.saturating_sub(86_400_000)],
-        )?;
-
-        let mut compacted = false;
-        while self.exceeds_size_limit(policy.max_bytes, &mut compacted, || {
-            Ok(oldest_detail_timestamp(&self.connection)?.is_some())
-        })? {
-            let Some(oldest) = oldest_detail_timestamp(&self.connection)? else {
-                break;
-            };
-            let cutoff = oldest.saturating_add(86_400_000).min(now_utc_ms);
-            pruned_before = pruned_before.max(Some(cutoff));
-            let removed = self.cleanup_before(cutoff, "retention_space")?;
-            if removed.report.activity_items == 0 && removed.report.input_items == 0 {
-                break;
-            }
-            outcome.merge(removed);
-            compacted = false;
-        }
-
-        // Return every freed page to the file system, unless the last step already did.
-        if outcome.has_database_cleanup() && !compacted {
-            self.compact()?;
-        }
-
-        if outcome.has_any_cleanup() {
-            let released = before_bytes.saturating_sub(database_files_bytes(&self.database_path));
-            outcome.report.released_bytes = outcome.report.released_bytes.saturating_add(released);
-            if let Some(availability_id) = outcome.availability_ids.last() {
-                self.connection.execute(
-                    "UPDATE data_availability SET released_bytes = ?2
-                     WHERE availability_id = ?1",
-                    params![*availability_id, to_sql_u64(released, "released bytes")?],
-                )?;
-            }
-        }
-        self.timeline_cache.borrow_mut().pruned(
-            before_changes,
-            self.connection.total_changes(),
-            pruned_before,
-        );
-        Ok(outcome.report)
     }
 
     /// Whether the database stays over `max_bytes` once repacked. Deleted rows also
@@ -1011,11 +429,6 @@ impl Storage {
             "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
         )?;
         Ok(())
-    }
-
-    /// The bytes the space limit counts, as `apply_retention` measures them.
-    pub fn retained_bytes(&self) -> Result<u64> {
-        self.live_database_bytes()
     }
 
     /// Bytes held by pages that still store data, excluding free pages and the WAL.
@@ -1146,116 +559,6 @@ impl Storage {
             availability_ids,
         })
     }
-
-    pub fn clear_all(&self) -> Result<ClearReport> {
-        self.timeline_cache
-            .borrow_mut()
-            .clear(self.connection.total_changes());
-        self.ensure_writable()?;
-        let old_key = load_key(&self.key_path)?;
-        let new_key = random_key()?;
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Exclusive)?;
-        let tables = [
-            "system_intervals",
-            "snapshot_slot_days",
-            "snapshot_slots",
-            "snapshot_container_records",
-            "snapshot_containers",
-            "snapshot_blobs",
-            "window_state_intervals",
-            "window_instances",
-            "tray_background_intervals",
-            "input_minute_buckets",
-            "daily_physical_key_frequency",
-            "anonymous_daily_input_ledger",
-            "application_metadata_revisions",
-            "applications",
-            "collector_batches",
-            "collector_runs",
-            "runtime_health",
-            "data_availability",
-            "deleted_application_stretches",
-        ];
-        let mut deleted_rows = 0_u64;
-        for table in tables {
-            deleted_rows += transaction.execute(&format!("DELETE FROM {table}"), [])? as u64;
-        }
-        transaction.commit()?;
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
-
-        rekey(&self.connection, &new_key)?;
-        if let Err(error) = replace_key_file(&self.key_path, &new_key) {
-            let _ = rekey(&self.connection, &old_key);
-            return Err(error);
-        }
-        self.remove_all_snapshot_files()?;
-        check_integrity(&self.connection)?;
-        Ok(ClearReport { deleted_rows })
-    }
-
-    pub fn clear_all_coordinated(&self, timeout: Duration) -> Result<ClearReport> {
-        self.ensure_writable()?;
-        let request_path = self.control_directory.join(COLLECTOR_RESET_REQUEST_FILE);
-        let paused_path = self.control_directory.join(COLLECTOR_RESET_PAUSED_FILE);
-        let mut request = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&request_path)?;
-        request.write_all(b"clear-all")?;
-        request.sync_all()?;
-        drop(request);
-
-        let started = Instant::now();
-        while !paused_path.exists() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(50));
-        }
-        if !paused_path.exists() {
-            remove_file_if_present(&request_path)?;
-            let _absent_collector = timelens_ipc::SingleInstanceGuard::acquire_collector()
-                .map_err(|_| StorageError::Integrity(
-                    "collector did not acknowledge pause; original data and offline buffer were preserved".into()))?;
-            remove_file_if_present(&self.control_directory.join(COLLECTOR_SPOOL_FILE))?;
-            remove_file_if_present(&self.control_directory.join(COLLECTOR_SPOOL_KEY_FILE))?;
-            remove_file_if_present(&self.control_directory.join(COLLECTOR_TRAY_STATE_FILE))?;
-            remove_quarantined_collector_state(&self.control_directory)?;
-            return self.clear_all();
-        }
-
-        let clear_result = self.clear_all().and_then(|report| {
-            remove_quarantined_collector_state(&self.control_directory)?;
-            Ok(report)
-        });
-        remove_file_if_present(&request_path)?;
-        let resumed_at = Instant::now();
-        while paused_path.exists() && resumed_at.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(50));
-        }
-        if paused_path.exists() {
-            return Err(StorageError::Integrity(
-                "collector did not resume after clear all".to_owned(),
-            ));
-        }
-        clear_result
-    }
-
-    pub fn checkpoint(&self) -> Result<()> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
-    }
-
-    /// Gives back memory that only speeds up reading: cached views and
-    /// SQLite's page cache. Both fill again on the next read.
-    pub fn release_memory(&self) -> Result<()> {
-        self.timeline_cache
-            .borrow_mut()
-            .clear(self.connection.total_changes());
-        self.connection.execute_batch("PRAGMA shrink_memory;")?;
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -1354,6 +657,17 @@ fn union_duration_ms(intervals: &[(i64, i64)]) -> u64 {
 
 fn nonnegative_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or_default()
+}
+
+pub(crate) fn row_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value = row.get::<_, i64>(index)?;
+    u64::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
 }
 
 fn to_sql_u64(value: u64, label: &str) -> Result<i64> {
@@ -3098,6 +2412,253 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
+impl Maintenance<'_> {
+    pub fn retention_policy(&self) -> Result<RetentionPolicy> {
+        self.storage
+            .connection
+            .query_row(
+                "SELECT retention_days, max_detail_bytes
+                 FROM retention_policy WHERE singleton_id = 1",
+                [],
+                |row| {
+                    let days = row.get::<_, Option<i64>>(0)?;
+                    let max_bytes = row.get::<_, i64>(1)?;
+                    Ok(RetentionPolicy {
+                        days: days.and_then(|value| u32::try_from(value).ok()),
+                        max_bytes: u64::try_from(max_bytes).unwrap_or_default(),
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn set_retention_policy(&self, policy: RetentionPolicy) -> Result<()> {
+        if policy.days.is_some_and(|days| days == 0 || days > 36_500)
+            || policy.max_bytes < 1024 * 1024
+            || policy.max_bytes > i64::MAX as u64
+        {
+            return Err(StorageError::Integrity(
+                "retention policy is outside supported bounds".to_owned(),
+            ));
+        }
+        self.storage.connection.execute(
+            "UPDATE retention_policy SET retention_days = ?1, max_detail_bytes = ?2
+             WHERE singleton_id = 1",
+            params![policy.days.map(i64::from), policy.max_bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
+        let before_changes = self.storage.connection.total_changes();
+        let policy = self.retention_policy()?;
+        // Fold the WAL back first so the released-bytes figure does not count log
+        // pages that any checkpoint would reclaim anyway. This only sharpens that
+        // figure, so a read-only (quarantined) database still runs retention as before.
+        let _ = self.checkpoint();
+        let before_bytes = database_files_bytes(&self.storage.database_path);
+        let mut outcome = CleanupOutcome::default();
+        let activity_cutoff = policy
+            .days
+            .map(|days| now_utc_ms.saturating_sub(i64::from(days) * 86_400_000));
+        // Every timeline record removed below ends before the latest cutoff used.
+        let mut pruned_before = activity_cutoff;
+        let snapshots = self.storage.apply_snapshot_day_retention(now_utc_ms)?;
+        outcome.report.snapshot_items = snapshots.snapshot_items;
+        outcome.report.released_bytes = snapshots.released_bytes;
+        if let Some(cutoff) = activity_cutoff {
+            outcome.merge(self.storage.cleanup_before(cutoff, "retention_time")?);
+        }
+        // What the collector had on its way when history was deleted arrives
+        // within moments; a day later nothing more will.
+        self.storage.connection.execute(
+            "DELETE FROM deleted_application_stretches WHERE ended_utc_ms < ?1",
+            params![now_utc_ms.saturating_sub(86_400_000)],
+        )?;
+
+        let mut compacted = false;
+        while self
+            .storage
+            .exceeds_size_limit(policy.max_bytes, &mut compacted, || {
+                Ok(oldest_detail_timestamp(&self.storage.connection)?.is_some())
+            })?
+        {
+            let Some(oldest) = oldest_detail_timestamp(&self.storage.connection)? else {
+                break;
+            };
+            let cutoff = oldest.saturating_add(86_400_000).min(now_utc_ms);
+            pruned_before = pruned_before.max(Some(cutoff));
+            let removed = self.storage.cleanup_before(cutoff, "retention_space")?;
+            if removed.report.activity_items == 0 && removed.report.input_items == 0 {
+                break;
+            }
+            outcome.merge(removed);
+            compacted = false;
+        }
+
+        // Return every freed page to the file system, unless the last step already did.
+        if outcome.has_database_cleanup() && !compacted {
+            self.storage.compact()?;
+        }
+
+        if outcome.has_any_cleanup() {
+            let released =
+                before_bytes.saturating_sub(database_files_bytes(&self.storage.database_path));
+            outcome.report.released_bytes = outcome.report.released_bytes.saturating_add(released);
+            if let Some(availability_id) = outcome.availability_ids.last() {
+                self.storage.connection.execute(
+                    "UPDATE data_availability SET released_bytes = ?2
+                     WHERE availability_id = ?1",
+                    params![*availability_id, to_sql_u64(released, "released bytes")?],
+                )?;
+            }
+        }
+        self.storage.timeline_cache.borrow_mut().pruned(
+            before_changes,
+            self.storage.connection.total_changes(),
+            pruned_before,
+        );
+        Ok(outcome.report)
+    }
+
+    /// The bytes the space limit counts, as `apply_retention` measures them.
+    pub fn retained_bytes(&self) -> Result<u64> {
+        self.storage.live_database_bytes()
+    }
+
+    pub fn clear_all(&self) -> Result<ClearReport> {
+        self.storage
+            .timeline_cache
+            .borrow_mut()
+            .clear(self.storage.connection.total_changes());
+        self.storage.ensure_writable()?;
+        let old_key = load_key(&self.storage.key_path)?;
+        let new_key = random_key()?;
+        let transaction =
+            Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Exclusive)?;
+        let tables = [
+            "system_intervals",
+            "snapshot_slot_days",
+            "snapshot_slots",
+            "snapshot_container_records",
+            "snapshot_containers",
+            "snapshot_blobs",
+            "window_state_intervals",
+            "window_instances",
+            "tray_background_intervals",
+            "input_minute_buckets",
+            "daily_physical_key_frequency",
+            "anonymous_daily_input_ledger",
+            "application_metadata_revisions",
+            "applications",
+            "collector_batches",
+            "collector_runs",
+            "runtime_health",
+            "data_availability",
+            "deleted_application_stretches",
+        ];
+        let mut deleted_rows = 0_u64;
+        for table in tables {
+            deleted_rows += transaction.execute(&format!("DELETE FROM {table}"), [])? as u64;
+        }
+        transaction.commit()?;
+        self.storage
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+
+        rekey(&self.storage.connection, &new_key)?;
+        if let Err(error) = replace_key_file(&self.storage.key_path, &new_key) {
+            let _ = rekey(&self.storage.connection, &old_key);
+            return Err(error);
+        }
+        self.storage.remove_all_snapshot_files()?;
+        check_integrity(&self.storage.connection)?;
+        Ok(ClearReport { deleted_rows })
+    }
+
+    pub fn clear_all_coordinated(&self, timeout: Duration) -> Result<ClearReport> {
+        self.storage.ensure_writable()?;
+        let request_path = self
+            .storage
+            .control_directory
+            .join(COLLECTOR_RESET_REQUEST_FILE);
+        let paused_path = self
+            .storage
+            .control_directory
+            .join(COLLECTOR_RESET_PAUSED_FILE);
+        let mut request = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&request_path)?;
+        request.write_all(b"clear-all")?;
+        request.sync_all()?;
+        drop(request);
+
+        let started = Instant::now();
+        while !paused_path.exists() && started.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !paused_path.exists() {
+            remove_file_if_present(&request_path)?;
+            let _absent_collector = timelens_ipc::SingleInstanceGuard::acquire_collector()
+                .map_err(|_| StorageError::Integrity(
+                    "collector did not acknowledge pause; original data and offline buffer were preserved".into()))?;
+            remove_file_if_present(&self.storage.control_directory.join(COLLECTOR_SPOOL_FILE))?;
+            remove_file_if_present(
+                &self
+                    .storage
+                    .control_directory
+                    .join(COLLECTOR_SPOOL_KEY_FILE),
+            )?;
+            remove_file_if_present(
+                &self
+                    .storage
+                    .control_directory
+                    .join(COLLECTOR_TRAY_STATE_FILE),
+            )?;
+            remove_quarantined_collector_state(&self.storage.control_directory)?;
+            return self.clear_all();
+        }
+
+        let clear_result = self.clear_all().and_then(|report| {
+            remove_quarantined_collector_state(&self.storage.control_directory)?;
+            Ok(report)
+        });
+        remove_file_if_present(&request_path)?;
+        let resumed_at = Instant::now();
+        while paused_path.exists() && resumed_at.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if paused_path.exists() {
+            return Err(StorageError::Integrity(
+                "collector did not resume after clear all".to_owned(),
+            ));
+        }
+        clear_result
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        self.storage
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Gives back memory that only speeds up reading: cached views and
+    /// SQLite's page cache. Both fill again on the next read.
+    pub fn release_memory(&self) -> Result<()> {
+        self.storage
+            .timeline_cache
+            .borrow_mut()
+            .clear(self.storage.connection.total_changes());
+        self.storage
+            .connection
+            .execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3163,7 +2724,8 @@ mod tests {
             event
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 1,
                 vec![
@@ -3174,7 +2736,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            storage.application_icon_sources().unwrap(),
+            storage.timeline().icon_sources().unwrap(),
             vec![ApplicationIconSource {
                 identity: identity.into(),
                 executable_path: Some(r"C:\Apps\v2\app.exe".into()),
@@ -3217,7 +2779,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let database_path = storage.database_path().to_owned();
         drop(storage);
 
@@ -3268,7 +2830,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ai_tables, 0);
-        upgraded.verify_integrity().unwrap();
+        upgraded.maintenance().verify_integrity().unwrap();
     }
 
     #[test]
@@ -3298,7 +2860,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report_tables, 0);
-        upgraded.verify_integrity().unwrap();
+        upgraded.maintenance().verify_integrity().unwrap();
     }
 
     #[test]
@@ -3370,11 +2932,11 @@ mod tests {
             )],
         );
         assert_eq!(
-            storage.ingest_event_batch(&opened).unwrap(),
+            storage.ingest().event_batch(&opened).unwrap(),
             WindowBatchOutcome::Stored
         );
         assert_eq!(
-            storage.ingest_event_batch(&opened).unwrap(),
+            storage.ingest().event_batch(&opened).unwrap(),
             WindowBatchOutcome::Duplicate
         );
         let mut conflicting = opened.clone();
@@ -3384,10 +2946,11 @@ mod tests {
             unreachable!()
         };
         transition.window.as_mut().unwrap().focused = false;
-        let error = storage.ingest_event_batch(&conflicting).unwrap_err();
+        let error = storage.ingest().event_batch(&conflicting).unwrap_err();
         assert!(error.to_string().contains("different content"));
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 2,
                 vec![window_event(
@@ -3400,7 +2963,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 3,
                 vec![window_event(
@@ -3444,7 +3008,7 @@ mod tests {
         assert_eq!(open_states, 0);
         assert_eq!(batches, 3);
 
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         let database_path = storage.database_path().to_owned();
         drop(storage);
         let bytes = fs::read(database_path).unwrap();
@@ -3464,7 +3028,8 @@ mod tests {
             true,
         );
         storage
-            .ingest_event_batch(&event_batch(1, 1, vec![opened.clone()]))
+            .ingest()
+            .event_batch(&event_batch(1, 1, vec![opened.clone()]))
             .unwrap();
 
         let rolled_back = window_event(
@@ -3475,11 +3040,13 @@ mod tests {
             false,
         );
         let error = storage
-            .ingest_event_batch(&event_batch(1, 2, vec![rolled_back]))
+            .ingest()
+            .event_batch(&event_batch(1, 2, vec![rolled_back]))
             .unwrap_err();
         assert!(error.contradicts_durable_state());
         let skipped = storage
-            .ingest_event_batch(&event_batch(1, 3, vec![opened.clone()]))
+            .ingest()
+            .event_batch(&event_batch(1, 3, vec![opened.clone()]))
             .unwrap_err();
         assert!(skipped.contradicts_durable_state());
         assert!(!StorageError::Integrity("paused".into()).contradicts_durable_state());
@@ -3487,7 +3054,8 @@ mod tests {
         let mut restarted = opened;
         restarted.observed_at_utc_ms = 1_700_000_000_000;
         storage
-            .ingest_event_batch(&event_batch(2, 1, vec![restarted]))
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![restarted]))
             .unwrap();
     }
 
@@ -3496,7 +3064,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 1,
                 vec![
@@ -3520,7 +3089,8 @@ mod tests {
 
         // The clock went back 50 seconds before the next run started.
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 1,
                 vec![window_event(
@@ -3568,14 +3138,17 @@ mod tests {
             window_event(WindowTransitionKind::Opened, at, monotonic, true, true)
         };
         storage
-            .ingest_event_batch(&event_batch(1, 1, vec![opened(1_700_000_100_000, 10)]))
+            .ingest()
+            .event_batch(&event_batch(1, 1, vec![opened(1_700_000_100_000, 10)]))
             .unwrap();
         // The clock went back, then that run stopped before reaching the old time.
         storage
-            .ingest_event_batch(&event_batch(2, 1, vec![opened(1_700_000_050_000, 20)]))
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![opened(1_700_000_050_000, 20)]))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 2,
                 vec![window_event(
@@ -3588,7 +3161,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(3, 1, vec![opened(1_700_000_070_000, 30)]))
+            .ingest()
+            .event_batch(&event_batch(3, 1, vec![opened(1_700_000_070_000, 30)]))
             .unwrap();
 
         let gaps = storage
@@ -3622,7 +3196,8 @@ mod tests {
             )),
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 1,
                 1,
                 vec![
@@ -3639,7 +3214,8 @@ mod tests {
             .unwrap();
         // The clock went back three seconds after the run's last event.
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 1,
                 vec![window_event(
@@ -3698,7 +3274,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 1,
                 vec![window_event(
@@ -3711,7 +3288,8 @@ mod tests {
             ))
             .unwrap();
         let error = storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 2,
                 3,
                 vec![window_event(
@@ -3738,7 +3316,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 3,
                 1,
                 vec![window_event(
@@ -3751,7 +3330,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 4,
                 1,
                 vec![window_event(
@@ -3789,7 +3369,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 5,
                 1,
                 vec![window_event(
@@ -3802,7 +3383,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 6,
                 1,
                 vec![CollectorEvent {
@@ -3835,7 +3417,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 7,
                 1,
                 vec![window_event(
@@ -3875,7 +3458,8 @@ mod tests {
             })),
         };
         storage
-            .ingest_event_batch(&event_batch(7, 2, vec![input]))
+            .ingest()
+            .event_batch(&event_batch(7, 2, vec![input]))
             .unwrap();
 
         let bucket: (i64, i64, i64, i64) = storage
@@ -3916,7 +3500,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 8,
                 1,
                 vec![window_event(
@@ -3939,7 +3524,8 @@ mod tests {
             })),
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 8,
                 2,
                 vec![
@@ -3955,7 +3541,8 @@ mod tests {
             ))
             .unwrap();
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 8,
                 4,
                 vec![tray(TrayTransitionKind::Ended, 1_700_000_100_500, 510)],
@@ -4010,7 +3597,8 @@ mod tests {
             })),
         };
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 9,
                 1,
                 vec![
@@ -4025,7 +3613,7 @@ mod tests {
             ))
             .unwrap();
 
-        let timeline = storage.timeline_snapshot(base, base + 700).unwrap();
+        let timeline = storage.timeline().between(base, base + 700).unwrap();
         assert_eq!(timeline.applications.len(), 1);
         let application = &timeline.applications[0];
         assert_eq!(application.display_name, "private-marker");
@@ -4055,6 +3643,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage
+            .maintenance()
             .set_retention_policy(RetentionPolicy {
                 days: Some(1),
                 max_bytes: 100 * 1024 * 1024,
@@ -4062,7 +3651,8 @@ mod tests {
             .unwrap();
         let base = 1_699_999_980_000;
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 10,
                 1,
                 vec![
@@ -4112,7 +3702,10 @@ mod tests {
             ))
             .unwrap();
 
-        let report = storage.apply_retention(base + 2 * 86_400_000).unwrap();
+        let report = storage
+            .maintenance()
+            .apply_retention(base + 2 * 86_400_000)
+            .unwrap();
         assert!(report.activity_items > 0);
         assert!(report.input_items > 0);
         let detailed_input: i64 = storage
@@ -4155,7 +3748,7 @@ mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let live = storage.live_database_bytes().unwrap();
         assert!(live > 0);
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         assert!(live <= fs::metadata(storage.database_path()).unwrap().len());
     }
 
@@ -4214,6 +3807,7 @@ mod tests {
             "repacked={repacked} live={live}"
         );
         storage
+            .maintenance()
             .set_retention_policy(RetentionPolicy {
                 days: None,
                 max_bytes,
@@ -4221,6 +3815,7 @@ mod tests {
             .unwrap();
 
         storage
+            .maintenance()
             .apply_retention(FRAGMENTED_START + 4 * 86_400_000)
             .unwrap();
 
@@ -4267,13 +3862,17 @@ mod tests {
         assert!(free_pages() > 0);
         assert!(storage.live_database_bytes().unwrap() > 1024 * 1024);
         storage
+            .maintenance()
             .set_retention_policy(RetentionPolicy {
                 days: None,
                 max_bytes: 1024 * 1024,
             })
             .unwrap();
 
-        let report = storage.apply_retention(1_700_000_000_000).unwrap();
+        let report = storage
+            .maintenance()
+            .apply_retention(1_700_000_000_000)
+            .unwrap();
 
         assert_eq!(report.activity_items + report.input_items, 0);
         assert!(free_pages() > 0);
@@ -4323,19 +3922,19 @@ mod tests {
             days: Some(7),
             max_bytes: 50 * 1024 * 1024,
         };
-        storage.set_retention_policy(policy).unwrap();
+        storage.maintenance().set_retention_policy(policy).unwrap();
         storage.record_component_health("core", 3, None).unwrap();
         let key_path = directory.path().join(KEY_FILE);
         let old_protected_key = fs::read(&key_path).unwrap();
 
-        let report = storage.clear_all().unwrap();
+        let report = storage.maintenance().clear_all().unwrap();
         assert!(report.deleted_rows > 0);
-        assert_eq!(storage.retention_policy().unwrap(), policy);
+        assert_eq!(storage.maintenance().retention_policy().unwrap(), policy);
         assert_ne!(fs::read(&key_path).unwrap(), old_protected_key);
         drop(storage);
 
         let reopened = Storage::open(directory.path()).unwrap();
-        assert_eq!(reopened.retention_policy().unwrap(), policy);
+        assert_eq!(reopened.maintenance().retention_policy().unwrap(), policy);
         let health_rows: i64 = reopened
             .connection
             .query_row("SELECT COUNT(*) FROM runtime_health", [], |row| row.get(0))
@@ -4370,6 +3969,7 @@ mod tests {
         });
 
         let report = storage
+            .maintenance()
             .clear_all_coordinated(Duration::from_secs(2))
             .unwrap();
         collector.join().unwrap();
@@ -4394,6 +3994,7 @@ mod tests {
         }
 
         let report = storage
+            .maintenance()
             .clear_all_coordinated(Duration::from_millis(10))
             .unwrap();
         assert!(report.deleted_rows > 0);
@@ -4411,7 +4012,8 @@ mod tests {
         let storage = Storage::open(directory.path()).unwrap();
         let base = 1_700_000_500_000;
         storage
-            .ingest_event_batch(&event_batch(
+            .ingest()
+            .event_batch(&event_batch(
                 11,
                 1,
                 vec![CollectorEvent {
@@ -4427,7 +4029,7 @@ mod tests {
             ))
             .unwrap();
 
-        let timeline = storage.timeline_snapshot(base, base + 1_000).unwrap();
+        let timeline = storage.timeline().between(base, base + 1_000).unwrap();
         assert_eq!(timeline.applications.len(), 1);
         assert_eq!(timeline.applications[0].display_name, "tray-only");
         assert_eq!(timeline.applications[0].opened_ms, 1_000);
@@ -4440,7 +4042,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage.record_component_health("core", 1, None).unwrap();
-        storage.checkpoint().unwrap();
+        storage.maintenance().checkpoint().unwrap();
         drop(storage);
 
         let database_path = directory.path().join(DATABASE_FILE);
@@ -4512,7 +4114,8 @@ pub(crate) mod fixtures {
             })),
         };
         storage
-            .ingest_event_batch(&EventBatch {
+            .ingest()
+            .event_batch(&EventBatch {
                 collector_run_id: vec![1; 16],
                 first_sequence: 1,
                 events: vec![
