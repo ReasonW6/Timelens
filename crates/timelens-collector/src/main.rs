@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod collection;
+mod collector_loop;
 mod data_directory;
 mod event_wait;
 mod input_identity;
@@ -11,7 +12,7 @@ mod spool;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
-    fs::{self, OpenOptions},
+    fs::OpenOptions,
     io::Write,
     os::windows::fs::OpenOptionsExt,
     path::PathBuf,
@@ -22,9 +23,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use timelens_ipc::{
-    COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, CollectorEvent, EventBatch,
-    IdentitySource as ProtocolIdentitySource, InputMinute, IpcError, LiveInput,
-    MAX_INPUT_KEYS_PER_MINUTE, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,
+    CollectorEvent, EventBatch, IdentitySource as ProtocolIdentitySource, InputMinute, IpcError,
+    LiveInput, MAX_INPUT_KEYS_PER_MINUTE, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,
     SingleInstanceGuard, TrayTransition as ProtocolTrayTransition,
     TrayTransitionKind as ProtocolTrayTransitionKind,
     WindowObservation as ProtocolWindowObservation, WindowTransition as ProtocolWindowTransition,
@@ -33,8 +33,8 @@ use timelens_ipc::{
     trust_peer_directory,
 };
 use timelens_observer::{
-    IdentitySource as ObserverIdentitySource, InputDrain, InputMonitor, InputSampleKind,
-    MouseButton, TrayPresence, TrayTransition as ObserverTrayTransition,
+    IdentitySource as ObserverIdentitySource, InputDrain, InputSampleKind, MouseButton,
+    TrayPresence, TrayTransition as ObserverTrayTransition,
     TrayTransitionKind as ObserverTrayTransitionKind, WinEventMonitor, WindowObserver,
     WindowTransition as ObserverWindowTransition, WindowTransitionKind,
 };
@@ -89,7 +89,7 @@ fn run() -> Result<()> {
         "Timelens collector",
     );
     let pipe_name = core_pipe_name(&options)?;
-    collect_window_events(&pipe_name, data_directory.path().to_path_buf())
+    collector_loop::CollectorLoop::start(&pipe_name, data_directory.path().to_path_buf())?.run()
 }
 
 /// The core's pipe, once the core directory the task names is trusted.
@@ -104,371 +104,6 @@ fn core_pipe_name(options: &Options) -> Result<String> {
         })?;
     }
     Ok(pipe_name)
-}
-
-fn collect_window_events(pipe_name: &str, data_directory: PathBuf) -> Result<()> {
-    let mut observer = WindowObserver::new()?;
-    let monitor = WinEventMonitor::new()?;
-    let input_monitor = InputMonitor::new()?;
-    let reset_request_path = data_directory.join(COLLECTOR_RESET_REQUEST_FILE);
-    let reset_paused_path = data_directory.join(COLLECTOR_RESET_PAUSED_FILE);
-    if reset_paused_path.exists() && !reset_request_path.exists() {
-        fs::remove_file(&reset_paused_path)?;
-    }
-    let pending = PendingSpool::open_or_quarantine(&data_directory)?;
-    // Same fallback as `Filter`: an unreadable policy collects nothing rather than
-    // stopping the collector.
-    let policy = timelens_ipc::privacy::Policy::load(&data_directory).unwrap_or_else(|error| {
-        eprintln!("collection policy is unreadable; collection stays paused: {error:#}");
-        timelens_ipc::privacy::Policy {
-            paused: true,
-            ..Default::default()
-        }
-    });
-    let saved_tray = pending.load_tray_state().unwrap_or_else(|error| {
-        eprintln!("collector tray restart state is unreadable; starting without it: {error:#}");
-        Vec::new()
-    });
-    let seeds = saved_tray
-        .into_iter()
-        .filter(|t| !policy.paused && !policy.activity.contains(&t.application_identity))
-        .filter_map(|transition| {
-            observer_tray_seed(transition)
-                .inspect_err(|error| eprintln!("skipping a saved tray application: {error:#}"))
-                .ok()
-        });
-    observer.seed_tray_presence(seeds);
-    let spool = Arc::new(Mutex::new(pending));
-    let (delivery_wake, delivery_faults) = spawn_delivery_worker(
-        pipe_name.to_owned(),
-        spool.clone(),
-        reset_request_path.clone(),
-        reset_paused_path.clone(),
-    );
-    let mut live = live::LivePreview::spawn(pipe_name.to_owned(), CORE_NAMES);
-    let mut collector_run_id = new_collector_run_id()?;
-    let mut next_sequence = 1;
-    let initial = observer.reconcile_transitions()?;
-    let mut raw = initial.current;
-    let mut raw_tray = observer.current_tray_presence();
-    let (now, mono) = observer.timestamp();
-    let mut last_now = now;
-    let mut filter = collection::Filter::new(&data_directory, now, mono);
-    let mut input = InputAggregator::default();
-    let mut identities = window_identities(&raw);
-    let mut last_reconcile = timelens_observer::PollInterval::new(RECONCILE_INTERVAL);
-    publish_collection(
-        &spool,
-        &delivery_wake,
-        &mut collector_run_id,
-        &mut next_sequence,
-        &mut filter,
-        &raw,
-        &raw_tray,
-        now,
-        mono,
-    )?;
-    loop {
-        if delivery_fault_pending(&delivery_faults) {
-            if repair_delivery_fault(&spool, &delivery_faults, &collector_run_id)? {
-                // The core closes the abandoned run and records the missing span as a
-                // collector-restart gap when the new run's first batch arrives.
-                let (now, mono) = observer.timestamp();
-                last_now = now;
-                queue_restart_snapshot(
-                    &spool,
-                    &mut collector_run_id,
-                    &mut next_sequence,
-                    None,
-                    now,
-                    mono,
-                    CurrentSnapshot {
-                        windows: &filter.windows,
-                        tray: &filter.tray,
-                    },
-                )?;
-            }
-            let _ = delivery_wake.send(());
-        }
-        let stop = data_directory.join("collector-stop.request");
-        if stop.is_file() {
-            fs::remove_file(stop)?;
-            input.add_private(
-                input_monitor.drain(),
-                &identities,
-                &filter.policy,
-                filter.blocked,
-            )?;
-            // Nothing after this point is counted, so release the input hooks now.
-            drop(input_monitor);
-            let (now, mono) = observer.timestamp();
-            // The final batch still belongs to this run, so it must not go backwards.
-            let now = now.max(last_now);
-            let mut events = input.take_completed(
-                now,
-                mono,
-                LocalTimeFacts {
-                    minute_started_at_utc_ms: i64::MAX,
-                    ..local_time_facts(now)?
-                },
-            );
-            events.extend(filter.windows.iter().map(|w| CollectorEvent {
-                observed_at_utc_ms: now,
-                monotonic_ms: mono,
-                body: Some(collector_event::Body::WindowTransition(
-                    ProtocolWindowTransition {
-                        kind: ProtocolWindowTransitionKind::Closed as i32,
-                        window: Some(protocol_window(w)),
-                    },
-                )),
-            }));
-            events.extend(filter.tray.iter().map(|p| CollectorEvent {
-                observed_at_utc_ms: now,
-                monotonic_ms: mono,
-                body: Some(collector_event::Body::TrayTransition(
-                    ProtocolTrayTransition {
-                        kind: ProtocolTrayTransitionKind::Ended as i32,
-                        application_identity: p.application_identity.clone(),
-                        process_id: p.process_id,
-                        process_started_at_100ns: p.process_started_at_100ns,
-                    },
-                )),
-            }));
-            events.push(CollectorEvent {
-                observed_at_utc_ms: now,
-                monotonic_ms: mono,
-                body: Some(collector_event::Body::SystemInterval(
-                    timelens_ipc::SystemInterval {
-                        kind: "system_end".into(),
-                        started_utc_ms: now,
-                        duration_ms: 0,
-                        timezone_offset_minutes: local_time_facts(now)?.timezone_offset_minutes,
-                    },
-                )),
-            });
-            queue_events(
-                &spool,
-                &delivery_wake,
-                &mut collector_run_id,
-                &mut next_sequence,
-                &events,
-                CurrentSnapshot {
-                    windows: &[],
-                    tray: &[],
-                },
-            )?;
-            save_tray_state(&spool, &[])?;
-            let stopping = Instant::now();
-            while stopping.elapsed() < Duration::from_secs(10)
-                && !spool
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("spool lock poisoned"))?
-                    .is_empty()
-            {
-                thread::sleep(Duration::from_millis(50));
-            }
-            return Ok(());
-        }
-        if reset_request_path.exists() {
-            acknowledge_collector_reset(&reset_paused_path)?;
-            let start = Instant::now();
-            while reset_request_path.exists() {
-                monitor.wait_for_change(RESET_POLL_INTERVAL);
-                let _ = input_monitor.drain();
-                if start.elapsed() >= RESET_REQUEST_TIMEOUT
-                    && let Ok(_absent_core) = SingleInstanceGuard::acquire_core()
-                {
-                    fs::remove_file(&reset_request_path)?;
-                    break;
-                }
-            }
-            spool
-                .lock()
-                .map_err(|_| anyhow::anyhow!("spool lock poisoned"))?
-                .rotate_key()?;
-            collector_run_id = new_collector_run_id()?;
-            next_sequence = 1;
-            input = InputAggregator::default();
-            raw = observer.reconcile_transitions()?.current;
-            raw_tray = observer.current_tray_presence();
-            identities = window_identities(&raw);
-            let (now, mono) = observer.timestamp();
-            last_now = now;
-            filter = collection::Filter::new(&data_directory, now, mono);
-            publish_collection(
-                &spool,
-                &delivery_wake,
-                &mut collector_run_id,
-                &mut next_sequence,
-                &mut filter,
-                &raw,
-                &raw_tray,
-                now,
-                mono,
-            )?;
-            fs::remove_file(&reset_paused_path)?;
-            last_reconcile.mark(Instant::now());
-            continue;
-        }
-        let now = unix_time_ms();
-        let until_minute =
-            Duration::from_millis((MINUTE_MS - now.rem_euclid(MINUTE_MS)).max(1) as u64);
-        let waiting_at = Instant::now();
-        let tick = if live.wanted() {
-            live::WAKE_INTERVAL
-        } else {
-            Duration::from_secs(1)
-        };
-        let deadline = waiting_at
-            + until_minute
-                .min(last_reconcile.remaining(waiting_at))
-                .min(tick);
-        let changes = event_wait::until(deadline, |remaining| monitor.wait_for_events(remaining));
-        filter.refresh(&data_directory);
-        if changes.reconcile || last_reconcile.is_due(Instant::now()) {
-            raw = observer.reconcile_transitions()?.current;
-            raw_tray = observer.current_tray_presence();
-            identities.reconcile(&raw);
-            last_reconcile.mark(Instant::now());
-        } else if !changes.events.is_empty() {
-            let result = observer.apply_window_events(changes)?;
-            identities.apply_transitions(&result.transitions);
-            raw = result.current;
-            raw_tray = observer.current_tray_presence();
-        }
-        let (observed_now, mono) = observer.timestamp();
-        let now = match continue_run_clock(last_now, observed_now) {
-            Some(now) => now,
-            None => {
-                // The core rejects a run whose timestamps go backwards, so a clock that
-                // moved back starts a new run. Input counted so far is sealed into the
-                // old run first, at the last time that run reported.
-                eprintln!(
-                    "system clock moved back {} ms; starting a new collector run",
-                    last_now - observed_now
-                );
-                input.add_private(
-                    input_monitor.drain(),
-                    &identities,
-                    &filter.policy,
-                    filter.blocked,
-                )?;
-                let mut sealed = input.take_completed(
-                    last_now,
-                    mono,
-                    LocalTimeFacts {
-                        minute_started_at_utc_ms: i64::MAX,
-                        ..local_time_facts(last_now)?
-                    },
-                );
-                // End the old run where it last observed, even with no input pending,
-                // so the core does not count the rest of that run as unobserved.
-                sealed.push(filter.current_system_interval(
-                    last_now,
-                    mono,
-                    local_time_facts(last_now)?.timezone_offset_minutes,
-                ));
-                queue_events(
-                    &spool,
-                    &delivery_wake,
-                    &mut collector_run_id,
-                    &mut next_sequence,
-                    &sealed,
-                    CurrentSnapshot {
-                        windows: &filter.windows,
-                        tray: &filter.tray,
-                    },
-                )?;
-                input = InputAggregator::default();
-                collector_run_id = new_collector_run_id()?;
-                next_sequence = 1;
-                filter = collection::Filter::new(&data_directory, observed_now, mono);
-                queue_events(
-                    &spool,
-                    &delivery_wake,
-                    &mut collector_run_id,
-                    &mut next_sequence,
-                    &[CollectorEvent {
-                        observed_at_utc_ms: observed_now,
-                        monotonic_ms: mono,
-                        body: Some(collector_event::Body::SystemInterval(
-                            timelens_ipc::SystemInterval {
-                                kind: "clock_discontinuity".into(),
-                                started_utc_ms: observed_now,
-                                duration_ms: 0,
-                                timezone_offset_minutes: local_time_facts(observed_now)?
-                                    .timezone_offset_minutes,
-                            },
-                        )),
-                    }],
-                    CurrentSnapshot {
-                        windows: &[],
-                        tray: &[],
-                    },
-                )?;
-                observed_now
-            }
-        };
-        last_now = now;
-        publish_collection(
-            &spool,
-            &delivery_wake,
-            &mut collector_run_id,
-            &mut next_sequence,
-            &mut filter,
-            &raw,
-            &raw_tray,
-            now,
-            mono,
-        )?;
-        let local = local_time_facts(now)?;
-        input.add_private(
-            input_monitor.drain(),
-            &identities,
-            &filter.policy,
-            filter.blocked,
-        )?;
-        identities.settled();
-        if input.take_new_overflow() {
-            let gap = CollectorEvent {
-                observed_at_utc_ms: now,
-                monotonic_ms: mono,
-                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
-                    started_at_utc_ms: local.minute_started_at_utc_ms,
-                    reason: MonitoringGapReason::InputOverflow as i32,
-                })),
-            };
-            queue_events(
-                &spool,
-                &delivery_wake,
-                &mut collector_run_id,
-                &mut next_sequence,
-                &[gap],
-                CurrentSnapshot {
-                    windows: &filter.windows,
-                    tray: &filter.tray,
-                },
-            )?;
-        }
-        let completed = input.take_completed(now, mono, local);
-        if live.due() {
-            live.offer(input.live(local, live.keys()));
-        }
-        if !completed.is_empty() {
-            queue_events(
-                &spool,
-                &delivery_wake,
-                &mut collector_run_id,
-                &mut next_sequence,
-                &completed,
-                CurrentSnapshot {
-                    windows: &filter.windows,
-                    tray: &filter.tray,
-                },
-            )?;
-            identities = window_identities(&raw);
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

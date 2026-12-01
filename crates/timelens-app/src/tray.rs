@@ -510,7 +510,8 @@ pub fn install(
                                 let s = storage
                                     .lock()
                                     .map_err(|_| anyhow!("storage lock poisoned"))?;
-                                s.control_directory().join("collector-stop.request")
+                                s.control_directory()
+                                    .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE)
                             };
                             std::fs::write(&stop, b"stop")?;
                             let start = std::time::Instant::now();

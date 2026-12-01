@@ -7,13 +7,13 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid " · {} 个时段没有拍摄"
 msgid_plural " · {} 个时段没有拍摄"
 msgstr[0] " · {} slot not captured"
 msgstr[1] " · {} slots not captured"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid " · 显示最近 {} 条"
 msgstr " · showing the latest {}"
 
@@ -25,7 +25,7 @@ msgstr "%b %-d"
 msgid "%-m月%-d日 "
 msgstr "%b %-d "
 
-#: main.rs timeline_ui.rs
+#: labels.rs timeline_ui.rs
 msgid "%-m月%-d日 %H:%M"
 msgstr "%b %-d %H:%M"
 
@@ -33,11 +33,11 @@ msgstr "%b %-d %H:%M"
 msgid "%-m月%-d日 {}"
 msgstr "{}, %b %-d"
 
-#: history.rs main.rs timeline_ui.rs timeline_view.rs
+#: history.rs maintenance_ui.rs timeline_ui.rs timeline_view.rs
 msgid "%Y年%-m月%-d日"
 msgstr "%b %-d, %Y"
 
-#: main.rs
+#: labels.rs
 msgid "%Y年%-m月%-d日 %H:%M"
 msgstr "%b %-d, %Y %H:%M"
 
@@ -45,11 +45,11 @@ msgstr "%b %-d, %Y %H:%M"
 msgid "%Y年%-m月%-d日 {}"
 msgstr "{}, %b %-d, %Y"
 
-#: main.rs
+#: apps_ui.rs
 msgid "0 次"
 msgstr "0 presses"
 
-#: main.rs
+#: apps_ui.rs
 msgid "0 秒"
 msgstr "0s"
 
@@ -93,7 +93,7 @@ msgstr "The Timelens startup task path is wrong"
 msgid "Timelens 备份"
 msgstr "Timelens backup"
 
-#: data_ui.rs main.rs
+#: data_ui.rs snapshot_ui.rs
 msgid "Timelens 快照"
 msgstr "Timelens snapshot"
 
@@ -151,19 +151,19 @@ msgid_plural "{} {} 次"
 msgstr[0] "{} {} time"
 msgstr[1] "{} {} times"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} · {} 次"
 msgstr "{} · ×{}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} · 当前允许"
 msgstr "{} · currently allowed"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} · 当前已排除"
 msgstr "{} · currently excluded"
 
-#: main.rs
+#: labels.rs
 msgid "{} · 每 {} 分钟 · {} · {} / {}"
 msgstr "{} · every {} min · {} · {} / {}"
 
@@ -181,7 +181,7 @@ msgstr[1] "{} apps"
 msgid "{} 全天"
 msgstr "{}, all day"
 
-#: main.rs
+#: labels.rs
 msgid "{} 天"
 msgid_plural "{} 天"
 msgstr[0] "{} day"
@@ -191,17 +191,17 @@ msgstr[1] "{} days"
 msgid "{} 已存在且不是空文件夹。Timelens 不会合并或覆盖已有数据，请换一个位置"
 msgstr "{} exists and is not an empty folder. Timelens never merges or overwrites existing data; choose another location"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} 张快照"
 msgid_plural "{} 张快照"
 msgstr[0] "{} snapshot"
 msgstr[1] "{} snapshots"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "{} 期间的 {} 个时段没有拍摄：{}"
 msgstr "{1} slots during {0} not captured: {2}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "{} 次"
 msgid_plural "{} 次"
 msgstr[0] "{} press"
@@ -225,27 +225,27 @@ msgstr "{}, {}"
 msgid "{}、{} 等 {} 个"
 msgstr "{}, {} and others ({})"
 
-#: main.rs
+#: labels.rs
 msgid "{}。数据库超过 {} 时，从最早的一天开始清理。"
 msgstr "{}. Once the database exceeds {}, the oldest day is cleaned up first."
 
-#: main.rs
+#: labels.rs
 msgid "{}分"
 msgstr "{}m"
 
-#: main.rs
+#: labels.rs
 msgid "{}分{}秒"
 msgstr "{}m {}s"
 
-#: main.rs
+#: labels.rs
 msgid "{}小时"
 msgstr "{}h"
 
-#: main.rs
+#: labels.rs
 msgid "{}小时{}分"
 msgstr "{}h {}m"
 
-#: main.rs
+#: labels.rs
 msgid "{}秒"
 msgstr "{}s"
 
@@ -303,7 +303,7 @@ msgstr "An app can't merge with itself. Choose another app."
 msgid "不记录活动"
 msgstr "No activity"
 
-#: history.rs main.rs
+#: history.rs labels.rs
 msgid "不记录的应用"
 msgstr "Excluded apps"
 
@@ -327,7 +327,7 @@ msgstr "The app and the collector disagree on start at sign-in. Turn the switch 
 msgid "主题设置未能保存：{}"
 msgstr "Could not save the theme: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "之后"
 msgstr "Later"
 
@@ -339,15 +339,15 @@ msgstr "Today"
 msgid "今天 · "
 msgstr "Today · "
 
-#: main.rs
+#: apps_ui.rs
 msgid "仍打开"
 msgstr "Still open"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "从左侧选择一张快照预览"
 msgstr "Choose a snapshot on the left to preview"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "会话断开"
 msgstr "Session disconnected"
 
@@ -363,29 +363,29 @@ msgstr "Save backup"
 msgid "保存失败"
 msgstr "Save failed"
 
-#: main.rs
+#: labels.rs
 msgid "保留 {} 天"
 msgid_plural "保留 {} 天"
 msgstr[0] "Keep {} day"
 msgstr[1] "Keep {} days"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "保留策略失败：{}"
 msgstr "Retention failed: {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "保留策略已更新；清理快照 {} 项、活动 {} 项、输入 {} 项"
 msgstr "Retention updated; cleaned up {} snapshots, {} activity items, {} input items"
 
-#: main.rs
+#: labels.rs
 msgid "保留策略已清理"
 msgstr "Cleaned up by retention"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "先在主界面选择应用"
 msgstr "Choose an app in the main window first"
 
-#: main.rs
+#: labels.rs
 msgid "全部显示器"
 msgstr "All displays"
 
@@ -409,7 +409,7 @@ msgstr "Switch incomplete; the original data stays in use. The verified copy is 
 msgid "切换记录状态失败"
 msgstr "Failed to switch recording state"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "列表刷新失败：{}"
 msgstr "List refresh failed: {}"
 
@@ -417,7 +417,7 @@ msgstr "List refresh failed: {}"
 msgid "删除数据前必须先停止采集器"
 msgstr "Stop the collector before deleting data"
 
-#: history.rs main.rs timeline_ui.rs
+#: history.rs timeline_ui.rs ui_tick.rs
 msgid "刷新失败：{}"
 msgstr "Refresh failed: {}"
 
@@ -435,11 +435,11 @@ msgstr[1] "Could not delete {} files in the original location; you can check the
 msgid "原位置的数据已清理，记录已恢复。"
 msgstr "The original location is cleaned up and recording has resumed."
 
-#: history.rs main.rs
+#: history.rs snapshot_ui.rs
 msgid "原因未知"
 msgstr "Unknown reason"
 
-#: main.rs
+#: ui_tick.rs
 msgid "发现数据损坏，已停止写入。请进入恢复界面，保留原件并恢复到新目录。"
 msgstr "Damaged data found; writing has stopped. Open recovery, keep the original and recover to a new folder."
 
@@ -453,13 +453,13 @@ msgid_plural "另有 {} 次按键不在这张键盘图上，例如 Home、Delete
 msgstr[0] "{} more press isn't on this keyboard map, such as editing keys like Home and Delete or input method keys."
 msgstr[1] "{} more presses aren't on this keyboard map, such as editing keys like Home and Delete or input method keys."
 
-#: main.rs
+#: apps_ui.rs
 msgid "另有 {} 段未列出"
 msgid_plural "另有 {} 段未列出"
 msgstr[0] "{} more not listed"
 msgstr[1] "{} more not listed"
 
-#: main.rs
+#: labels.rs
 msgid "可用空间低于 2 GB"
 msgstr "Less than 2 GB of free space"
 
@@ -539,7 +539,7 @@ msgstr "Matches {}"
 msgid "图片哈希无效"
 msgstr "Invalid image hash"
 
-#: main.rs
+#: labels.rs
 msgid "图片损坏，无法恢复"
 msgstr "The image is damaged and cannot be recovered"
 
@@ -569,7 +569,7 @@ msgstr "Backup restored and verified."
 msgid "备份数据库版本无效"
 msgstr "Invalid backup database version"
 
-#: main.rs
+#: labels.rs
 msgid "备份未包含图片"
 msgstr "The backup has no images"
 
@@ -585,11 +585,11 @@ msgstr "The backup path is invalid"
 msgid "存储锁不可用"
 msgstr "Storage lock unavailable"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "安全桌面"
 msgstr "Secure desktop"
 
-#: main.rs
+#: labels.rs
 msgid "安全桌面/UAC"
 msgstr "Secure desktop/UAC"
 
@@ -609,7 +609,7 @@ msgstr "Integrity and foreign key checks passed"
 msgid "导出 Timelens 文件"
 msgstr "Export Timelens file"
 
-#: main.rs
+#: apps_ui.rs
 msgid "导出失败：{}"
 msgstr "Export failed: {}"
 
@@ -627,23 +627,23 @@ msgid_plural "将删除「{}」的 {} 个窗口实例。"
 msgstr[0] "{1} window instance of \"{0}\" will be deleted."
 msgstr[1] "{1} window instances of \"{0}\" will be deleted."
 
-#: main.rs
+#: apps_ui.rs
 msgid "尚无应用数据"
 msgstr "No app data yet"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "屏 {}"
 msgstr "Display {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已从快照排除名单恢复所选应用"
 msgstr "The selected app is off the snapshot exclusion list"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已保存 · {}"
 msgstr "Saved · {}"
 
-#: main.rs
+#: labels.rs
 msgid "已停用"
 msgstr "Off"
 
@@ -651,7 +651,7 @@ msgstr "Off"
 msgid "已关闭开机自启动"
 msgstr "Start at sign-in turned off"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已删除 {} 张快照，释放 {}"
 msgid_plural "已删除 {} 张快照，释放 {}"
 msgstr[0] "Deleted {} snapshot, freed {}"
@@ -661,11 +661,11 @@ msgstr[1] "Deleted {} snapshots, freed {}"
 msgid "已删除「{}」的历史"
 msgstr "Deleted the history of \"{}\""
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已删除所选快照"
 msgstr "Deleted the selected snapshot"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已删除所选快照；旧加密数据稍后清理：{}"
 msgstr "Deleted the selected snapshot; old encrypted data is cleaned up later: {}"
 
@@ -677,11 +677,11 @@ msgstr "Administrator approval cancelled; start at sign-in is unchanged"
 msgid "已合并「{}」，原始记录不改写"
 msgstr "Merged \"{}\"; original records stay unchanged"
 
-#: main.rs
+#: labels.rs
 msgid "已启用"
 msgstr "On"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已将所选应用加入独立快照排除名单"
 msgstr "Added the selected app to the snapshot exclusion list"
 
@@ -697,21 +697,21 @@ msgstr "Start at sign-in turned on"
 msgid "已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。"
 msgstr "Recovered {} rows; {} known invalid rows, {} tables that could not be fully read, {} missing images. Collection and snapshots are paused; check the exclusion rules first."
 
-#: main.rs
+#: labels.rs
 msgid "已手动删除"
 msgstr "Deleted by hand"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已拍摄 {} 的快照"
 msgstr "Captured a snapshot of {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已拍摄 {} 的快照 {} 张；{} 块屏幕没有拍摄：{}"
 msgid_plural "已拍摄 {} 的快照 {} 张；{} 块屏幕没有拍摄：{}"
 msgstr[0] "Captured {0}: {1} saved; {2} screen not captured: {3}"
 msgstr[1] "Captured {0}: {1} saved; {2} screens not captured: {3}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "已拍摄 {} 的快照，共 {} 张"
 msgstr "Captured snapshots of {}, {} in total"
 
@@ -719,7 +719,7 @@ msgstr "Captured snapshots of {}, {} in total"
 msgid "已显示保留期内的全部记录"
 msgstr "Showing all records within retention"
 
-#: collection_ui.rs history.rs main.rs tray.rs
+#: collection_ui.rs history.rs labels.rs tray.rs
 msgid "已暂停记录"
 msgstr "Recording paused"
 
@@ -731,23 +731,23 @@ msgstr "Recording paused · {}"
 msgid "已更新「{}」的规则，立即生效，不影响已有记录"
 msgstr "Updated the rules for \"{}\"; they apply now and don't affect existing records"
 
-#: main.rs
+#: apps_ui.rs
 msgid "已清理 {} 段"
 msgid_plural "已清理 {} 段"
 msgstr[0] "Cleaned up {} entry"
 msgstr[1] "Cleaned up {} entries"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "已清空 {} 行本地数据并轮换数据密钥"
 msgid_plural "已清空 {} 行本地数据并轮换数据密钥"
 msgstr[0] "Cleared {} row of local data and rotated the data key"
 msgstr[1] "Cleared {} rows of local data and rotated the data key"
 
-#: main.rs
+#: timeline_ui.rs
 msgid "已用 {} · 最早可回看到 {}"
 msgstr "{} used · back to {}"
 
-#: main.rs
+#: timeline_ui.rs
 msgid "已用 {} · 还没有活动记录"
 msgstr "{} used · no activity yet"
 
@@ -763,7 +763,7 @@ msgstr "Merge undone; the rules from before the merge are back"
 msgid "已设置的数据位置不可用：{}。请连接原磁盘或进入恢复界面。"
 msgstr "The configured data location is unavailable: {}. Connect the original disk or open recovery."
 
-#: main.rs
+#: collector_link.rs
 msgid "已验证采集器 · PID {} · {}"
 msgstr "Verified collector · PID {} · {}"
 
@@ -775,7 +775,7 @@ msgstr "Programs"
 msgid "开机自启动仅在安装版中可用"
 msgstr "Start at sign-in is only available in the installed version"
 
-#: main.rs
+#: labels.rs
 msgid "当前显示器"
 msgstr "Current display"
 
@@ -795,11 +795,11 @@ msgstr "Snapshot pixels cannot be verified"
 msgid "快照像素校验失败"
 msgstr "Snapshot pixel verification failed"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照列表刷新失败：{}"
 msgstr "Snapshot list refresh failed: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照删除失败：{}"
 msgstr "Snapshot deletion failed: {}"
 
@@ -811,11 +811,11 @@ msgstr "Invalid snapshot hash"
 msgid "快照已导出到 {}"
 msgstr "Snapshot exported to {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照策略失败：{}"
 msgstr "Snapshot settings failed: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照策略已更新；固定周期从现在重新开始"
 msgstr "Snapshot settings updated; the schedule restarts from now"
 
@@ -823,7 +823,7 @@ msgstr "Snapshot settings updated; the schedule restarts from now"
 msgid "快照记录无效"
 msgstr "Invalid snapshot record"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "快照设置刷新失败：{}"
 msgstr "Snapshot settings refresh failed: {}"
 
@@ -863,7 +863,7 @@ msgstr "The chosen time range isn't available"
 msgid "所选时段还没有开始，请选择当前时刻之前的开始时间"
 msgstr "That range hasn't started yet; choose a start time before now"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "所选记录没有可删除的图片"
 msgstr "The selected record has no image to delete"
 
@@ -871,13 +871,13 @@ msgstr "The selected record has no image to delete"
 msgid "打开 Timelens"
 msgstr "Open Timelens"
 
-#: main.rs
+#: apps_ui.rs
 msgid "打开 {} · 显示 {} · {} 个窗口"
 msgid_plural "打开 {} · 显示 {} · {} 个窗口"
 msgstr[0] "Open {} · displayed {} · {} window"
 msgstr[1] "Open {} · displayed {} · {} windows"
 
-#: main.rs
+#: apps_ui.rs
 msgid "打开 {} · 显示 {} · 后台 {}"
 msgstr "Open {} · displayed {} · background {}"
 
@@ -889,27 +889,27 @@ msgstr "Failed to open the window: {}"
 msgid "托盘锁不可用"
 msgstr "Tray lock unavailable"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "批量删除失败：{}"
 msgstr "Bulk delete failed: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "拍摄失败：{}"
 msgstr "Capture failed: {}"
 
-#: main.rs
+#: labels.rs
 msgid "捕获失败"
 msgstr "Capture failed"
 
-#: main.rs
+#: labels.rs
 msgid "损坏恢复时丢失"
 msgstr "Lost in damage recovery"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "排除设置失败：{}"
 msgstr "Exclusion setting failed: {}"
 
-#: main.rs
+#: ui_tick.rs
 msgid "握手失败：{}"
 msgstr "Handshake failed: {}"
 
@@ -933,7 +933,7 @@ msgstr "Invalid data location setting format"
 msgid "数据位置设置过大"
 msgstr "The data location setting is too large"
 
-#: main.rs
+#: ui_tick.rs
 msgid "数据已变更，请重新选择快照"
 msgstr "Data changed; choose a snapshot again"
 
@@ -949,7 +949,7 @@ msgstr "Database referential integrity check failed"
 msgid "数据库版本与备份清单不一致"
 msgstr "The database version doesn't match the backup manifest"
 
-#: main.rs
+#: collector_link.rs
 msgid "数据库状态写入失败：{}"
 msgstr "Failed to write database state: {}"
 
@@ -1037,7 +1037,7 @@ msgstr "Cannot read the original database schema"
 msgid "无法进入恢复：{}"
 msgstr "Cannot open recovery: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "无法选择位置：{}"
 msgstr "Cannot choose the location: {}"
 
@@ -1053,7 +1053,7 @@ msgstr "The date can't be after today"
 msgid "日期未知"
 msgstr "Date unknown"
 
-#: main.rs timeline_ui.rs
+#: labels.rs timeline_ui.rs
 msgid "时间不可用"
 msgstr "Time unavailable"
 
@@ -1065,7 +1065,7 @@ msgstr "Time unknown"
 msgid "明天 {} 自动继续"
 msgstr "Resumes tomorrow at {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "明确缺口 {} 段"
 msgid_plural "明确缺口 {} 段"
 msgstr[0] "{} monitoring gap"
@@ -1123,7 +1123,7 @@ msgstr "Pause recording"
 msgid "更改开机自启动失败（{}），请确认 Timelens 安装完整后重试"
 msgstr "Failed to change start at sign-in ({}); make sure Timelens is fully installed and try again"
 
-#: main.rs
+#: apps_ui.rs
 msgid "更早"
 msgstr "Earlier"
 
@@ -1165,7 +1165,7 @@ msgstr "No Timelens startup task found; use the installed version"
 msgid "未找到 Timelens 采集器启动任务，请重新安装"
 msgstr "No Timelens collector startup task found; please reinstall"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "未知原因"
 msgstr "Unknown reason"
 
@@ -1177,7 +1177,7 @@ msgstr "Unknown recovery action"
 msgid "未知操作"
 msgstr "Unknown action"
 
-#: main.rs
+#: apps_ui.rs
 msgid "未观察 {}"
 msgstr "Unobserved {}"
 
@@ -1191,7 +1191,7 @@ msgid_plural "校验通过 · 备份创建于 {} · {} 个文件 · {}。\n来�
 msgstr[0] "Verified · backup created {} · {} file · {}.\nSource: {}"
 msgstr[1] "Verified · backup created {} · {} files · {}.\nSource: {}"
 
-#: collection_ui.rs main.rs
+#: collection_ui.rs labels.rs
 msgid "桌面空闲"
 msgstr "Desktop idle"
 
@@ -1215,11 +1215,11 @@ msgstr "Switching to the new location…"
 msgid "正在复制 {} / {}"
 msgstr "Copying {} / {}"
 
-#: main.rs
+#: ui_tick.rs
 msgid "正在安全暂停采集器…"
 msgstr "Safely pausing the collector…"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "正在打开…"
 msgstr "Opening…"
 
@@ -1227,7 +1227,7 @@ msgstr "Opening…"
 msgid "正在搜索最近一个月… 已查 {}/{} 天，找到 {} 段"
 msgstr "Searching the last month… {}/{} days checked, {} found"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "正在暂停采集器并轮换全部数据密钥…"
 msgstr "Pausing the collector and rotating all data keys…"
 
@@ -1247,19 +1247,19 @@ msgstr "Recording"
 msgid "正在读取启动设置…"
 msgstr "Reading startup settings…"
 
-#: main.rs
+#: labels.rs
 msgid "永久"
 msgstr "Forever"
 
-#: main.rs
+#: labels.rs
 msgid "永久保留"
 msgstr "Kept forever"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "没有拍摄：{}"
 msgstr "Not captured: {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "没有缺失数据"
 msgstr "No missing data"
 
@@ -1275,15 +1275,15 @@ msgstr "Activity exclusion"
 msgid "清单与 ZIP 内容不一致"
 msgstr "The manifest doesn't match the ZIP contents"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "清理失败：{}"
 msgstr "Cleanup failed: {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "清理完成：快照 {} 项、活动 {} 项、输入 {} 项、释放 {}"
 msgstr "Cleanup done: {} snapshots, {} activity items, {} input items, freed {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "清空失败：{}"
 msgstr "Clearing failed: {}"
 
@@ -1291,7 +1291,7 @@ msgstr "Clearing failed: {}"
 msgid "独立密码不能为空或超过 1024 字节"
 msgstr "The password can't be empty or longer than 1024 bytes"
 
-#: main.rs
+#: apps_ui.rs
 msgid "现在"
 msgstr "Now"
 
@@ -1299,7 +1299,7 @@ msgstr "Now"
 msgid "用户关闭了数据恢复窗口；原件仍保留"
 msgstr "The data recovery window was closed; the original is kept"
 
-#: main.rs
+#: labels.rs
 msgid "用户已删除"
 msgstr "Deleted by user"
 
@@ -1331,7 +1331,7 @@ msgstr "Until tomorrow"
 msgid "睡眠"
 msgstr "Sleep"
 
-#: main.rs
+#: labels.rs
 msgid "睡眠/恢复"
 msgstr "Sleep/resume"
 
@@ -1343,15 +1343,15 @@ msgstr "Invalid disk root path"
 msgid "空闲"
 msgstr "Idle"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "空间上限保存失败：{}"
 msgstr "Failed to save the space limit: {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "空间上限已改为 {}"
 msgstr "Space limit set to {}"
 
-#: main.rs
+#: maintenance_ui.rs
 msgid "空间上限已改为 {}；清理活动 {} 项、输入 {} 项"
 msgstr "Space limit set to {}; cleaned up {} activity items and {} input items"
 
@@ -1383,7 +1383,7 @@ msgstr "Waiting for administrator approval…"
 msgid "系统托盘初始化失败"
 msgstr "System tray setup failed"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "系统时间跳变"
 msgstr "System clock jump"
 
@@ -1395,7 +1395,7 @@ msgstr "System shut down normally"
 msgid "结束时间需要晚于开始时间"
 msgstr "The end time must be after the start time"
 
-#: main.rs
+#: apps_ui.rs
 msgid "统计已导出到 {}"
 msgstr "Statistics exported to {}"
 
@@ -1403,7 +1403,7 @@ msgstr "Statistics exported to {}"
 msgid "继续记录"
 msgstr "Resume recording"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "缺失 · {}"
 msgstr "Missing · {}"
 
@@ -1421,7 +1421,7 @@ msgid_plural "记录中断 {} 次"
 msgstr[0] "{} recording gap"
 msgstr[1] "{} recording gaps"
 
-#: history.rs main.rs
+#: history.rs labels.rs
 msgid "记录过多，部分丢失"
 msgstr "Too many records; some were lost"
 
@@ -1429,7 +1429,7 @@ msgstr "Too many records; some were lost"
 msgid "语言设置未能保存：{}"
 msgstr "Could not save the language: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "请先在主界面选择一个应用"
 msgstr "Choose an app in the main window first"
 
@@ -1513,7 +1513,7 @@ msgstr "Failed to read history: {}"
 msgid "读取各应用的时间失败：{}"
 msgstr "Failed to read app times: {}"
 
-#: main.rs
+#: ui_tick.rs
 msgid "读取应用统计失败：{}"
 msgstr "Failed to read app statistics: {}"
 
@@ -1525,11 +1525,11 @@ msgstr "Failed to read statistics: {}"
 msgid "读取规则失败：{}"
 msgstr "Failed to read rules: {}"
 
-#: main.rs
+#: labels.rs
 msgid "超过保留期，已清理"
 msgstr "Past retention, cleaned up"
 
-#: main.rs
+#: labels.rs
 msgid "超过空间上限，已清理"
 msgstr "Over the space limit, cleaned up"
 
@@ -1537,7 +1537,7 @@ msgstr "Over the space limit, cleaned up"
 msgid "载入更早的记录"
 msgstr "Load earlier records"
 
-#: main.rs
+#: labels.rs
 msgid "输入计数溢出"
 msgstr "Input count overflow"
 
@@ -1547,7 +1547,7 @@ msgid_plural "还剩 {} 分钟"
 msgstr[0] "{} minute left"
 msgstr[1] "{} minutes left"
 
-#: main.rs
+#: apps_ui.rs
 msgid "还没有可导出的记录"
 msgstr "Nothing to export yet"
 
@@ -1559,15 +1559,15 @@ msgstr "This day is before the earliest record"
 msgid "这一天没有记录"
 msgstr "Nothing recorded on this day"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "这个时段没有拍摄：{}"
 msgstr "This slot wasn't captured: {}"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "这段时间没有快照"
 msgstr "No snapshots in this period"
 
-#: main.rs
+#: labels.rs
 msgid "远程会话"
 msgstr "Remote session"
 
@@ -1587,7 +1587,7 @@ msgstr "Quit incomplete: {}"
 msgid "退出（停止记录）…"
 msgstr "Quit (stop recording)…"
 
-#: main.rs
+#: timeline_ui.rs
 msgid "选中 {} · {} 个应用"
 msgid_plural "选中 {} · {} 个应用"
 msgstr[0] "Selected {} · {} app"
@@ -1625,7 +1625,7 @@ msgstr "The collector could not finish stopping; please try again"
 msgid "采集器未运行"
 msgstr "Collector not running"
 
-#: main.rs
+#: labels.rs
 msgid "采集器没有运行记录"
 msgstr "Collector wasn't running"
 
@@ -1633,15 +1633,15 @@ msgstr "Collector wasn't running"
 msgid "采集器目录不可用"
 msgstr "Collector folder unavailable"
 
-#: main.rs
+#: labels.rs
 msgid "采集器重启"
 msgstr "Collector restart"
 
-#: collection_ui.rs history.rs main.rs
+#: collection_ui.rs history.rs labels.rs
 msgid "锁屏"
 msgstr "Locked"
 
-#: main.rs
+#: apps_ui.rs
 msgid "键盘 0 · 鼠标 0"
 msgstr "Keyboard 0 · Mouse 0"
 
@@ -1649,11 +1649,11 @@ msgstr "Keyboard 0 · Mouse 0"
 msgid "键盘 {} · 左键 {} · 中键 {} · 右键 {}"
 msgstr "Keyboard {} · Left {} · Middle {} · Right {}"
 
-#: main.rs
+#: apps_ui.rs
 msgid "键盘 {} · 鼠标 {}"
 msgstr "Keyboard {} · Mouse {}"
 
-#: main.rs
+#: labels.rs
 msgid "隐私排除"
 msgstr "Privacy exclusion"
 
@@ -1661,7 +1661,7 @@ msgstr "Privacy exclusion"
 msgid "需要将数据结构从版本 {} 升级到 {}。这会重建快照与缺失记录的约束，保留全部记录。升级期间会锁定数据库，并建立临时加密安全副本；检查成功后删除副本，失败自动回滚。"
 msgstr "The data schema needs upgrading from version {} to {}. This rebuilds the constraints for snapshots and missing records and keeps every record. The database is locked during the upgrade and a temporary encrypted safety copy is made; the copy is deleted once checks pass, and any failure rolls back automatically."
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "预览失败：{}"
 msgstr "Preview failed: {}"
 
@@ -1669,7 +1669,7 @@ msgstr "Preview failed: {}"
 msgid "，其中 {} 没有聚焦记录"
 msgstr ", {} of it without focus"
 
-#: main.rs
+#: snapshot_ui.rs
 msgid "；旧加密数据稍后清理：{}"
 msgstr "; old encrypted data is cleaned up later: {}"
 
@@ -1693,7 +1693,7 @@ msgstr "Deleted this stretch of \"{}\""
 msgid "这段时间没有可删除的记录"
 msgstr "Nothing was recorded here to delete"
 
-#: main.rs
+#: apps_ui.rs
 msgid "另有 {} 个打开不到 {} 秒的应用未显示"
 msgid_plural "另有 {} 个打开不到 {} 秒的应用未显示"
 msgstr[0] "{} more application open under {} seconds is not shown"

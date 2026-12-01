@@ -30,6 +30,8 @@ pub const NONCE_BYTES: usize = 32;
 pub const COLLECTOR_RUN_ID_BYTES: usize = 16;
 pub const COLLECTOR_RESET_REQUEST_FILE: &str = "collector-reset.request";
 pub const COLLECTOR_RESET_PAUSED_FILE: &str = "collector-reset.paused";
+/// The core writes this to ask the collector to finish its run and exit.
+pub const COLLECTOR_STOP_REQUEST_FILE: &str = "collector-stop.request";
 pub const COLLECTOR_SPOOL_FILE: &str = "collector.spool";
 pub const COLLECTOR_SPOOL_KEY_FILE: &str = "collector-spool-key.dpapi";
 pub const COLLECTOR_TRAY_STATE_FILE: &str = "collector-tray-state.dpapi";

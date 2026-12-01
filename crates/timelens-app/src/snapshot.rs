@@ -1,4 +1,4 @@
-use crate::i18n::tr;
+use crate::{i18n::tr, storage_lock::lock_storage};
 use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
@@ -1271,10 +1271,6 @@ fn tone_map_scrgb(value: f32) -> u8 {
         1.055 * mapped.powf(1.0 / 2.4) - 0.055
     };
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-fn lock_storage(storage: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
-    storage.lock().map_err(|_| anyhow!("storage lock poisoned"))
 }
 
 fn unix_time_ms() -> i64 {
