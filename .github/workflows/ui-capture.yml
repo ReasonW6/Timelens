@@ -117,7 +117,7 @@ jobs:
           if ($p.ExitCode -ne 0) { Write-Error "the standard-user run exited with $($p.ExitCode)"; exit 1 }
           if ($bmps.Count -eq 0) { Write-Error 'no frames were written'; exit 1 }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && github.event_name != 'push'
         with:
           name: ui-capture
