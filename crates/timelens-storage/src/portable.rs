@@ -336,7 +336,7 @@ fn verified_entry<R: Read + Seek>(
 }
 
 impl Backup<'_> {
-    pub fn export(&self, destination: &Path, options: BackupOptions<'_>) -> Result<BackupInfo> {
+    pub fn export(&mut self, destination: &Path, options: BackupOptions<'_>) -> Result<BackupInfo> {
         if options
             .password
             .is_some_and(|p| p.is_empty() || p.len() > 1024)
@@ -675,7 +675,7 @@ mod tests {
     use super::*;
     #[test]
     fn portable_roundtrip_uses_new_key_and_filtered_exports() {
-        let (_source, source) = fixtures::storage();
+        let (_source, mut source) = fixtures::storage();
         let folder = tempfile::tempdir().unwrap();
         let archive = folder.path().join("portable.zip");
         source
@@ -716,7 +716,7 @@ mod tests {
         let plain = read_entry(&mut zip, "database.sqlite3", None, MAX_DB).unwrap();
         assert_eq!(&plain[..16], b"SQLite format 3\0");
         let target = tempfile::tempdir().unwrap();
-        let target = Storage::open(target.path()).unwrap();
+        let mut target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, false).unwrap();
         assert_eq!(
@@ -746,7 +746,7 @@ mod tests {
     }
     #[test]
     fn password_and_tampering_fail_before_replacement() {
-        let (_source, source) = fixtures::storage();
+        let (_source, mut source) = fixtures::storage();
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("locked.zip");
         source
@@ -784,7 +784,7 @@ mod tests {
     }
     #[test]
     fn snapshot_pixels_are_portable_and_authenticated() {
-        let (_source, source) = fixtures::storage();
+        let (_source, mut source) = fixtures::storage();
         let image = image::RgbaImage::from_pixel(8, 8, image::Rgba([40, 80, 120, 255]));
         let mut bytes = std::io::Cursor::new(Vec::new());
         image
@@ -823,7 +823,7 @@ mod tests {
             )
             .unwrap();
         let target = tempfile::tempdir().unwrap();
-        let target = Storage::open(target.path()).unwrap();
+        let mut target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, false).unwrap();
         assert_eq!(

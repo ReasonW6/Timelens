@@ -373,7 +373,7 @@ pub fn install(
                         };
                         crate::snapshot::run_heavy_task(|| {
                             let parent = {
-                                let s = lock(&storage)?;
+                                let mut s = lock(&storage)?;
                                 s.backup().export(
                                     &path,
                                     BackupOptions {

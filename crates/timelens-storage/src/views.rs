@@ -24,6 +24,21 @@ macro_rules! view {
             }
         }
     };
+    // A view whose operations need the connection mutably (serializing a
+    // database borrows it exclusively), so it borrows `Storage` exclusively too.
+    ($(#[$doc:meta])* mut $name:ident, $accessor:ident) => {
+        $(#[$doc])*
+        pub struct $name<'a> {
+            pub(crate) storage: &'a mut Storage,
+        }
+
+        impl Storage {
+            $(#[$doc])*
+            pub fn $accessor(&mut self) -> $name<'_> {
+                $name { storage: self }
+            }
+        }
+    };
 }
 
 view!(
@@ -43,7 +58,7 @@ view!(
 );
 view!(
     /// Portable backups, restoring from one, and exporting a range.
-    Backup,
+    mut Backup,
     backup
 );
 view!(
