@@ -1509,7 +1509,7 @@ pub(crate) mod tests {
     #[test]
     fn single_delete_compacts_the_day_scrubs_its_key_and_preserves_other_images() {
         let directory = tempfile::tempdir().unwrap();
-        let storage = Storage::open(directory.path()).unwrap();
+        let mut storage = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 17);
         let b = request(a.slot_started_utc_ms + 1000, 89);
         let c = request(a.slot_started_utc_ms + 2000, 53);
@@ -1539,7 +1539,7 @@ pub(crate) mod tests {
                 .windows(removed_cipher.len())
                 .any(|w| w == removed_cipher)
         );
-        let pages = storage.connection.serialize("main").unwrap();
+        let pages = storage.connection.serialize("main").unwrap().to_vec();
         assert!(!pages.windows(r.key.len()).any(|w| w == r.key.as_slice()));
         assert_eq!(
             fs::metadata(super::super::wal_path(&storage.database_path)).map_or(0, |m| m.len()),
@@ -1932,7 +1932,7 @@ pub(crate) mod tests {
     #[test]
     fn portable_export_uses_a_later_day_when_the_first_copy_is_damaged() {
         let source_dir = tempfile::tempdir().unwrap();
-        let source = Storage::open(source_dir.path()).unwrap();
+        let mut source = Storage::open(source_dir.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let first = store_on_day(&source, &a, "2023-11-14");
         let mut later = a.clone();
@@ -1964,7 +1964,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let target_dir = tempfile::tempdir().unwrap();
-        let target = Storage::open(target_dir.path()).unwrap();
+        let mut target = Storage::open(target_dir.path()).unwrap();
         let prepared = Storage::prepare_restore(&backup, None, target_dir.path()).unwrap();
         target.backup().replace(prepared, true).unwrap();
         assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);
@@ -1974,7 +1974,7 @@ pub(crate) mod tests {
     #[test]
     fn portable_restore_keeps_local_days_strips_container_keys_and_replaces_old_containers() {
         let source_dir = tempfile::tempdir().unwrap();
-        let source = Storage::open(source_dir.path()).unwrap();
+        let mut source = Storage::open(source_dir.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 1000, 20);
         let first = store_on_day(&source, &a, "2023-11-13");
@@ -2010,7 +2010,7 @@ pub(crate) mod tests {
             0
         );
         let target_dir = tempfile::tempdir().unwrap();
-        let target = Storage::open(target_dir.path()).unwrap();
+        let mut target = Storage::open(target_dir.path()).unwrap();
         target
             .snapshots()
             .store(&request(a.slot_started_utc_ms - 1000, 3))
@@ -2167,7 +2167,7 @@ pub(crate) mod tests {
     #[test]
     fn schema_twelve_portable_snapshots_restore_into_daily_containers() {
         let directory = tempfile::tempdir().unwrap();
-        let source = Storage::open(directory.path()).unwrap();
+        let mut source = Storage::open(directory.path()).unwrap();
         let a = request(1_700_000_000_000, 10);
         let b = request(a.slot_started_utc_ms + 86_400_000, 20);
         let first = source.snapshots().store(&a).unwrap();
@@ -2231,7 +2231,7 @@ pub(crate) mod tests {
             .unwrap();
         zip.finish().unwrap().sync_all().unwrap();
         let target_directory = tempfile::tempdir().unwrap();
-        let target = Storage::open(target_directory.path()).unwrap();
+        let mut target = Storage::open(target_directory.path()).unwrap();
         let prepared = Storage::prepare_restore(&backup, None, target_directory.path()).unwrap();
         target.backup().replace(prepared, false).unwrap();
         assert_eq!(

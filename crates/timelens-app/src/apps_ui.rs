@@ -574,7 +574,7 @@ pub(crate) fn install_export_callback(
         let sender = sender.clone();
         thread::spawn(move || {
             let result = snapshot::run_heavy_task(|| -> Result<()> {
-                let storage = lock_storage(&storage)?;
+                let mut storage = lock_storage(&storage)?;
                 let now = unix_time_ms();
                 let range =
                     stats_range(&storage, scope, now)?.context(tr!("还没有可导出的记录"))?;

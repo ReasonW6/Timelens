@@ -110,7 +110,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 match action {
                     1=>{
                         let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
-                        let storage=Storage::open(&destination)?;
+                        let mut storage=Storage::open(&destination)?;
                         storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
                         Ok(Update::Ready(storage,tr!("备份已恢复并通过校验。").into()))
                     },

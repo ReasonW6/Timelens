@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn categories_outlive_clearing_and_return_with_backups_and_recovery() {
-        let (source, s) = fixtures::storage();
+        let (source, mut s) = fixtures::storage();
         let [work, study, play, ..] = ids(&s);
         s.categories().rename(work, "Job").unwrap();
         s.categories().add_folder(play, "c:\\private").unwrap();
@@ -672,7 +672,7 @@ mod tests {
             )
             .unwrap();
         let target = tempfile::tempdir().unwrap();
-        let target = Storage::open(target.path()).unwrap();
+        let mut target = Storage::open(target.path()).unwrap();
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, false).unwrap();
         assert_eq!(target.categories().list().unwrap(), categories);
