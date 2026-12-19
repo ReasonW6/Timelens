@@ -1135,11 +1135,15 @@ mod tests {
                 .iter()
                 .all(|app| app.identity != id)
         );
-        // Deleting a closed application's whole history keeps its late input out.
+        // Deleting a closed application's whole history keeps its late input
+        // out: the minute still in progress arrives after the application is gone.
         s.applications().delete_history(id).unwrap();
-        s.ingest()
-            .event_batch(&batch(8, vec![input(id, 180_000)]))
-            .unwrap();
+        let now = unix_time_ms();
+        let minute = now - now.rem_euclid(60_000) - 60_000;
+        let mut late = input(id, minute);
+        late.observed_at_utc_ms = now + 5_000;
+        late.monotonic_ms = (now + 5_000) as u64;
+        s.ingest().event_batch(&batch(8, vec![late])).unwrap();
         s.maintenance().verify_integrity().unwrap();
     }
     #[test]
