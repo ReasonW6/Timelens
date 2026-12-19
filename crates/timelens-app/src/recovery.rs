@@ -58,10 +58,14 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
     let window = RecoveryWindow::new()?;
     crate::i18n::apply_interface(&window.global::<crate::Theme>());
     window.set_source(source.display().to_string().into());
+    // Beside the damaged dataset when its parent takes a new directory; the
+    // control directory otherwise, as under Program Files.
+    let default_parent = source
+        .parent()
+        .filter(|parent| accepts_new_directory(parent))
+        .unwrap_or(control);
     window.set_destination(
-        source
-            .parent()
-            .unwrap_or(control)
+        default_parent
             .join(format!(
                 "Timelens-recovery-{}",
                 chrono::Local::now().format("%Y%m%d-%H%M%S")
@@ -109,7 +113,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 let parent=destination.parent().context(tr!("新目录无效"))?;std::fs::create_dir_all(parent)?;
                 match action {
                     1=>{
-                        let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
+                        let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},&control)?;
                         let mut storage=Storage::open(&destination)?;
                         storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
                         Ok(Update::Ready(storage,tr!("备份已恢复并通过校验。").into()))
@@ -171,4 +175,14 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
         .borrow_mut()
         .take()
         .ok_or_else(|| anyhow!(tr!("用户关闭了数据恢复窗口；原件仍保留")))
+}
+
+/// Whether the user can create a directory in `parent`.
+fn accepts_new_directory(parent: &std::path::Path) -> bool {
+    let probe = parent.join(format!("timelens-probe-{}", std::process::id()));
+    if std::fs::create_dir(&probe).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_dir(&probe);
+    true
 }

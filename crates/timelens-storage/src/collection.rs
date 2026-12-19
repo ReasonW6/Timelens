@@ -306,17 +306,55 @@ impl Applications<'_> {
         Ok(windows)
     }
 
+    /// Remove all of an application's history. While one of its windows or tray
+    /// icons is still open, the history up to now goes as with
+    /// [`Self::delete_activity_between`]: the open rows carry on from now, and the
+    /// application itself stays, since the collector still reports it.
     pub fn delete_history(&self, identity: &str) -> Result<u64> {
+        let members = self.merged_members(identity)?;
+        let mut open = false;
+        let mut earliest: Option<i64> = None;
+        for member in &members {
+            let (member_open, member_earliest) = self.storage.connection.query_row(
+                "SELECT
+                    EXISTS(SELECT 1 FROM window_instances
+                        WHERE application_identity=?1 AND closed_utc_ms IS NULL)
+                    OR EXISTS(SELECT 1 FROM tray_background_intervals
+                        WHERE application_identity=?1 AND ended_utc_ms IS NULL),
+                    MIN(
+                        (SELECT MIN(opened_utc_ms) FROM window_instances
+                            WHERE application_identity=?1),
+                        (SELECT MIN(started_utc_ms) FROM tray_background_intervals
+                            WHERE application_identity=?1),
+                        (SELECT MIN(minute_started_utc_ms) FROM input_minute_buckets
+                            WHERE focused_application_identity=?1)
+                    )",
+                [member],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )?;
+            open |= member_open;
+            if let Some(value) = member_earliest {
+                earliest = Some(earliest.map_or(value, |e| e.min(value)));
+            }
+        }
+        if open {
+            return match earliest {
+                Some(start) => self.delete_activity_between(identity, start, unix_time_ms()),
+                None => Ok(0),
+            };
+        }
         self.storage
             .timeline_cache
             .borrow_mut()
             .clear(self.storage.connection.total_changes());
-        let members = self.merged_members(identity)?;
+        let now = unix_time_ms();
+        // Deleted rows are overwritten in place rather than repacked away.
+        let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
         for member in members {
-            let range=tx.query_row("SELECT MIN(opened_utc_ms),MAX(COALESCE(closed_utc_ms,?2)) FROM window_instances WHERE application_identity=?1",params![member,unix_time_ms()],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))?;
+            let range=tx.query_row("SELECT MIN(opened_utc_ms),MAX(COALESCE(closed_utc_ms,?2)) FROM window_instances WHERE application_identity=?1",params![member,now],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))?;
             rows+=tx.execute("DELETE FROM window_state_intervals WHERE window_instance_id IN (SELECT instance_id FROM window_instances WHERE application_identity=?)",[&member])? as u64;
             for (table, column) in [
                 ("window_instances", "application_identity"),
@@ -334,11 +372,18 @@ impl Applications<'_> {
                     tx.execute("INSERT INTO data_availability(data_class,status,started_utc_ms,ended_utc_ms,reason,item_count) VALUES(?,'cleaned',?,?,'user_deleted',?)",params![category,start,end,rows as i64])?;
                 }
             }
+            // Batches still on their way from the collector, such as the input of
+            // the minute in progress, stay deleted as they arrive.
+            if let Some(start) = earliest {
+                tx.execute(
+                    "INSERT INTO deleted_application_stretches VALUES(?1,?2,?3)",
+                    params![member, start, now.max(start + 1)],
+                )?;
+            }
         }
         tx.commit()?;
-        self.storage
-            .connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        drop(scrub);
+        self.storage.scrub_after_user_deletion()?;
         Ok(rows)
     }
 
@@ -356,6 +401,8 @@ impl Applications<'_> {
             return Ok(0);
         }
         let members = self.merged_members(identity)?;
+        // Deleted rows are overwritten in place rather than repacked away.
+        let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
@@ -415,13 +462,12 @@ impl Applications<'_> {
             }
         }
         tx.commit()?;
+        drop(scrub);
         self.storage
             .timeline_cache
             .borrow_mut()
             .clear(self.storage.connection.total_changes());
-        self.storage
-            .connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        self.storage.scrub_after_user_deletion()?;
         Ok(rows + input_rows)
     }
 }
@@ -999,6 +1045,100 @@ mod tests {
             .unwrap();
         assert_eq!(shown(&s), before);
         assert!(!before.is_empty());
+    }
+    #[test]
+    fn deleting_the_history_of_an_open_application_keeps_the_run_going() {
+        let (_dir, s) = fixtures::storage();
+        let id = "path:c:\\apps\\open.exe";
+        let other = "path:c:\\apps\\other.exe";
+        let window =
+            |identity: &str, window_id, at: i64, kind: WindowTransitionKind| CollectorEvent {
+                observed_at_utc_ms: at,
+                monotonic_ms: at as u64,
+                body: Some(collector_event::Body::WindowTransition(WindowTransition {
+                    kind: kind as i32,
+                    window: Some(WindowObservation {
+                        window_id,
+                        process_id: 7,
+                        process_started_at_100ns: 8,
+                        application_identity: identity.into(),
+                        identity_source: IdentitySource::ExecutablePath as i32,
+                        executable_path: Some(identity.trim_start_matches("path:").into()),
+                        displayed: true,
+                        focused: true,
+                        ..Default::default()
+                    }),
+                })),
+            };
+        let input = |identity: &str, minute: i64| CollectorEvent {
+            observed_at_utc_ms: minute + 60_500,
+            monotonic_ms: (minute + 60_500) as u64,
+            body: Some(collector_event::Body::InputMinute(InputMinute {
+                minute_started_at_utc_ms: minute,
+                local_date: "1970-01-01".into(),
+                focused_application_identity: Some(identity.into()),
+                left_click_count: 4,
+                ..Default::default()
+            })),
+        };
+        let batch = |first_sequence, events| EventBatch {
+            collector_run_id: vec![2; 16],
+            first_sequence,
+            events,
+        };
+        s.ingest()
+            .event_batch(&batch(
+                1,
+                vec![
+                    window(id, 9, 10_000, WindowTransitionKind::Opened),
+                    window(other, 11, 10_000, WindowTransitionKind::Opened),
+                    input(id, 60_000),
+                ],
+            ))
+            .unwrap();
+        assert!(s.applications().delete_history(id).unwrap() > 0);
+        // The window is still open and the application is still known.
+        let open: i64 = s
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM window_instances
+                 WHERE application_identity=?1 AND closed_utc_ms IS NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1);
+        // What the collector still sends for it, and for others, is accepted.
+        s.ingest()
+            .event_batch(&batch(
+                4,
+                vec![
+                    input(id, 120_000),
+                    window(id, 9, unix_time_ms() + 1_000, WindowTransitionKind::Updated),
+                    window(
+                        other,
+                        11,
+                        unix_time_ms() + 1_000,
+                        WindowTransitionKind::Closed,
+                    ),
+                    window(id, 9, unix_time_ms() + 2_000, WindowTransitionKind::Closed),
+                ],
+            ))
+            .unwrap();
+        assert!(
+            s.timeline()
+                .between(1, 100_000)
+                .unwrap()
+                .applications
+                .iter()
+                .all(|app| app.identity != id)
+        );
+        // Deleting a closed application's whole history keeps its late input out.
+        s.applications().delete_history(id).unwrap();
+        s.ingest()
+            .event_batch(&batch(8, vec![input(id, 180_000)]))
+            .unwrap();
+        s.maintenance().verify_integrity().unwrap();
     }
     #[test]
     fn explicit_app_deletion_removes_history_and_keeps_rules() {

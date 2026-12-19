@@ -44,6 +44,10 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         }
         Refusal::RestoreCopyIncomplete => tr!("恢复快照容器复制不完整").to_owned(),
         Refusal::BackupFileTooLarge => tr!("备份文件大小超出限制").to_owned(),
+        Refusal::BackupDatabaseTooLarge => tr!(
+            "数据库超过备份能恢复的大小（512 MiB），导出的备份将无法恢复。请先清理旧数据或缩短保留期后再导出"
+        )
+        .to_owned(),
         Refusal::BackupFileExpandsTooFar => tr!("备份文件解压超出限制").to_owned(),
         Refusal::BackupFileMissing => tr!("备份缺少必要文件").to_owned(),
         Refusal::BackupFileCorrupt => tr!("备份文件校验失败").to_owned(),

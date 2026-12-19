@@ -346,6 +346,11 @@ impl Backup<'_> {
         if destination.exists() {
             return Err(StorageError::Refused(Refusal::DestinationFileExists));
         }
+        // A restore reads at most MAX_DB of database, so a larger one would make a
+        // backup that can never be restored. Refuse before copying it into memory.
+        if self.storage.live_database_bytes()? > MAX_DB {
+            return Err(StorageError::Refused(Refusal::BackupDatabaseTooLarge));
+        }
         let parent = destination
             .parent()
             .ok_or_else(|| StorageError::Refused(Refusal::BackupPathInvalid))?;
@@ -409,6 +414,9 @@ impl Backup<'_> {
                 }
             }
             let data = self.storage.connection.serialize("portable")?;
+            if data.len() as u64 > MAX_DB {
+                return Err(StorageError::Refused(Refusal::BackupDatabaseTooLarge));
+            }
             add("database.sqlite3", &data)?;
             Ok(())
         })();

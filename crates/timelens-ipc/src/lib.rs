@@ -32,6 +32,10 @@ pub const COLLECTOR_RESET_REQUEST_FILE: &str = "collector-reset.request";
 pub const COLLECTOR_RESET_PAUSED_FILE: &str = "collector-reset.paused";
 /// The core writes this to ask the collector to finish its run and exit.
 pub const COLLECTOR_STOP_REQUEST_FILE: &str = "collector-stop.request";
+/// Stop request contents: Windows is shutting down or restarting, so the run ends with a system end marker.
+pub const COLLECTOR_STOP_SHUTDOWN: &[u8] = b"shutdown";
+/// Stop request contents: Timelens is quitting while Windows keeps running; no system end marker.
+pub const COLLECTOR_STOP_QUIT: &[u8] = b"stop";
 pub const COLLECTOR_SPOOL_FILE: &str = "collector.spool";
 pub const COLLECTOR_SPOOL_KEY_FILE: &str = "collector-spool-key.dpapi";
 pub const COLLECTOR_TRAY_STATE_FILE: &str = "collector-tray-state.dpapi";

@@ -139,15 +139,29 @@ impl OutputTarget {
 pub fn spawn_scheduler(storage: Arc<Mutex<Storage>>, data_directory: PathBuf) {
     thread::spawn(move || {
         let mut scheduler = Scheduler::new(storage, data_directory);
+        let mut failures = 0_u32;
         loop {
             // Read the revision before loading settings so a change racing with
             // tick or the wait cannot leave the scheduler asleep on old settings.
             let seen = SCHEDULER_WAKE.revision();
             let timeout = match scheduler.tick() {
-                Ok(()) => scheduler.wait_duration(unix_time_ms()),
+                Ok(()) => {
+                    failures = 0;
+                    scheduler.wait_duration(unix_time_ms())
+                }
                 Err(error) => {
-                    eprintln!("snapshot scheduler failed: {error:#}");
-                    Some(Duration::from_secs(1))
+                    failures = failures.saturating_add(1);
+                    let backoff = failure_backoff(failures);
+                    // A failure that keeps repeating is logged as it starts and
+                    // then rarely, so it does not flush the log's real errors.
+                    if failures == 1 || failures.is_power_of_two() {
+                        eprintln!("snapshot scheduler failed ({failures} in a row): {error:#}");
+                    }
+                    Some(
+                        scheduler
+                            .wait_duration(unix_time_ms())
+                            .map_or(backoff, |due| due.max(backoff)),
+                    )
                 }
             };
             SCHEDULER_WAKE.wait(seen, timeout);
@@ -287,7 +301,29 @@ impl Scheduler {
                 .div_euclid(interval_ms)
                 .saturating_mul(interval_ms),
         );
+        // Whatever happens to these slots, the schedule moves on: retrying the
+        // same slot would capture the screen again every second.
+        let outcome = self.run_due_slots(&policy, latest_due, resumed_from_sleep, now);
+        self.next_slot_utc_ms = latest_due.saturating_add(interval_ms);
+        self.last_wall_utc_ms = now;
+        self.last_awake_100ns = awake_now_100ns;
+        outcome
+    }
 
+    /// Records the slots missed in sleep and captures (or records) the latest one.
+    fn run_due_slots(
+        &mut self,
+        policy: &SnapshotPolicy,
+        latest_due: i64,
+        resumed_from_sleep: bool,
+        now: i64,
+    ) -> Result<()> {
+        let interval_ms = i64::from(policy.interval_minutes) * 60_000;
+        // A quarantined dataset takes no writes, so a capture could only be
+        // thrown away; it would spend a full-screen capture and encode for nothing.
+        if lock_storage(&self.storage)?.is_quarantined() {
+            return Ok(());
+        }
         while self.next_slot_utc_ms < latest_due {
             self.record_sleep_slot(self.next_slot_utc_ms, policy.capture_all_displays)?;
             self.next_slot_utc_ms = self.next_slot_utc_ms.saturating_add(interval_ms);
@@ -305,7 +341,7 @@ impl Scheduler {
                 capture_slot(
                     &self.storage,
                     &self.data_directory,
-                    &policy,
+                    policy,
                     latest_due,
                     SnapshotTrigger::Scheduled,
                     observer,
@@ -334,9 +370,6 @@ impl Scheduler {
                 }
             }
         }
-        self.next_slot_utc_ms = latest_due.saturating_add(interval_ms);
-        self.last_wall_utc_ms = now;
-        self.last_awake_100ns = awake_now_100ns;
         Ok(())
     }
 
@@ -360,6 +393,12 @@ impl Scheduler {
         )?;
         Ok(())
     }
+}
+
+/// How long the scheduler waits after `failures` failed ticks in a row: one
+/// second, doubling up to five minutes.
+fn failure_backoff(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.saturating_sub(1).min(9)).min(Duration::from_secs(300))
 }
 
 fn deadline_delay(next_slot: Option<i64>, now: i64) -> Option<Duration> {
@@ -438,8 +477,27 @@ fn capture_slot(
 
     for target in targets {
         let display = target.display();
-        if display_has_excluded_window(&target.desc.DesktopCoordinates, &observations, &exclusions)
-        {
+        // Checked before and again after each display's capture, which can take
+        // seconds per display: an excluded window that appears meanwhile drops the frame.
+        let excluded_before = display_has_excluded_window(
+            &target.desc.DesktopCoordinates,
+            &observer
+                .excluded_window_rects(&exclusions)
+                .context("failed to check snapshot exclusions")?,
+        );
+        let captured = if excluded_before {
+            None
+        } else {
+            let captured = capture_output(&target);
+            let excluded_after = display_has_excluded_window(
+                &target.desc.DesktopCoordinates,
+                &observer
+                    .excluded_window_rects(&exclusions)
+                    .context("failed to check snapshot exclusions")?,
+            );
+            (!excluded_after).then_some(captured)
+        };
+        let Some(captured) = captured else {
             record_missing(
                 storage,
                 slot_utc_ms,
@@ -452,8 +510,8 @@ fn capture_slot(
                 .reason
                 .get_or_insert(SnapshotMissingReason::PrivacyExclusion);
             continue;
-        }
-        match capture_output(&target) {
+        };
+        match captured {
             Ok(frame) => {
                 let request = SnapshotStoreRequest {
                     slot_started_utc_ms: slot_utc_ms,
@@ -617,18 +675,11 @@ fn select_targets(
         .collect()
 }
 
-fn display_has_excluded_window(
-    display_rect: &RECT,
-    observations: &[WindowObservation],
-    exclusions: &[String],
-) -> bool {
-    observations.iter().any(|window| {
-        window.displayed
-            && exclusions
-                .iter()
-                .any(|identity| identity == &window.application_identity)
-            && window_rect(window).is_some_and(|rect| intersection_area(&rect, display_rect) > 0)
-    })
+/// Whether any excluded window, switchable or not, overlaps the display.
+fn display_has_excluded_window(display_rect: &RECT, excluded: &[RECT]) -> bool {
+    excluded
+        .iter()
+        .any(|rect| intersection_area(rect, display_rect) > 0)
 }
 
 fn window_rect(window: &WindowObservation) -> Option<RECT> {
@@ -1462,6 +1513,16 @@ mod tests {
         );
         assert_eq!(deadline_delay(Some(901_000), 901_001), Some(Duration::ZERO));
         assert_eq!(deadline_delay(None, 1_000), None);
+    }
+
+    #[test]
+    fn repeated_scheduler_failures_back_off_to_five_minutes() {
+        assert_eq!(failure_backoff(1), Duration::from_secs(1));
+        assert_eq!(failure_backoff(2), Duration::from_secs(2));
+        assert_eq!(failure_backoff(5), Duration::from_secs(16));
+        assert_eq!(failure_backoff(9), Duration::from_secs(256));
+        assert_eq!(failure_backoff(10), Duration::from_secs(300));
+        assert_eq!(failure_backoff(u32::MAX), Duration::from_secs(300));
     }
 
     #[test]

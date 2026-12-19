@@ -66,6 +66,10 @@ pub(crate) fn stretch_label(start: i64, end: i64) -> String {
 fn lock(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
     s.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
 }
+/// The lock for an action on the UI thread: it never waits for a long task.
+fn lock_now(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
+    crate::storage_lock::lock_storage_now(s)
+}
 fn strings(values: impl IntoIterator<Item = String>) -> ModelRc<slint::SharedString> {
     Rc::new(VecModel::from(
         values.into_iter().map(Into::into).collect::<Vec<_>>(),
@@ -299,7 +303,7 @@ pub fn install(
                     None
                 };
                 let result = (|| {
-                    let s = lock(&storage)?;
+                    let s = lock_now(&storage)?;
                     let mut d = data.borrow_mut();
                     refresh(&w, &mut d, &s)?;
                     let index = d
@@ -338,7 +342,7 @@ pub fn install(
             let preview = if other == first {
                 tr!("不能和自己合并，请选择另一个应用。").to_owned()
             } else {
-                lock(&storage)
+                lock_now(&storage)
                     .and_then(|s| merge_preview(&data.borrow(), &s, first, other))
                     .unwrap_or_else(|e| tr!("读取规则失败：{}", e))
             };
@@ -353,7 +357,7 @@ pub fn install(
         w.global::<CollectionState>().on_opened(move || {
             if let Some(w) = weak.upgrade() {
                 let result = (|| {
-                    let s = lock(&storage)?;
+                    let s = lock_now(&storage)?;
                     let mut d = data.borrow_mut();
                     refresh(&w, &mut d, &s)?;
                     let index = timeline
@@ -384,7 +388,7 @@ pub fn install(
                     return;
                 };
                 let result = (|| {
-                    let s = lock(&storage)?;
+                    let s = lock_now(&storage)?;
                     let mut d = data.borrow_mut();
                     let g = w.global::<CollectionState>();
                     let id = d
@@ -416,7 +420,7 @@ pub fn install(
         w.global::<CollectionState>().on_choose(move |index| {
             if let Some(w) = weak.upgrade()
                 && let Err(e) =
-                    lock(&storage).and_then(|s| select(&w, &mut data.borrow_mut(), &s, index))
+                    lock_now(&storage).and_then(|s| select(&w, &mut data.borrow_mut(), &s, index))
             {
                 w.global::<CollectionState>()
                     .set_status(tr!("读取统计失败：{}", e).into());

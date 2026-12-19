@@ -158,10 +158,60 @@ impl InputIdentities {
                     .then_some(identity),
                 anonymous_only,
             }
+        } else if let Some(resolved) = self.same_process(sample, policy) {
+            resolved
         } else {
             ResolvedInput { identity: None, anonymous_only: self.retired.get(&(sample.window_id, sample.window_process_id))
                 .is_some_and(|retired| matches!(retired, Attribution::Ambiguous(versions) if versions.iter().any(|id| policy.input.contains(id.as_ref())))) }
         }
+    }
+
+    /// Input in a window that is not tracked, such as an owned dialog, a password
+    /// prompt or a window not yet observed, belongs to the process's own tracked
+    /// windows. Errs toward privacy: when any of them is input excluded the input
+    /// stays anonymous, and it is attributed only when they agree on one identity.
+    fn same_process(
+        &self,
+        sample: &InputSample,
+        policy: &timelens_ipc::privacy::Policy,
+    ) -> Option<ResolvedInput<'_>> {
+        if sample.window_process_id == 0 {
+            return None;
+        }
+        let mut identities = self
+            .current
+            .iter()
+            .filter(|((_, process_id), _)| *process_id == sample.window_process_id)
+            .map(|(_, window)| &window.identity)
+            .chain(
+                self.retired
+                    .iter()
+                    .filter(|((_, process_id), _)| *process_id == sample.window_process_id)
+                    .flat_map(|(_, attribution)| match attribution {
+                        Attribution::Known(identity) => std::slice::from_ref(identity),
+                        Attribution::Ambiguous(versions) => versions.as_slice(),
+                    }),
+            )
+            .peekable();
+        identities.peek()?;
+        let mut only: Option<&Arc<str>> = None;
+        let mut agree = true;
+        let mut anonymous_only = false;
+        for identity in identities {
+            anonymous_only |= policy.input.contains(identity.as_ref());
+            match only {
+                None => only = Some(identity),
+                Some(first) if first != identity => agree = false,
+                Some(_) => {}
+            }
+        }
+        let identity = only.filter(|identity| {
+            agree && !anonymous_only && !policy.activity.contains(identity.as_ref())
+        });
+        Some(ResolvedInput {
+            identity,
+            anonymous_only,
+        })
     }
 
     #[cfg(test)]
@@ -266,6 +316,45 @@ mod tests {
         ids.settled();
         assert_eq!(ids.identity(&sample(1)), Some("new"));
         assert!(!ids.anonymous_only(&sample(1), &policy));
+    }
+
+    #[test]
+    fn input_in_an_owned_dialog_belongs_to_its_process_and_keeps_exclusions() {
+        let ids = InputIdentities::from_windows(&[window(1, "vault")]);
+        let dialog = InputSample {
+            window_id: 99,
+            ..sample(1)
+        };
+        let mut policy = timelens_ipc::privacy::Policy::default();
+        let resolved = ids.resolve(&dialog, &policy);
+        assert_eq!(resolved.identity.map(AsRef::as_ref), Some("vault"));
+        assert!(!resolved.anonymous_only);
+        policy.input.insert("vault".into());
+        let resolved = ids.resolve(&dialog, &policy);
+        assert!(resolved.identity.is_none());
+        assert!(resolved.anonymous_only);
+        // A window of another process still stays unattributed.
+        let other = InputSample {
+            window_id: 99,
+            ..sample(2)
+        };
+        let resolved = ids.resolve(&other, &policy);
+        assert!(resolved.identity.is_none() && !resolved.anonymous_only);
+    }
+
+    #[test]
+    fn a_process_with_several_identities_is_not_guessed() {
+        let mut second = window(1, "other");
+        second.window_id = 11;
+        let ids = InputIdentities::from_windows(&[window(1, "first"), second]);
+        let dialog = InputSample {
+            window_id: 99,
+            ..sample(1)
+        };
+        let mut policy = timelens_ipc::privacy::Policy::default();
+        assert!(ids.resolve(&dialog, &policy).identity.is_none());
+        policy.input.insert("other".into());
+        assert!(ids.resolve(&dialog, &policy).anonymous_only);
     }
 
     fn transition(kind: WindowTransitionKind, window: WindowObservation) -> WindowTransition {

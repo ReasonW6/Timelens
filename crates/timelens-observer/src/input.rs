@@ -11,16 +11,16 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, LPARAM, LRESULT, WPARAM},
+        Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::KeyboardAndMouse::GetKeyboardLayout,
             WindowsAndMessaging::{
-                CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK,
-                KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-                MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-                WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+                CallNextHookEx, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetMessageW,
+                GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+                LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+                SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+                WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
                 WM_SYSKEYUP,
             },
         },
@@ -277,6 +277,15 @@ fn hook_state() -> &'static Mutex<HookState> {
     STATE.get_or_init(|| Mutex::new(HookState::default()))
 }
 
+/// The window input is attributed to: an owned dialog's input belongs to the
+/// window that owns it, so a modal dialog or password prompt counts toward the
+/// owning application and its exclusions.
+fn input_window(foreground: HWND) -> HWND {
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
+    let root = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
+    if root.is_invalid() { foreground } else { root }
+}
+
 fn hook_contention() -> &'static AtomicBool {
     static CONTENTION: AtomicBool = AtomicBool::new(false);
     &CONTENTION
@@ -310,7 +319,7 @@ unsafe extern "system" fn keyboard_hook_callback(
                     layout.0 as usize as u64,
                     SampleContext {
                         minute_started_at_utc_ms: unix_minute_started_at_ms(),
-                        window_id: window_id(window),
+                        window_id: window_id(input_window(window)),
                         window_process_id: process_id,
                     },
                 ),
@@ -348,7 +357,7 @@ unsafe extern "system" fn mouse_hook_callback(
                     event.flags & LLMHF_INJECTED != 0,
                     SampleContext {
                         minute_started_at_utc_ms: unix_minute_started_at_ms(),
-                        window_id: window_id(window),
+                        window_id: window_id(input_window(window)),
                         window_process_id: process_id,
                     },
                 ),
@@ -360,7 +369,7 @@ unsafe extern "system" fn mouse_hook_callback(
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn window_id(window: windows::Win32::Foundation::HWND) -> u64 {
+fn window_id(window: HWND) -> u64 {
     window.0 as usize as u64
 }
 

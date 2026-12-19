@@ -949,9 +949,9 @@ msgstr "The database version doesn't match the backup manifest"
 msgid "数据库状态写入失败：{}"
 msgstr "Failed to write database state: {}"
 
-#: data_ui.rs
-msgid "数据父目录不可用"
-msgstr "Parent data folder unavailable"
+#: storage_errors.rs
+msgid "数据库超过备份能恢复的大小（512 MiB），导出的备份将无法恢复。请先清理旧数据或缩短保留期后再导出"
+msgstr "The database is larger than a backup can restore (512 MiB), so an exported backup couldn't be restored. Clean up old data or shorten the retention period, then export again"
 
 #: data_ui.rs
 msgid "数据现在保存在：\n{}\n{}"
@@ -1206,6 +1206,10 @@ msgstr "Preparing…"
 #: data_ui.rs
 msgid "正在切换到新位置…"
 msgstr "Switching to the new location…"
+
+#: snapshot_ui.rs storage_lock.rs
+msgid "正在处理数据，请稍后再试"
+msgstr "Data is being processed; try again in a moment"
 
 #: data_ui.rs qa.rs
 msgid "正在复制 {} / {}"

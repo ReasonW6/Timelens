@@ -338,6 +338,57 @@ fn render_apps(
 
 /// Windows shown before the list is expanded.
 const WINDOWS_SHOWN: usize = 8;
+/// The distribution bar is drawn in at most this many equal cells, however many
+/// stretches the range holds: months of a browser's history would otherwise be
+/// tens of thousands of rectangles.
+const SEGMENT_CELLS: usize = 400;
+
+/// Merges stretches, given as start and end fractions of the range and a kind
+/// (0 open, 1 shown, 2 focused), into runs of `cells` equal cells. A cell shows
+/// the strongest kind any stretch in it has, and neighbouring cells of one kind
+/// make one run. Returns each run's offset, width and kind.
+fn bin_segments(
+    segments: impl IntoIterator<Item = (f64, f64, i32)>,
+    cells: usize,
+) -> Vec<(f32, f32, i32)> {
+    // How many stretches of each kind start and stop covering each cell.
+    let mut edges = vec![[0_i64; 3]; cells + 1];
+    for (start, end, kind) in segments {
+        let Ok(kind) = usize::try_from(kind) else {
+            continue;
+        };
+        if kind > 2 || start.is_nan() || end.is_nan() || end <= start {
+            continue;
+        }
+        let first = (start.clamp(0.0, 1.0) * cells as f64).floor() as usize;
+        let last = ((end.clamp(0.0, 1.0) * cells as f64).ceil() as usize).max(first + 1);
+        if first >= cells {
+            continue;
+        }
+        edges[first][kind] += 1;
+        edges[last.min(cells)][kind] -= 1;
+    }
+    let mut runs: Vec<(f32, f32, i32)> = Vec::new();
+    let mut covering = [0_i64; 3];
+    let step = 1.0 / cells as f32;
+    for (cell, edge) in edges.iter().take(cells).enumerate() {
+        for (count, change) in covering.iter_mut().zip(edge) {
+            *count += change;
+        }
+        let Some(kind) = (0..3).rev().find(|&kind| covering[kind] > 0) else {
+            continue;
+        };
+        let kind = kind as i32;
+        let offset = cell as f32 * step;
+        match runs.last_mut() {
+            Some(run) if run.2 == kind && (run.0 + run.1 - offset).abs() < step / 2.0 => {
+                run.1 += step;
+            }
+            _ => runs.push((offset, step, kind)),
+        }
+    }
+    runs
+}
 
 /// Show one application's totals; its activity bar spans `range_start` to the
 /// end of the snapshot.
@@ -445,24 +496,31 @@ fn render_application(
         }
         .into(),
     );
-    let segments = application
-        .segments
-        .iter()
-        .map(|segment| SegmentRow {
-            offset: ((segment.started_utc_ms.saturating_sub(range_start) as f64 / span)
-                .clamp(0.0, 1.0)) as f32,
-            width: ((segment.ended_utc_ms.saturating_sub(segment.started_utc_ms) as f64 / span)
-                .clamp(0.0, 1.0)) as f32,
-            kind: if segment.focused {
-                2
-            } else if segment.displayed {
-                1
-            } else {
-                0
-            },
-            tint: app_icon::tint(&application.identity),
-        })
-        .collect::<Vec<_>>();
+    let tint = app_icon::tint(&application.identity);
+    let segments = bin_segments(
+        application.segments.iter().map(|segment| {
+            (
+                segment.started_utc_ms.saturating_sub(range_start) as f64 / span,
+                segment.ended_utc_ms.saturating_sub(range_start) as f64 / span,
+                if segment.focused {
+                    2
+                } else if segment.displayed {
+                    1
+                } else {
+                    0
+                },
+            )
+        }),
+        SEGMENT_CELLS,
+    )
+    .into_iter()
+    .map(|(offset, width, kind)| SegmentRow {
+        offset,
+        width,
+        kind,
+        tint,
+    })
+    .collect::<Vec<_>>();
     window.set_segments(ModelRc::new(VecModel::from(segments)));
 }
 
@@ -596,4 +654,41 @@ pub(crate) fn install_export_callback(
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_stretches_become_at_most_one_run_per_cell() {
+        // Ten thousand short focused stretches over the first half.
+        let stretches = (0..10_000).map(|n| {
+            let start = n as f64 / 20_000.0;
+            (start, start + 0.000_01, 2)
+        });
+        let runs = bin_segments(stretches, 400);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].2, 2);
+        assert!((runs[0].0 - 0.0).abs() < 1e-6);
+        assert!((runs[0].1 - 0.5).abs() < 1e-3);
+        assert!(
+            bin_segments(
+                (0..100_000).map(|n| {
+                    let start = n as f64 / 100_000.0;
+                    (start, start + 0.000_001, n % 3)
+                }),
+                400
+            )
+            .len()
+                <= 400
+        );
+    }
+
+    #[test]
+    fn a_cell_shows_the_strongest_kind_in_it_and_short_stretches_stay_visible() {
+        let runs = bin_segments([(0.0, 1.0, 0), (0.5, 0.75, 1), (0.6, 0.600_001, 2)], 4);
+        assert_eq!(runs, vec![(0.0, 0.5, 0), (0.5, 0.25, 2), (0.75, 0.25, 0)]);
+        assert!(bin_segments([(0.2, 0.1, 2), (f64::NAN, 0.5, 1), (0.1, 0.2, 7)], 4).is_empty());
+    }
 }

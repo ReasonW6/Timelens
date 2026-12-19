@@ -136,7 +136,7 @@ fn install_cleanup_callback(
                 lock_storage(&storage).and_then(|storage| {
                     storage
                         .maintenance()
-                        .apply_retention(unix_time_ms())
+                        .apply_retention_and_compact(unix_time_ms())
                         .map_err(Into::into)
                 })
             });

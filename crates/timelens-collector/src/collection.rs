@@ -20,7 +20,11 @@ pub struct Filter {
     pub policy: Policy,
     pub windows: Vec<WindowObservation>,
     pub tray: Vec<TrayPresence>,
+    /// Input is dropped: a global pause, or the session is locked, disconnected or on the secure desktop.
     pub blocked: bool,
+    /// Windows and tray icons are ended: a global pause or a disconnected session.
+    /// A locked session keeps its windows as background windows (CONTEXT: Background interval).
+    cleared: bool,
     session: Option<&'static str>,
     checked: timelens_observer::PollInterval,
     modified: Option<(SystemTime, u64)>,
@@ -47,6 +51,7 @@ impl Filter {
             windows: vec![],
             tray: vec![],
             blocked: false,
+            cleared: false,
             session: session_kind(),
             checked: timelens_observer::PollInterval::new(Duration::from_secs(1)),
             modified: None,
@@ -138,7 +143,11 @@ impl Filter {
         let discontinuity = clock_changed || self.last_offset != offset && self.last_offset != 0;
         let session = self.session;
         let previously_blocked = self.blocked;
+        let previously_cleared = self.cleared;
         self.blocked = self.policy.paused || session.is_some();
+        self.cleared = self.policy.paused || session == Some(SESSION_DISCONNECTED);
+        // Locked or on the secure desktop: windows stay open but nothing is shown or focused.
+        let hidden = self.blocked && !self.cleared;
         let raw_windows = Arc::downgrade(raw);
         let raw_tray = Arc::downgrade(tray);
         let windows_changed = self.policy_changed || !self.raw_windows.ptr_eq(&raw_windows);
@@ -196,16 +205,26 @@ impl Filter {
             self.system_start = now;
             self.system_mono = mono;
         }
-        let refilter = previously_blocked != self.blocked || sleeping || discontinuity;
+        let refilter = previously_blocked != self.blocked
+            || previously_cleared != self.cleared
+            || sleeping
+            || discontinuity;
         let mut transitions = vec![];
         let mut tray_transitions = vec![];
         if windows_changed || refilter {
-            let windows = if self.blocked {
+            let windows = if self.cleared {
                 vec![]
             } else {
                 raw.iter()
                     .filter(|w| !self.policy.activity.contains(&w.application_identity))
-                    .cloned()
+                    .map(|w| {
+                        let mut w = w.clone();
+                        if hidden {
+                            w.displayed = false;
+                            w.focused = false;
+                        }
+                        w
+                    })
                     .collect::<Vec<_>>()
             };
             for old in &self.windows {
@@ -241,7 +260,7 @@ impl Filter {
         }
         let mut tray_state_changed = false;
         if tray_changed || refilter {
-            let tray = if self.blocked {
+            let tray = if self.cleared {
                 vec![]
             } else {
                 tray.iter()
@@ -332,6 +351,8 @@ fn clock_gap(utc_elapsed: i64, interrupt_elapsed: u64, awake_elapsed: u64) -> (b
             > 2000,
     )
 }
+const SESSION_DISCONNECTED: &str = "session_disconnected";
+
 fn session_kind() -> Option<&'static str> {
     // SAFETY: The query uses the current server and session; `data` is only read when it holds at least one `WTSINFOEXW` (read unaligned, since WTS does not promise alignment) and is released with WTSFreeMemory.
     unsafe {
@@ -352,7 +373,7 @@ fn session_kind() -> Option<&'static str> {
             if info.Level == 1 {
                 let s = info.Data.WTSInfoExLevel1;
                 if s.SessionState != WTSActive {
-                    Some("session_disconnected")
+                    Some(SESSION_DISCONNECTED)
                 } else if s.SessionFlags == WTS_SESSIONSTATE_LOCK as i32 {
                     Some("locked")
                 } else {
@@ -480,24 +501,38 @@ mod tests {
                 .kind,
             WindowTransitionKind::Opened
         );
+        // A locked session keeps the window as a background window.
         filter.session = Some("locked");
+        let locked = filter.reconcile_at(&raw, &tray, 3_000, 3_000, 60, 3_000, 3_000);
+        assert_eq!(locked.0.len(), 1);
+        assert_eq!(locked.0[0].kind, WindowTransitionKind::Updated);
+        assert!(!locked.0[0].window.displayed && !locked.0[0].window.focused);
+        assert!(filter.blocked && !filter.cleared);
+        assert_eq!(filter.windows.len(), 1);
+        filter.session = None;
+        let unlocked = filter.reconcile_at(&raw, &tray, 4_000, 4_000, 60, 4_000, 4_000);
+        assert_eq!(unlocked.0.len(), 1);
+        assert_eq!(unlocked.0[0].kind, WindowTransitionKind::Updated);
+        assert!(unlocked.0[0].window.displayed && unlocked.0[0].window.focused);
+        assert!(!filter.blocked);
+        // A disconnected session ends the window.
+        filter.session = Some(SESSION_DISCONNECTED);
         assert_eq!(
             filter
-                .reconcile_at(&raw, &tray, 3_000, 3_000, 60, 3_000, 3_000)
+                .reconcile_at(&raw, &tray, 5_000, 5_000, 60, 5_000, 5_000)
                 .0[0]
                 .kind,
             WindowTransitionKind::Closed
         );
-        assert!(filter.blocked);
+        assert!(filter.blocked && filter.cleared);
         filter.session = None;
         assert_eq!(
             filter
-                .reconcile_at(&raw, &tray, 4_000, 4_000, 60, 4_000, 4_000)
+                .reconcile_at(&raw, &tray, 6_000, 6_000, 60, 6_000, 6_000)
                 .0[0]
                 .kind,
             WindowTransitionKind::Opened
         );
-        assert!(!filter.blocked);
     }
 
     #[test]

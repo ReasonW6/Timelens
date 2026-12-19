@@ -23,7 +23,7 @@ use crate::state::{ActionStatus, SnapshotUiState, UiState};
 use crate::{
     AppWindow, SnapshotRow, clock_label, format_bytes, grouped_count, moment_label, snapshot,
     snapshot_grid, snapshot_policy_label, snapshot_reason_label, snapshot_time_label, span_label,
-    storage_lock::{lock_storage, try_lock_storage},
+    storage_lock::{lock_storage, lock_storage_now, try_lock_storage},
     timeline_ui, tray, ui_model, unix_time_ms, window_chrome,
 };
 
@@ -39,7 +39,7 @@ pub(crate) fn install(
 ) {
     install_opened(window, storage, ui_state, snapshot_state);
     install_preview(window, storage, snapshot_state);
-    install_delete_selected(window, storage, ui_state, snapshot_state);
+    install_delete_selected(window, storage, ui_state, snapshot_state, busy, sender);
     install_grid(window, storage, snapshot_state);
     install_delete_checked(window, storage, snapshot_state, busy, sender);
     install_capture(
@@ -50,7 +50,7 @@ pub(crate) fn install(
         snapshot_state,
         busy,
     );
-    install_policy(window, storage, ui_state, snapshot_state);
+    install_policy(window, storage, busy, sender);
     install_exclusion(window, storage, ui_state, snapshot_state);
 }
 
@@ -160,69 +160,124 @@ fn install_preview(
     });
 }
 
-/// Deleting the selected snapshot, then selecting its neighbour.
+thread_local! {
+    /// The UI-thread state a finished single deletion updates.
+    static DELETE_SELECTED: RefCell<Option<DeleteContext>> = const { RefCell::new(None) };
+}
+
+struct DeleteContext {
+    storage: Arc<Mutex<Storage>>,
+    ui_state: Rc<RefCell<UiState>>,
+    snapshot_state: Rc<RefCell<SnapshotUiState>>,
+    busy: Arc<AtomicBool>,
+}
+
+/// Deleting the selected snapshot off the UI thread, then selecting its
+/// neighbour. Rewriting the day's container can take a while, so it waits for
+/// other long tasks like the batch deletion does instead of freezing the window.
 fn install_delete_selected(
     window: &AppWindow,
     storage: &Arc<Mutex<Storage>>,
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
+    busy: &Arc<AtomicBool>,
+    sender: &mpsc::Sender<ActionStatus>,
 ) {
+    DELETE_SELECTED.with(|context| {
+        *context.borrow_mut() = Some(DeleteContext {
+            storage: Arc::clone(storage),
+            ui_state: Rc::clone(ui_state),
+            snapshot_state: Rc::clone(snapshot_state),
+            busy: Arc::clone(busy),
+        });
+    });
     let weak = window.as_weak();
     let storage = Arc::clone(storage);
-    let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
+    let busy = Arc::clone(busy);
+    let sender = sender.clone();
     window.on_snapshot_delete_selected(move || {
         let Some(slot_id) = snapshot_state.borrow().selected_slot_id else {
             return;
         };
-        let mut postponed = None;
-        let result =
-            lock_storage(&storage).and_then(|storage| match storage.snapshots().delete(slot_id) {
-                // The slot is deleted; only scrubbing its old data waits for retention.
-                Err(timelens_storage::StorageError::SnapshotCleanupPending(error)) => {
-                    postponed = Some(error);
-                    Ok(true)
-                }
-                result => result.map_err(Into::into),
+        if busy.swap(true, Ordering::AcqRel) {
+            let _ = sender.send(ActionStatus {
+                message: tr!("正在处理数据，请稍后再试").to_owned(),
+                refresh: false,
             });
-        if let Some(window) = weak.upgrade() {
-            match result {
-                Ok(true) => {
-                    let next = {
-                        let state = snapshot_state.borrow();
-                        let from = state.slots.iter().position(|slot| slot.id == slot_id);
-                        from.and_then(|from| {
-                            let from = from as i32;
-                            snapshot_grid::neighbour(&state, from, 1)
-                                .or_else(|| snapshot_grid::neighbour(&state, from, -1))
-                        })
-                        .map(|index| state.slots[index].id)
-                    };
-                    snapshot_state.borrow_mut().selected_slot_id = next;
-                    // The old image stays until the neighbour's decodes, so an
-                    // open viewer moves on instead of closing.
-                    if next.is_none() {
-                        clear_snapshot_preview(&window);
+            return;
+        }
+        let storage = Arc::clone(&storage);
+        let weak = weak.clone();
+        thread::spawn(move || {
+            let result = snapshot::run_heavy_task(|| {
+                match lock_storage(&storage)?.snapshots().delete(slot_id) {
+                    // The slot is deleted; only scrubbing its old data waits for retention.
+                    Err(timelens_storage::StorageError::SnapshotCleanupPending(error)) => {
+                        Ok((true, Some(error.to_string())))
                     }
-                    window.set_action_status(match postponed {
-                        Some(error) => tr!("已删除所选快照；旧加密数据稍后清理：{}", error).into(),
-                        None => tr!("已删除所选快照").into(),
-                    });
-                    if let Err(error) =
-                        refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state)
-                    {
-                        window.set_action_status(tr!("列表刷新失败：{}", error).into());
-                    }
-                    let index = window.get_snapshot_selected_index();
-                    if index >= 0 {
-                        window.invoke_snapshot_row_selected(index);
-                    }
+                    result => Ok((result?, None)),
                 }
-                Ok(false) => window.set_action_status(tr!("所选记录没有可删除的图片").into()),
-                Err(error) => window.set_action_status(tr!("快照删除失败：{}", error).into()),
+            })
+            .map_err(|error| error.to_string());
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                DELETE_SELECTED.with(|context| {
+                    if let Some(context) = &*context.borrow() {
+                        context.busy.store(false, Ordering::Release);
+                        finish_delete_selected(&window, context, slot_id, result);
+                    }
+                });
+            });
+        });
+    });
+}
+
+/// After a single deletion: say how it went and select the neighbour.
+fn finish_delete_selected(
+    window: &AppWindow,
+    context: &DeleteContext,
+    slot_id: i64,
+    result: std::result::Result<(bool, Option<String>), String>,
+) {
+    let DeleteContext {
+        storage,
+        ui_state,
+        snapshot_state,
+        ..
+    } = context;
+    match result {
+        Ok((true, postponed)) => {
+            let next = {
+                let state = snapshot_state.borrow();
+                let from = state.slots.iter().position(|slot| slot.id == slot_id);
+                from.and_then(|from| {
+                    let from = from as i32;
+                    snapshot_grid::neighbour(&state, from, 1)
+                        .or_else(|| snapshot_grid::neighbour(&state, from, -1))
+                })
+                .map(|index| state.slots[index].id)
+            };
+            snapshot_state.borrow_mut().selected_slot_id = next;
+            // The old image stays until the neighbour's decodes, so an
+            // open viewer moves on instead of closing.
+            if next.is_none() {
+                clear_snapshot_preview(window);
+            }
+            window.set_action_status(match postponed {
+                Some(error) => tr!("已删除所选快照；旧加密数据稍后清理：{}", error).into(),
+                None => tr!("已删除所选快照").into(),
+            });
+            if let Err(error) = refresh_snapshot_panel(window, storage, ui_state, snapshot_state) {
+                window.set_action_status(tr!("列表刷新失败：{}", error).into());
+            }
+            let index = window.get_snapshot_selected_index();
+            if index >= 0 {
+                window.invoke_snapshot_row_selected(index);
             }
         }
-    });
+        Ok((false, _)) => window.set_action_status(tr!("所选记录没有可删除的图片").into()),
+        Err(error) => window.set_action_status(tr!("快照删除失败：{}", error).into()),
+    }
 }
 
 /// The grid itself: stepping through the viewer, thumbnails as rows come into view, and ticking images to delete.
@@ -457,7 +512,7 @@ fn install_exclusion(
         let identity = ui_state.borrow().selected_identity.clone();
         let result = (|| -> Result<String> {
             let identity = identity.context(tr!("请先在主界面选择一个应用"))?;
-            let storage = lock_storage(&storage)?;
+            let storage = lock_storage_now(&storage)?;
             let excluded = storage
                 .snapshots()
                 .exclusions()?
@@ -494,102 +549,69 @@ fn install_exclusion(
 fn install_policy(
     window: &AppWindow,
     storage: &Arc<Mutex<Storage>>,
-    ui_state: &Rc<RefCell<UiState>>,
-    snapshot_state: &Rc<RefCell<SnapshotUiState>>,
+    busy: &Arc<AtomicBool>,
+    sender: &mpsc::Sender<ActionStatus>,
 ) {
-    {
-        let weak = window.as_weak();
+    let change = |update: fn(&mut SnapshotPolicy, i32)| {
         let storage = Arc::clone(storage);
-        let ui_state = Rc::clone(ui_state);
-        let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_toggle_enabled(move || {
-            update_and_refresh_snapshot_policy(
-                &weak,
-                &storage,
-                &ui_state,
-                &snapshot_state,
-                |policy| policy.enabled = !policy.enabled,
-            );
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let storage = Arc::clone(storage);
-        let ui_state = Rc::clone(ui_state);
-        let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_interval_selected(move |minutes| {
-            update_and_refresh_snapshot_policy(
-                &weak,
-                &storage,
-                &ui_state,
-                &snapshot_state,
-                |policy| policy.interval_minutes = minutes as u32,
-            );
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let storage = Arc::clone(storage);
-        let ui_state = Rc::clone(ui_state);
-        let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_toggle_target(move || {
-            update_and_refresh_snapshot_policy(
-                &weak,
-                &storage,
-                &ui_state,
-                &snapshot_state,
-                |policy| policy.capture_all_displays = !policy.capture_all_displays,
-            );
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let storage = Arc::clone(storage);
-        let ui_state = Rc::clone(ui_state);
-        let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_retention_selected(move |days| {
-            update_and_refresh_snapshot_policy(
-                &weak,
-                &storage,
-                &ui_state,
-                &snapshot_state,
-                |policy| {
-                    policy.retention_days = (days > 0).then_some(days as u32);
-                },
-            );
-        });
-    }
+        let busy = Arc::clone(busy);
+        let sender = sender.clone();
+        move |value: i32| update_snapshot_policy(&storage, &busy, &sender, update, value)
+    };
+    let toggle_enabled = change(|policy, _| policy.enabled = !policy.enabled);
+    window.on_snapshot_toggle_enabled(move || toggle_enabled(0));
+    window.on_snapshot_interval_selected(change(|policy, minutes| {
+        policy.interval_minutes = minutes as u32;
+    }));
+    let toggle_target = change(|policy, _| {
+        policy.capture_all_displays = !policy.capture_all_displays;
+    });
+    window.on_snapshot_toggle_target(move || toggle_target(0));
+    window.on_snapshot_retention_selected(change(|policy, days| {
+        policy.retention_days = (days > 0).then_some(days as u32);
+    }));
 }
 
-fn update_and_refresh_snapshot_policy(
-    weak: &slint::Weak<AppWindow>,
+/// Saves a policy change off the UI thread. Shortening how long images are kept
+/// deletes the older days' containers, which can take a while, so it waits for
+/// other long tasks there and reports through the action status.
+fn update_snapshot_policy(
     storage: &Arc<Mutex<Storage>>,
-    ui_state: &Rc<RefCell<UiState>>,
-    snapshot_state: &Rc<RefCell<SnapshotUiState>>,
-    update: impl FnOnce(&mut SnapshotPolicy),
+    busy: &Arc<AtomicBool>,
+    sender: &mpsc::Sender<ActionStatus>,
+    update: fn(&mut SnapshotPolicy, i32),
+    value: i32,
 ) {
-    let result = snapshot::run_heavy_task(|| -> Result<()> {
-        let storage = lock_storage(storage)?;
-        let mut policy = storage.snapshots().policy()?;
-        update(&mut policy);
-        storage.snapshots().set_policy(policy, unix_time_ms())?;
-        snapshot::wake_scheduler();
-        storage.maintenance().apply_retention(unix_time_ms())?;
-        Ok(())
-    });
-    if let Some(window) = weak.upgrade() {
-        match result {
-            Ok(()) => {
-                window.set_action_status(tr!("快照策略已更新；固定周期从现在重新开始").into());
-                if let Err(error) =
-                    refresh_snapshot_panel(&window, storage, ui_state, snapshot_state)
-                {
-                    window.set_action_status(tr!("快照设置刷新失败：{}", error).into());
-                }
-            }
-            Err(error) => window.set_action_status(tr!("快照策略失败：{}", error).into()),
-        }
+    if busy.swap(true, Ordering::AcqRel) {
+        // Refreshing puts the controls back to the saved policy.
+        let _ = sender.send(ActionStatus {
+            message: tr!("正在处理数据，请稍后再试").to_owned(),
+            refresh: true,
+        });
+        return;
     }
+    let storage = Arc::clone(storage);
+    let busy = Arc::clone(busy);
+    let sender = sender.clone();
+    thread::spawn(move || {
+        let result = snapshot::run_heavy_task(|| -> Result<()> {
+            let storage = lock_storage(&storage)?;
+            let mut policy = storage.snapshots().policy()?;
+            update(&mut policy, value);
+            storage.snapshots().set_policy(policy, unix_time_ms())?;
+            snapshot::wake_scheduler();
+            storage.maintenance().apply_retention(unix_time_ms())?;
+            Ok(())
+        });
+        busy.store(false, Ordering::Release);
+        let _ = sender.send(ActionStatus {
+            message: match result {
+                Ok(()) => tr!("快照策略已更新；固定周期从现在重新开始").to_owned(),
+                Err(error) => tr!("快照策略失败：{}", error),
+            },
+            refresh: true,
+        });
+    });
 }
 
 pub(crate) fn refresh_snapshot_panel(

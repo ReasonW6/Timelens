@@ -381,10 +381,10 @@ pub fn install(
                                         password,
                                     },
                                 )?;
-                                s.data_directory()
-                                    .parent()
-                                    .context(tr!("数据父目录不可用"))?
-                                    .to_path_buf()
+                                // Staged in the control directory, which the user can
+                                // always write; the data directory's parent may be
+                                // read-only, as under Program Files.
+                                s.control_directory().to_path_buf()
                             };
                             // Read the backup back, as a restore would, before
                             // calling it done; a typo in the password shows now.
@@ -402,11 +402,9 @@ pub fn install(
                         })
                     }
                     3 => crate::snapshot::run_heavy_task(|| {
-                        let parent = lock(&storage)?
-                            .data_directory()
-                            .parent()
-                            .context(tr!("数据父目录不可用"))?
-                            .to_path_buf();
+                        // The control directory is writable even when the data
+                        // directory's parent is not, as under Program Files.
+                        let parent = lock(&storage)?.control_directory().to_path_buf();
                         let prepared = Storage::prepare_restore(&path, password, &parent)?;
                         let created = chrono::Local
                             .timestamp_millis_opt(prepared.info.created_utc_ms)
@@ -542,7 +540,7 @@ pub fn install(
                     g.set_move_message(message.into());
                     g.set_move_phase(2);
                     g.set_destination("".into());
-                    if let Ok(s) = lock(&ui_storage) {
+                    if let Ok(Some(s)) = crate::storage_lock::try_lock_storage(&ui_storage) {
                         g.set_current_directory(s.data_directory().display().to_string().into());
                     }
                 }
@@ -571,7 +569,7 @@ pub fn install(
                 }
                 Update::Done(message) => {
                     g.set_status(message.into());
-                    if let Ok(s) = lock(&ui_storage) {
+                    if let Ok(Some(s)) = crate::storage_lock::try_lock_storage(&ui_storage) {
                         g.set_current_directory(s.data_directory().display().to_string().into());
                     }
                     g.set_restore_ready(false);
