@@ -218,6 +218,7 @@ fn run() -> Result<()> {
         options.recover,
     )?;
     storage.set_control_directory(&control_directory)?;
+    data_ui::remove_stale_restore_stages(&storage);
     let data_directory = storage.data_directory().to_path_buf();
     let retention = storage
         .maintenance()

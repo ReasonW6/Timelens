@@ -178,11 +178,16 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
 }
 
 /// Whether the user can create a directory in `parent`.
-fn accepts_new_directory(parent: &std::path::Path) -> bool {
-    let probe = parent.join(format!("timelens-probe-{}", std::process::id()));
+pub(crate) fn accepts_new_directory(parent: &std::path::Path) -> bool {
+    let probe = parent.join(format!(
+        "timelens-probe-{}-{}",
+        std::process::id(),
+        crate::unix_time_ms()
+    ));
     if std::fs::create_dir(&probe).is_err() {
         return false;
     }
+    // An empty probe that cannot be removed now is removed on a later try.
     let _ = std::fs::remove_dir(&probe);
     true
 }

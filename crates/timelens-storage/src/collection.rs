@@ -309,7 +309,10 @@ impl Applications<'_> {
     /// Remove all of an application's history. While one of its windows or tray
     /// icons is still open, the history up to now goes as with
     /// [`Self::delete_activity_between`]: the open rows carry on from now, and the
-    /// application itself stays, since the collector still reports it.
+    /// application itself stays, since the collector still reports it. That
+    /// keeps its metadata and category with it, and the minute in progress,
+    /// which counts from before the deletion, is still recorded when it ends:
+    /// splitting a minute would invent a boundary the data never had.
     pub fn delete_history(&self, identity: &str) -> Result<u64> {
         self.storage
             .timeline_cache
@@ -350,8 +353,6 @@ impl Applications<'_> {
             };
         }
         let now = unix_time_ms();
-        // Deleted rows are overwritten in place rather than repacked away.
-        let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
@@ -384,8 +385,7 @@ impl Applications<'_> {
             }
         }
         tx.commit()?;
-        drop(scrub);
-        self.storage.scrub_after_user_deletion()?;
+        self.storage.scrub_after_user_deletion();
         Ok(rows)
     }
 
@@ -403,8 +403,6 @@ impl Applications<'_> {
             return Ok(0);
         }
         let members = self.merged_members(identity)?;
-        // Deleted rows are overwritten in place rather than repacked away.
-        let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
@@ -464,12 +462,11 @@ impl Applications<'_> {
             }
         }
         tx.commit()?;
-        drop(scrub);
         self.storage
             .timeline_cache
             .borrow_mut()
             .clear(self.storage.connection.total_changes());
-        self.storage.scrub_after_user_deletion()?;
+        self.storage.scrub_after_user_deletion();
         Ok(rows + input_rows)
     }
 }

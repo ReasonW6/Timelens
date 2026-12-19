@@ -18,7 +18,9 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT},
         Graphics::{
-            Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Dwm::{
+                DWM_CLOAKED_APP, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+            },
             Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
         },
         Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFullName},
@@ -46,7 +48,7 @@ use windows::{
                 EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_UNCLOAKED,
                 EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
                 EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows, GA_ROOT,
-                GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetWindow,
+                GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
                 GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
                 IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
                 OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
@@ -207,17 +209,19 @@ impl WindowObserver {
     /// Screen rectangles of every visible, uncloaked, non-minimized top-level
     /// window of an application in `identities`, whether or not it is switchable.
     /// Privacy exclusions err toward excluding: owned dialogs, tool windows and
-    /// no-activate pop-ups count, and so does every window of a process that owns
-    /// a tracked window with an excluded identity.
+    /// no-activate pop-ups count, whether they resolve to an excluded identity
+    /// themselves or their owner chain reaches a tracked window that does. The
+    /// shell's desktop and taskbars never count, though they share File
+    /// Explorer's process, so excluding File Explorer leaves the screen capturable.
     pub fn excluded_window_rects(&mut self, identities: &[String]) -> Result<Vec<RECT>> {
         if identities.is_empty() {
             return Ok(Vec::new());
         }
-        let excluded_processes = self
+        let excluded_owners = self
             .tracked
-            .values()
-            .filter(|tracked| identities.contains(&tracked.application_identity))
-            .map(|tracked| tracked.process_id)
+            .iter()
+            .filter(|(_, tracked)| identities.contains(&tracked.application_identity))
+            .map(|(handle, _)| *handle)
             .collect::<HashSet<_>>();
         let mut process_cache = HashMap::<u32, Option<ProcessInfo>>::new();
         let mut rects = Vec::new();
@@ -227,33 +231,36 @@ impl WindowObserver {
                 // SAFETY: Window handles are passed by value; a stale handle only makes the call return false.
                 || unsafe { IsIconic(hwnd) }.as_bool()
                 || window_cloak(hwnd).is_some_and(|value| value != 0)
+                || is_shell_window(hwnd)
             {
                 continue;
             }
-            let Some(rect) = window_rect(hwnd).filter(|r| r.right > r.left && r.bottom > r.top)
+            let Some(rect) = visible_frame(hwnd).filter(|r| r.right > r.left && r.bottom > r.top)
             else {
                 continue;
             };
-            let mut process_id = 0_u32;
-            // SAFETY: `hwnd` may be stale, which the call reports as process 0; `process_id` is a live out value.
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-            if process_id == 0 {
-                continue;
-            }
-            let excluded = excluded_processes.contains(&process_id)
-                || process_cache
-                    .entry(process_id)
-                    .or_insert_with(|| {
-                        cached_process_info(
-                            &mut self.process_cache,
-                            process_id,
-                            process_creation_time,
-                            process_info,
-                        )
-                    })
-                    .as_ref()
-                    .and_then(|process| resolve_identity(hwnd, process))
-                    .is_some_and(|identity| identities.contains(&identity.key));
+            let owned_by_excluded = focus_chain(hwnd)
+                .iter()
+                .any(|window| excluded_owners.contains(&(window_id(*window) as usize)));
+            let excluded = owned_by_excluded || {
+                let mut process_id = 0_u32;
+                // SAFETY: `hwnd` may be stale, which the call reports as process 0; `process_id` is a live out value.
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+                process_id != 0
+                    && process_cache
+                        .entry(process_id)
+                        .or_insert_with(|| {
+                            cached_process_info(
+                                &mut self.process_cache,
+                                process_id,
+                                process_creation_time,
+                                process_info,
+                            )
+                        })
+                        .as_ref()
+                        .and_then(|process| resolve_identity(hwnd, process))
+                        .is_some_and(|identity| identities.contains(&identity.key))
+            };
             if excluded {
                 rects.push(rect);
             }
@@ -354,7 +361,15 @@ impl WindowObserver {
         mut transitions: Vec<WindowTransition>,
     ) -> Result<ReconcileResult> {
         // SAFETY: Takes no arguments and only returns a window handle.
-        let foreground = focus_chain(unsafe { GetForegroundWindow() });
+        let chain = focus_chain(unsafe { GetForegroundWindow() });
+        // One window is focused: the first one on the owner chain that is tracked,
+        // or the chain's root owner while none is, so an owned dialog focuses the
+        // window that owns it and two tracked owners are never focused at once.
+        let focused = chain
+            .iter()
+            .find(|w| self.tracked.contains_key(&(window_id(**w) as usize)))
+            .or(chain.last())
+            .copied();
         let observed_at_utc_ms = unix_time_ms();
         let monotonic_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let mut observed_handles = HashSet::new();
@@ -364,7 +379,7 @@ impl WindowObserver {
             let handle = window_id(hwnd) as usize;
             // A window that leaves the taskbar, for example by hiding to the
             // notification area, is no longer an open window instance.
-            let Some(facts) = inspect_window(hwnd, &foreground, self.virtual_desktop.as_ref())
+            let Some(facts) = inspect_window(hwnd, focused, self.virtual_desktop.as_ref())
                 .filter(|facts| facts.on_taskbar)
             else {
                 close_tracked(
@@ -883,7 +898,7 @@ const MAX_OWNER_DEPTH: usize = 16;
 /// The foreground window followed by its owners. A modal dialog, a find box or a
 /// password prompt belongs to the application that owns it, so its owner chain
 /// holds the focused application's window.
-pub fn focus_chain(foreground: HWND) -> Vec<HWND> {
+fn focus_chain(foreground: HWND) -> Vec<HWND> {
     let mut chain = Vec::new();
     let mut window = foreground;
     while !window.is_invalid() && chain.len() < MAX_OWNER_DEPTH && !chain.contains(&window) {
@@ -896,7 +911,7 @@ pub fn focus_chain(foreground: HWND) -> Vec<HWND> {
 
 fn inspect_window(
     hwnd: HWND,
-    foreground: &[HWND],
+    focused: Option<HWND>,
     virtual_desktop: Option<&IVirtualDesktopManager>,
 ) -> Option<WindowFacts> {
     // SAFETY: Takes a window handle by value; any value is allowed.
@@ -953,7 +968,7 @@ fn inspect_window(
         monitor_present,
         has_area: rect.is_some_and(|value| value.right > value.left && value.bottom > value.top),
         on_current_virtual_desktop,
-        focused: foreground.contains(&hwnd),
+        focused: focused == Some(hwnd),
     });
 
     Some(WindowFacts {
@@ -1257,6 +1272,44 @@ pub fn is_system_component(path: &str) -> bool {
         || path.rsplit_once('\\').is_some_and(|(folder, name)| {
             folder.ends_with(r"\windows\system32") && SHELL_HOSTS.contains(&name)
         })
+}
+
+/// The desktop and taskbar windows of the shell, which belong to no application.
+fn is_shell_window(hwnd: HWND) -> bool {
+    const SHELL_CLASSES: [&str; 4] = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+    ];
+    let mut buffer = [0_u16; 64];
+    // SAFETY: The buffer is live and its length is passed with it; a stale handle only makes the call return 0.
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    let Ok(length) = usize::try_from(length) else {
+        return false;
+    };
+    let class = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
+    SHELL_CLASSES.contains(&class.as_str())
+}
+
+/// The window's rectangle as it is drawn, without the invisible resize borders
+/// that `GetWindowRect` includes, so a maximized window does not reach into the
+/// neighbouring display.
+pub fn visible_frame(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a live RECT and the size passed is exactly its size.
+    let framed = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if framed.is_ok() {
+        return Some(rect);
+    }
+    window_rect(hwnd)
 }
 
 fn window_cloak(hwnd: HWND) -> Option<u32> {

@@ -12,6 +12,9 @@ use std::{
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const FORMAT: u32 = 1;
+/// The name a restore's unpacked backup goes under, beside the data directory or
+/// in the control directory, until it is checked and installed.
+pub const RESTORE_STAGE_PREFIX: &str = "timelens-restore-";
 const MAX_DB: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE: u64 = 4 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
@@ -223,7 +226,7 @@ impl Storage {
             "DELETE FROM snapshot_container_records; DELETE FROM snapshot_containers;",
         )?;
         let directory = tempfile::Builder::new()
-            .prefix("timelens-restore-")
+            .prefix(RESTORE_STAGE_PREFIX)
             .tempdir_in(stage_parent)?;
         let key = load_or_create_key(&directory.path().join(KEY_FILE))?;
         let database = directory.path().join(DATABASE_FILE);
@@ -301,6 +304,15 @@ fn csv_cell(mut value: String) -> String {
     }
     format!("\"{}\"", value.replace('"', "\"\""))
 }
+/// A database larger than a restore reads would make a backup that can never be
+/// restored.
+fn fits_a_backup(database_bytes: u64) -> Result<()> {
+    if database_bytes > MAX_DB {
+        return Err(StorageError::Refused(Refusal::BackupDatabaseTooLarge));
+    }
+    Ok(())
+}
+
 fn read_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
@@ -348,9 +360,7 @@ impl Backup<'_> {
         }
         // A restore reads at most MAX_DB of database, so a larger one would make a
         // backup that can never be restored. Refuse before copying it into memory.
-        if self.storage.live_database_bytes()? > MAX_DB {
-            return Err(StorageError::Refused(Refusal::BackupDatabaseTooLarge));
-        }
+        fits_a_backup(self.storage.live_database_bytes()?)?;
         let parent = destination
             .parent()
             .ok_or_else(|| StorageError::Refused(Refusal::BackupPathInvalid))?;
@@ -414,9 +424,7 @@ impl Backup<'_> {
                 }
             }
             let data = self.storage.connection.serialize("portable")?;
-            if data.len() as u64 > MAX_DB {
-                return Err(StorageError::Refused(Refusal::BackupDatabaseTooLarge));
-            }
+            fits_a_backup(data.len() as u64)?;
             add("database.sqlite3", &data)?;
             Ok(())
         })();
@@ -681,6 +689,15 @@ impl Maintenance<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_a_restore_could_not_read_is_not_exported() {
+        assert!(fits_a_backup(MAX_DB).is_ok());
+        assert!(matches!(
+            fits_a_backup(MAX_DB + 1),
+            Err(StorageError::Refused(Refusal::BackupDatabaseTooLarge))
+        ));
+    }
     #[test]
     fn portable_roundtrip_uses_new_key_and_filtered_exports() {
         let (_source, mut source) = fixtures::storage();

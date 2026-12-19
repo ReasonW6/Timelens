@@ -19,7 +19,12 @@ const TIP: u32 = WM_APP + 30;
 /// Retries adding the tray icon while the notification area is not ready yet,
 /// as at sign-in before Explorer has started.
 const ADD_ICON_TIMER: usize = 1;
+/// The first retry's delay; each further retry waits twice as long.
 const ADD_ICON_RETRY_MS: u32 = 2_000;
+/// After this many retries the timer stops: Explorer's TaskbarCreated
+/// broadcast adds the icon once a notification area appears.
+const ADD_ICON_RETRIES: u32 = 6;
+static ADD_ICON_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The file whose presence says the hide-to-tray notice was already shown.
 pub const EXPLAINED_FILE: &str = "tray-explained.txt";
 static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -261,8 +266,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION if w != 0 => {
             // This native message thread can wait while Slint, IPC and the
-            // shutdown worker continue flushing on their own threads.
-            emit(Event::Quit { shutdown: true });
+            // shutdown worker continue flushing on their own threads. Only a
+            // shutdown or restart is a system end: signing out and Restart
+            // Manager closing applications leave Windows running.
+            let flags = l as u32;
+            emit(Event::Quit {
+                shutdown: flags & (ENDSESSION_LOGOFF | ENDSESSION_CLOSEAPP) == 0,
+            });
             let started = std::time::Instant::now();
             while !SHUTDOWN_READY.load(std::sync::atomic::Ordering::Acquire)
                 && started.elapsed() < std::time::Duration::from_secs(4)
@@ -374,18 +384,34 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
     }
 }
-/// Adds the tray icon. Until that succeeds a timer keeps retrying; Explorer's
-/// TaskbarCreated broadcast also adds it again whenever the taskbar restarts.
+/// Adds the tray icon. Until that succeeds a timer retries with growing delays
+/// for a while; Explorer's TaskbarCreated broadcast also adds it again whenever
+/// the taskbar (re)starts.
 fn add_icon(hwnd: HWND) {
-    // SAFETY: The notification data is a temporary that outlives the call.
-    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &notification_data(hwnd)) } != 0;
+    use std::sync::atomic::Ordering;
+    let data = notification_data(hwnd);
+    // SAFETY: The notification data is a local that outlives the calls. A busy
+    // Explorer can report a failed add that did take effect; then the icon is
+    // already there and modifying it succeeds.
+    let present = unsafe {
+        Shell_NotifyIconW(NIM_ADD, &data) != 0 || Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+    };
+    let attempts = if present {
+        ADD_ICON_ATTEMPTS.store(0, Ordering::Relaxed);
+        None
+    } else {
+        Some(ADD_ICON_ATTEMPTS.fetch_add(1, Ordering::Relaxed))
+    };
     // SAFETY: The timer belongs to this thread's window; setting an existing one
     // replaces it and killing a missing one just fails.
     unsafe {
-        if added {
-            KillTimer(hwnd, ADD_ICON_TIMER);
-        } else {
-            SetTimer(hwnd, ADD_ICON_TIMER, ADD_ICON_RETRY_MS, None);
+        match attempts {
+            Some(done) if done < ADD_ICON_RETRIES => {
+                SetTimer(hwnd, ADD_ICON_TIMER, ADD_ICON_RETRY_MS << done, None);
+            }
+            _ => {
+                KillTimer(hwnd, ADD_ICON_TIMER);
+            }
         }
     }
 }
@@ -555,15 +581,19 @@ pub fn install(
                                 s.control_directory()
                                     .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE)
                             };
-                            // Only a Windows shutdown or restart is a system end marker.
+                            // Only a Windows shutdown or restart is a system end
+                            // marker. The request appears whole, so the collector
+                            // never reads it half written.
+                            let pending = stop.with_extension("pending");
                             std::fs::write(
-                                &stop,
+                                &pending,
                                 if shutdown {
                                     timelens_ipc::COLLECTOR_STOP_SHUTDOWN
                                 } else {
                                     timelens_ipc::COLLECTOR_STOP_QUIT
                                 },
                             )?;
+                            std::fs::rename(&pending, &stop)?;
                             let start = std::time::Instant::now();
                             loop {
                                 if let Ok(_collector) =

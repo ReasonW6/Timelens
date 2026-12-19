@@ -640,7 +640,7 @@ impl InputAggregator {
                     local_time
                 };
             let resolved = resolutions
-                .entry((sample.window_id, sample.window_process_id))
+                .entry((sample.window_id, sample.window_process_id, sample.owned))
                 .or_insert_with(|| identities.resolve(&sample, policy));
             let key = InputBucketKey {
                 local_time,
@@ -1139,6 +1139,7 @@ mod tests {
                             minute_started_at_utc_ms: minute.minute_started_at_utc_ms,
                             window_id: 42,
                             window_process_id: 0,
+                            owned: false,
                             kind: InputSampleKind::Keyboard {
                                 scan_code: 0x1e,
                                 keyboard_layout: 0x0804_0804,
@@ -1149,6 +1150,7 @@ mod tests {
                             minute_started_at_utc_ms: minute.minute_started_at_utc_ms,
                             window_id: 42,
                             window_process_id: 0,
+                            owned: false,
                             kind: InputSampleKind::Mouse(MouseButton::Left),
                             count: 2,
                         },
@@ -1156,6 +1158,7 @@ mod tests {
                             minute_started_at_utc_ms: minute.minute_started_at_utc_ms,
                             window_id: 42,
                             window_process_id: 0,
+                            owned: false,
                             kind: InputSampleKind::Mouse(MouseButton::Middle),
                             count: 1,
                         },
@@ -1253,6 +1256,7 @@ mod tests {
                         minute_started_at_utc_ms: minute.minute_started_at_utc_ms,
                         window_id: 42,
                         window_process_id: 0,
+                        owned: false,
                         kind: InputSampleKind::Mouse(MouseButton::Left),
                         count: 1,
                     }],
@@ -1332,6 +1336,7 @@ mod tests {
             minute_started_at_utc_ms: 60_000,
             window_id: 10,
             window_process_id: 0,
+            owned: false,
             kind: InputSampleKind::Keyboard {
                 scan_code: 0x1e,
                 keyboard_layout: 0x409,
@@ -1438,6 +1443,7 @@ mod tests {
             minute_started_at_utc_ms: 60_000,
             window_id: 10,
             window_process_id: 1,
+            owned: false,
             kind: InputSampleKind::Mouse(MouseButton::Left),
             count: 3,
         };
@@ -1449,6 +1455,7 @@ mod tests {
                         sample,
                         timelens_observer::InputSample {
                             window_process_id: 2,
+                            owned: false,
                             count: 5,
                             ..sample
                         },

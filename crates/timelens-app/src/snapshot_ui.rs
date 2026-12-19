@@ -247,7 +247,11 @@ fn finish_delete_selected(
     } = context;
     match result {
         Ok((true, postponed)) => {
-            let next = {
+            // Another snapshot chosen while the deletion ran stays chosen.
+            let still_selected = snapshot_state.borrow().selected_slot_id == Some(slot_id);
+            let next = if !still_selected {
+                snapshot_state.borrow().selected_slot_id
+            } else {
                 let state = snapshot_state.borrow();
                 let from = state.slots.iter().position(|slot| slot.id == slot_id);
                 from.and_then(|from| {
@@ -260,7 +264,7 @@ fn finish_delete_selected(
             snapshot_state.borrow_mut().selected_slot_id = next;
             // The old image stays until the neighbour's decodes, so an
             // open viewer moves on instead of closing.
-            if next.is_none() {
+            if still_selected && next.is_none() {
                 clear_snapshot_preview(window);
             }
             window.set_action_status(match postponed {
@@ -271,7 +275,7 @@ fn finish_delete_selected(
                 window.set_action_status(tr!("列表刷新失败：{}", error).into());
             }
             let index = window.get_snapshot_selected_index();
-            if index >= 0 {
+            if still_selected && index >= 0 {
                 window.invoke_snapshot_row_selected(index);
             }
         }
@@ -583,10 +587,10 @@ fn update_snapshot_policy(
     value: i32,
 ) {
     if busy.swap(true, Ordering::AcqRel) {
-        // Refreshing puts the controls back to the saved policy.
+        // The controls show the saved policy, which has not changed.
         let _ = sender.send(ActionStatus {
             message: tr!("正在处理数据，请稍后再试").to_owned(),
-            refresh: true,
+            refresh: false,
         });
         return;
     }

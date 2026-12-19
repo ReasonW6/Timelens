@@ -16,7 +16,7 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::GetKeyboardLayout,
             WindowsAndMessaging::{
-                CallNextHookEx, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetMessageW,
+                CallNextHookEx, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow,
                 GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
                 LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
                 SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
@@ -52,6 +52,9 @@ pub struct InputSample {
     pub minute_started_at_utc_ms: i64,
     pub window_id: u64,
     pub window_process_id: u32,
+    /// The foreground window was an owned window, such as a dialog, and
+    /// `window_id` is the root of its owner chain.
+    pub owned: bool,
     pub kind: InputSampleKind,
     pub count: u32,
 }
@@ -172,6 +175,7 @@ struct SampleKey {
     minute_started_at_utc_ms: i64,
     window_id: u64,
     window_process_id: u32,
+    owned: bool,
     kind: InputSampleKind,
 }
 
@@ -180,6 +184,7 @@ struct SampleContext {
     minute_started_at_utc_ms: i64,
     window_id: u64,
     window_process_id: u32,
+    owned: bool,
 }
 
 #[derive(Default)]
@@ -215,6 +220,7 @@ impl HookState {
                     minute_started_at_utc_ms: context.minute_started_at_utc_ms,
                     window_id: context.window_id,
                     window_process_id: context.window_process_id,
+                    owned: context.owned,
                     kind: InputSampleKind::Keyboard {
                         scan_code,
                         keyboard_layout,
@@ -232,6 +238,7 @@ impl HookState {
                 minute_started_at_utc_ms: context.minute_started_at_utc_ms,
                 window_id: context.window_id,
                 window_process_id: context.window_process_id,
+                owned: context.owned,
                 kind: InputSampleKind::Mouse(button),
             });
         }
@@ -260,6 +267,7 @@ impl HookState {
                 minute_started_at_utc_ms: key.minute_started_at_utc_ms,
                 window_id: key.window_id,
                 window_process_id: key.window_process_id,
+                owned: key.owned,
                 kind: key.kind,
                 count,
             })
@@ -277,13 +285,26 @@ fn hook_state() -> &'static Mutex<HookState> {
     STATE.get_or_init(|| Mutex::new(HookState::default()))
 }
 
-/// The window input is attributed to: an owned dialog's input belongs to the
-/// window that owns it, so a modal dialog or password prompt counts toward the
-/// owning application and its exclusions.
-fn input_window(foreground: HWND) -> HWND {
-    // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
-    let root = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
-    if root.is_invalid() { foreground } else { root }
+/// The most owners followed from the foreground window; owner chains are short.
+const MAX_OWNER_DEPTH: usize = 16;
+
+/// The window input is attributed to, its process, and whether the foreground
+/// window is owned. Like focus, this follows the owner chain to its root, so a
+/// modal dialog or password prompt counts toward the owning application and its
+/// exclusions, and the window and process always come from the same window.
+fn attribution_window(foreground: HWND) -> (HWND, u32, bool) {
+    let mut window = foreground;
+    for _ in 0..MAX_OWNER_DEPTH {
+        // SAFETY: Window handles are passed by value; a stale handle only makes the call fail.
+        match unsafe { GetWindow(window, GW_OWNER) } {
+            Ok(owner) if !owner.is_invalid() && owner != window => window = owner,
+            _ => break,
+        }
+    }
+    let mut process_id = 0;
+    // SAFETY: `window` may be stale, which the call reports as process 0; `process_id` is a live out value.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    (window, process_id, window != foreground)
 }
 
 fn hook_contention() -> &'static AtomicBool {
@@ -304,12 +325,12 @@ unsafe extern "system" fn keyboard_hook_callback(
             // SAFETY: For WH_KEYBOARD_LL with a non-negative code, Windows passes a valid KBDLLHOOKSTRUCT in `lparam` for the duration of the callback (checked non-zero above).
             let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             // SAFETY: Takes no arguments and only returns a window handle.
-            let window = unsafe { GetForegroundWindow() };
-            let mut process_id = 0;
-            // SAFETY: `window` may be stale, which the call reports as thread 0; `process_id` is a live out value.
-            let thread_id = unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+            let foreground = unsafe { GetForegroundWindow() };
+            // SAFETY: `foreground` may be stale, which the call reports as thread 0.
+            let thread_id = unsafe { GetWindowThreadProcessId(foreground, None) };
             // SAFETY: Takes a thread id by value; an unknown id returns the default layout.
             let layout = unsafe { GetKeyboardLayout(thread_id) };
+            let (window, process_id, owned) = attribution_window(foreground);
             match hook_state().try_lock() {
                 Ok(mut state) => state.record_keyboard(
                     event.scanCode,
@@ -319,8 +340,9 @@ unsafe extern "system" fn keyboard_hook_callback(
                     layout.0 as usize as u64,
                     SampleContext {
                         minute_started_at_utc_ms: unix_minute_started_at_ms(),
-                        window_id: window_id(input_window(window)),
+                        window_id: window_id(window),
                         window_process_id: process_id,
+                        owned,
                     },
                 ),
                 Err(_) => hook_contention().store(true, Ordering::Release),
@@ -347,18 +369,17 @@ unsafe extern "system" fn mouse_hook_callback(
             // SAFETY: For WH_MOUSE_LL with a non-negative code, Windows passes a valid MSLLHOOKSTRUCT in `lparam` for the duration of the callback (checked non-zero above).
             let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             // SAFETY: Takes no arguments and only returns a window handle.
-            let window = unsafe { GetForegroundWindow() };
-            let mut process_id = 0;
-            // SAFETY: `window` may be stale, which the call reports as thread 0; `process_id` is a live out value.
-            unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+            let foreground = unsafe { GetForegroundWindow() };
+            let (window, process_id, owned) = attribution_window(foreground);
             match hook_state().try_lock() {
                 Ok(mut state) => state.record_mouse(
                     button,
                     event.flags & LLMHF_INJECTED != 0,
                     SampleContext {
                         minute_started_at_utc_ms: unix_minute_started_at_ms(),
-                        window_id: window_id(input_window(window)),
+                        window_id: window_id(window),
                         window_process_id: process_id,
+                        owned,
                     },
                 ),
                 Err(_) => hook_contention().store(true, Ordering::Release),
@@ -401,6 +422,7 @@ mod tests {
             minute_started_at_utc_ms: 60_000,
             window_id: 10,
             window_process_id: 0,
+            owned: false,
         };
         state.record_keyboard(0x1e, false, false, true, 20, context);
         state.record_keyboard(0x1e, false, false, true, 20, context);
@@ -428,6 +450,7 @@ mod tests {
             minute_started_at_utc_ms: 60_000,
             window_id: 10,
             window_process_id: 0,
+            owned: false,
         };
         state.record_mouse(MouseButton::Left, false, context);
         state.record_mouse(MouseButton::Left, false, context);
@@ -448,11 +471,13 @@ mod tests {
             minute_started_at_utc_ms: 60_000,
             window_id: 10,
             window_process_id: 0,
+            owned: false,
         };
         let second_minute = SampleContext {
             minute_started_at_utc_ms: 120_000,
             window_id: 10,
             window_process_id: 0,
+            owned: false,
         };
         state.record_keyboard(0x1e, false, false, true, 20, first_minute);
         state.record_keyboard(0x1e, false, false, false, 20, first_minute);

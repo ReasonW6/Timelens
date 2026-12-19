@@ -59,7 +59,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetCursorPos,
-            GetIconInfo, GetSystemMetrics, GetWindowRect, ICONINFO, SM_REMOTESESSION,
+            GetIconInfo, GetSystemMetrics, ICONINFO, SM_REMOTESESSION,
         },
     },
     core::{Interface, PCWSTR, PWSTR},
@@ -488,14 +488,16 @@ fn capture_slot(
         let captured = if excluded_before {
             None
         } else {
-            let captured = capture_output(&target);
+            // Checked again as soon as the pixels are in, before the slow encode,
+            // so a window that came and went meanwhile still drops the frame.
+            let grabbed = grab_output(&target);
             let excluded_after = display_has_excluded_window(
                 &target.desc.DesktopCoordinates,
                 &observer
                     .excluded_window_rects(&exclusions)
                     .context("failed to check snapshot exclusions")?,
             );
-            (!excluded_after).then_some(captured)
+            (!excluded_after).then(|| grabbed.and_then(encode_output))
         };
         let Some(captured) = captured else {
             record_missing(
@@ -682,16 +684,12 @@ fn display_has_excluded_window(display_rect: &RECT, excluded: &[RECT]) -> bool {
         .any(|rect| intersection_area(rect, display_rect) > 0)
 }
 
+/// Where the window is drawn, without the invisible resize borders, so a
+/// maximized window counts toward its own display only.
 fn window_rect(window: &WindowObservation) -> Option<RECT> {
-    let mut rect = RECT::default();
-    // SAFETY: The window handle is passed by value and `rect` is a live out value; a stale handle only makes the call fail.
-    unsafe {
-        GetWindowRect(
-            windows::Win32::Foundation::HWND(window.window_id as *mut c_void),
-            &mut rect,
-        )
-    }
-    .ok()?;
+    let rect = timelens_observer::visible_frame(windows::Win32::Foundation::HWND(
+        window.window_id as *mut c_void,
+    ))?;
     (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
 }
 
@@ -739,7 +737,8 @@ fn select_display_index(
         .or_else(|| (!displays.is_empty()).then_some(0))
 }
 
-fn capture_output(target: &OutputTarget) -> Result<CapturedFrame> {
+/// The display's pixels, with the pointer drawn in.
+fn grab_output(target: &OutputTarget) -> Result<RgbaImage> {
     let mut image = match duplicate_frame(target)? {
         Some(image) => image,
         // A still desktop may present nothing after the pointer-only first frame;
@@ -747,7 +746,12 @@ fn capture_output(target: &OutputTarget) -> Result<CapturedFrame> {
         None => copy_screen_area(&target.desc.DesktopCoordinates)?,
     };
     overlay_cursor(&mut image, &target.desc.DesktopCoordinates)?;
-    image = bound_image(image, MAX_SNAPSHOT_DIMENSION);
+    Ok(image)
+}
+
+/// The grabbed pixels, bounded in size and encoded for storage.
+fn encode_output(image: RgbaImage) -> Result<CapturedFrame> {
+    let image = bound_image(image, MAX_SNAPSHOT_DIMENSION);
     let (width, height) = image.dimensions();
     let (channel_low, channel_high) = image
         .as_raw()
@@ -1596,6 +1600,31 @@ mod tests {
         };
         assert_eq!(intersection_area(&first, &overlapping), 2_500);
         assert_eq!(intersection_area(&first, &touching), 0);
+    }
+
+    #[test]
+    fn a_display_is_excluded_only_when_an_excluded_window_overlaps_it() {
+        let display = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let beside = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let on_it = RECT {
+            left: 100,
+            top: 100,
+            right: 400,
+            bottom: 300,
+        };
+        assert!(!display_has_excluded_window(&display, &[]));
+        assert!(!display_has_excluded_window(&display, &[beside]));
+        assert!(display_has_excluded_window(&display, &[beside, on_it]));
     }
 
     #[test]

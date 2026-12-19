@@ -19,7 +19,9 @@ pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
     FocusSpans, normalize_folder,
 };
-pub use portable::{BackupInfo, BackupOptions, ExportFormat, PreparedRestore};
+pub use portable::{
+    BackupInfo, BackupOptions, ExportFormat, PreparedRestore, RESTORE_STAGE_PREFIX,
+};
 pub use recovery::RecoveryReport;
 pub use refusal::{Refusal, SwitchFailure, set_refusal_text};
 pub use relocation::RelocationStep;
@@ -431,14 +433,15 @@ impl Storage {
         Ok(())
     }
 
-    /// After the user deletes history, which `secure_delete` overwrote in place:
-    /// fold the WAL, which still holds the deleted rows, back into the database
-    /// and truncate it, then repack only once that is worthwhile.
-    pub(crate) fn scrub_after_user_deletion(&self) -> Result<()> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        self.compact_if_worthwhile()?;
-        Ok(())
+    /// After the user deletes history: repack the database and fold back the
+    /// WAL, so no old copy of what they deleted (earlier versions of rewritten
+    /// rows, pages freed long ago) stays in the file. Only routine retention
+    /// waits until a repack is worthwhile. The deletion is already committed,
+    /// so a repack that fails is reported here and left to the next cleanup.
+    pub(crate) fn scrub_after_user_deletion(&self) {
+        if let Err(error) = self.compact() {
+            eprintln!("repacking after a deletion failed; it is retried later: {error}");
+        }
     }
 
     /// Repack only once enough pages are free to be worth it. A repack rewrites
@@ -1648,14 +1651,17 @@ fn ingest_input_minute(
     validate_input_minute(event, minute)?;
     // A minute the user has deleted of its application since stays deleted;
     // the daily counts never lose it, as they do not on deletion either. So does
-    // a minute of an application whose whole history the user deleted, which
-    // took the application with it: it must not reject the collector's run.
+    // a minute of an application whose whole history the user just deleted,
+    // which took the application with it: it must not reject the collector's
+    // run. An application missing for any other reason still rejects the batch.
     let deleted = match &minute.focused_application_identity {
         Some(identity) => transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM deleted_application_stretches
              WHERE application_identity = ?1 AND started_utc_ms <= ?2
                AND ended_utc_ms >= ?2 + 60000)
-             OR NOT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)",
+             OR (NOT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)
+                 AND EXISTS(SELECT 1 FROM deleted_application_stretches
+                     WHERE application_identity = ?1))",
             params![identity, minute.minute_started_at_utc_ms],
             |row| row.get::<_, bool>(0),
         )?,
@@ -2229,15 +2235,20 @@ fn recover_interrupted_migration(
 
     let backup_version = match inspect_database(backup_path, key) {
         Ok(version) => version,
-        // The safety copy is unusable, but the database it was taken of never
-        // changed unless it opens: then it is the one to keep.
-        Err(error) => {
-            if inspect_database(database_path, key).is_ok() {
+        // A copy cut short is not a database, or fails its integrity check. The
+        // database it was taken of then never changed, so when that one is
+        // populated and sound it is the one to keep. Any other failure, such as
+        // another program briefly holding the copy, leaves both as they are.
+        Err(error) if is_damage(&error) => {
+            let populated = database_path.metadata().is_ok_and(|m| m.len() > 0)
+                && inspect_database(database_path, key).is_ok_and(|version| version > 0);
+            if populated {
                 remove_file_if_present(backup_path)?;
                 return Ok(());
             }
             return Err(error);
         }
+        Err(error) => return Err(error),
     };
     match inspect_database(database_path, key) {
         Ok(current_version) if current_version >= backup_version => {
@@ -2246,6 +2257,19 @@ fn recover_interrupted_migration(
         _ => restore_backup(database_path, backup_path)?,
     }
     Ok(())
+}
+
+/// Whether opening a file failed because it is not a sound database, rather
+/// than because it could not be read just now.
+fn is_damage(error: &StorageError) -> bool {
+    match error {
+        StorageError::Integrity(_) => true,
+        StorageError::Sqlite(error) => matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        ),
+        _ => false,
+    }
 }
 
 fn inspect_database(path: &Path, key: &[u8]) -> Result<i64> {
@@ -2656,10 +2680,15 @@ impl Maintenance<'_> {
         }
 
         // Return the freed pages to the file system, unless the last step already did.
-        if outcome.has_database_cleanup() && !compacted {
+        if !compacted {
             if repack {
-                self.storage.compact()?;
-            } else {
+                // Asked for, a cleanup also returns space freed earlier.
+                if outcome.has_database_cleanup()
+                    || self.storage.database_pragma("freelist_count")? > 0
+                {
+                    self.storage.compact()?;
+                }
+            } else if outcome.has_database_cleanup() {
                 self.storage.compact_if_worthwhile()?;
             }
         }
@@ -3995,6 +4024,40 @@ mod tests {
         assert_eq!(cleaned(), (1, 2));
         // A small cleanup leaves its free pages for SQLite to reuse.
         assert!(!storage.compact_if_worthwhile().unwrap());
+    }
+
+    #[test]
+    fn a_cleanup_the_user_runs_returns_free_space_left_by_earlier_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let (storage, _) = fragmented_storage(directory.path());
+        storage
+            .connection
+            .execute(
+                "DELETE FROM input_minute_buckets WHERE bucket_id % 3 = 0",
+                [],
+            )
+            .unwrap();
+        assert!(storage.database_pragma("freelist_count").unwrap() > 0);
+        // Routine retention with nothing past its cutoff leaves the pages alone.
+        storage
+            .maintenance()
+            .apply_retention(FRAGMENTED_START)
+            .unwrap();
+        assert!(storage.database_pragma("freelist_count").unwrap() > 0);
+        storage
+            .maintenance()
+            .apply_retention_and_compact(FRAGMENTED_START)
+            .unwrap();
+        assert_eq!(storage.database_pragma("freelist_count").unwrap(), 0);
+    }
+
+    #[test]
+    fn only_damage_lets_a_migration_backup_go() {
+        assert!(is_damage(&StorageError::Integrity("bad".into())));
+        assert!(!is_damage(&StorageError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "in use"
+        ))));
     }
 
     #[test]
