@@ -209,10 +209,14 @@ impl WindowObserver {
     /// Screen rectangles of every visible, uncloaked, non-minimized top-level
     /// window of an application in `identities`, whether or not it is switchable.
     /// Privacy exclusions err toward excluding: owned dialogs, tool windows and
-    /// no-activate pop-ups count, whether they resolve to an excluded identity
-    /// themselves or their owner chain reaches a tracked window that does. The
-    /// shell's desktop and taskbars never count, though they share File
-    /// Explorer's process, so excluding File Explorer leaves the screen capturable.
+    /// no-activate pop-ups count when they resolve to an excluded identity
+    /// themselves, when their owner chain reaches a tracked window that does, or
+    /// when they are untracked windows of a process with such a tracked window,
+    /// as a picture-in-picture or notification window of a web app is. Tracked
+    /// windows of another identity in that process (another UWP app, another
+    /// browser profile) do not count, and neither do the shell's desktop and
+    /// taskbars, though they share File Explorer's process, so excluding File
+    /// Explorer leaves the screen capturable.
     pub fn excluded_window_rects(&mut self, identities: &[String]) -> Result<Vec<RECT>> {
         if identities.is_empty() {
             return Ok(Vec::new());
@@ -222,6 +226,11 @@ impl WindowObserver {
             .iter()
             .filter(|(_, tracked)| identities.contains(&tracked.application_identity))
             .map(|(handle, _)| *handle)
+            .collect::<HashSet<_>>();
+        let excluded_processes = excluded_owners
+            .iter()
+            .filter_map(|handle| self.tracked.get(handle))
+            .map(|tracked| tracked.process_id)
             .collect::<HashSet<_>>();
         let mut process_cache = HashMap::<u32, Option<ProcessInfo>>::new();
         let mut rects = Vec::new();
@@ -239,6 +248,14 @@ impl WindowObserver {
             else {
                 continue;
             };
+            let handle = window_id(hwnd) as usize;
+            if let Some(tracked) = self.tracked.get(&handle) {
+                // A tracked window goes by its own identity.
+                if identities.contains(&tracked.application_identity) {
+                    rects.push(rect);
+                }
+                continue;
+            }
             let owned_by_excluded = focus_chain(hwnd)
                 .iter()
                 .any(|window| excluded_owners.contains(&(window_id(*window) as usize)));
@@ -246,20 +263,21 @@ impl WindowObserver {
                 let mut process_id = 0_u32;
                 // SAFETY: `hwnd` may be stale, which the call reports as process 0; `process_id` is a live out value.
                 unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-                process_id != 0
-                    && process_cache
-                        .entry(process_id)
-                        .or_insert_with(|| {
-                            cached_process_info(
-                                &mut self.process_cache,
-                                process_id,
-                                process_creation_time,
-                                process_info,
-                            )
-                        })
-                        .as_ref()
-                        .and_then(|process| resolve_identity(hwnd, process))
-                        .is_some_and(|identity| identities.contains(&identity.key))
+                excluded_processes.contains(&process_id)
+                    || (process_id != 0
+                        && process_cache
+                            .entry(process_id)
+                            .or_insert_with(|| {
+                                cached_process_info(
+                                    &mut self.process_cache,
+                                    process_id,
+                                    process_creation_time,
+                                    process_info,
+                                )
+                            })
+                            .as_ref()
+                            .and_then(|process| resolve_identity(hwnd, process))
+                            .is_some_and(|identity| identities.contains(&identity.key)))
             };
             if excluded {
                 rects.push(rect);

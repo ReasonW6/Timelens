@@ -14,8 +14,6 @@ enum Attribution {
 struct WindowIdentity {
     identity: Arc<str>,
     process_started_at_100ns: u64,
-    /// The window holds the focus, as when its own dialog is in front.
-    focused: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -42,7 +40,6 @@ impl InputIdentities {
                         WindowIdentity {
                             identity: Arc::from(window.application_identity.as_str()),
                             process_started_at_100ns: window.process_started_at_100ns,
-                            focused: window.focused,
                         },
                     )
                 })
@@ -74,11 +71,10 @@ impl InputIdentities {
 
     fn upsert(&mut self, window: &WindowObservation) {
         let key = (window.window_id, window.process_id);
-        if let Some(old) = self.current.get_mut(&key)
-            && old.identity.as_ref() == window.application_identity
-            && old.process_started_at_100ns == window.process_started_at_100ns
-        {
-            old.focused = window.focused;
+        if self.current.get(&key).is_some_and(|old| {
+            old.identity.as_ref() == window.application_identity
+                && old.process_started_at_100ns == window.process_started_at_100ns
+        }) {
             return;
         }
         let identity = self
@@ -94,7 +90,6 @@ impl InputIdentities {
             WindowIdentity {
                 identity: Arc::clone(&identity),
                 process_started_at_100ns: window.process_started_at_100ns,
-                focused: window.focused,
             },
         ) {
             self.retire(key, old.identity);
@@ -172,13 +167,12 @@ impl InputIdentities {
     }
 
     /// Input in an owned window whose owner chain ends at a window that is not
-    /// tracked, such as a dialog whose owner is a hidden window. Only a dialog
-    /// falls back to its process: the desktop, the taskbar, task switching and
-    /// the Run box share the shell's process with File Explorer windows, so
-    /// input in them must not count toward File Explorer. The input is
-    /// attributed only to the identity of that process's focused window, and
-    /// errs toward privacy: when any of the process's windows is input excluded,
-    /// it stays anonymous.
+    /// tracked, such as a dialog whose owner is a hidden window. Its process is
+    /// only consulted for privacy: when any window of the process is input
+    /// excluded, the input stays anonymous. It is never attributed this way,
+    /// because the observer marks a window focused only when the owner chain
+    /// reaches it, and the shell's own dialogs (the Run box) share a process
+    /// with File Explorer windows.
     fn same_process(
         &self,
         sample: &InputSample,
@@ -192,7 +186,7 @@ impl InputIdentities {
             .current
             .iter()
             .filter(|((_, process_id), _)| *process_id == pid)
-            .map(|(_, window)| window);
+            .map(|(_, window)| &window.identity);
         let retired = self
             .retired
             .iter()
@@ -201,24 +195,13 @@ impl InputIdentities {
                 Attribution::Known(identity) => std::slice::from_ref(identity),
                 Attribution::Ambiguous(versions) => versions.as_slice(),
             });
-        let anonymous_only = current
-            .clone()
-            .map(|window| &window.identity)
+        current
             .chain(retired)
-            .any(|identity| policy.input.contains(identity.as_ref()));
-        let mut focused = current
-            .filter(|window| window.focused)
-            .map(|window| &window.identity);
-        let identity = match (focused.next(), anonymous_only) {
-            (Some(first), false) if focused.all(|other| other == first) => {
-                (!policy.activity.contains(first.as_ref())).then_some(first)
-            }
-            _ => None,
-        };
-        (identity.is_some() || anonymous_only).then_some(ResolvedInput {
-            identity,
-            anonymous_only,
-        })
+            .any(|identity| policy.input.contains(identity.as_ref()))
+            .then_some(ResolvedInput {
+                identity: None,
+                anonymous_only: true,
+            })
     }
 
     #[cfg(test)]
@@ -255,7 +238,6 @@ impl InputIdentities {
                         WindowIdentity {
                             identity: Arc::from(identity.as_str()),
                             process_started_at_100ns: 0,
-                            focused: false,
                         },
                     )
                 })
@@ -328,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn input_in_an_owned_dialog_belongs_to_its_focused_process_window() {
+    fn input_in_an_owned_dialog_keeps_its_process_exclusions() {
         let ids = InputIdentities::from_windows(&[window(1, "vault")]);
         // The dialog's owner chain ends at a hidden window that is not tracked.
         let dialog = InputSample {
@@ -338,13 +320,12 @@ mod tests {
         };
         let mut policy = timelens_ipc::privacy::Policy::default();
         let resolved = ids.resolve(&dialog, &policy);
-        assert_eq!(resolved.identity.map(AsRef::as_ref), Some("vault"));
-        assert!(!resolved.anonymous_only);
+        assert!(resolved.identity.is_none() && !resolved.anonymous_only);
         policy.input.insert("vault".into());
         let resolved = ids.resolve(&dialog, &policy);
         assert!(resolved.identity.is_none());
         assert!(resolved.anonymous_only);
-        // A window of another process still stays unattributed.
+        // A window of another process is not affected.
         let other = InputSample {
             window_id: 99,
             owned: true,
@@ -381,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_with_several_focused_identities_is_not_guessed() {
+    fn any_input_exclusion_in_the_process_keeps_a_dialog_anonymous() {
         let mut second = window(1, "other");
         second.window_id = 11;
         let ids = InputIdentities::from_windows(&[window(1, "first"), second]);
@@ -391,9 +372,10 @@ mod tests {
             ..sample(1)
         };
         let mut policy = timelens_ipc::privacy::Policy::default();
-        assert!(ids.resolve(&dialog, &policy).identity.is_none());
+        assert!(!ids.resolve(&dialog, &policy).anonymous_only);
         policy.input.insert("other".into());
-        assert!(ids.resolve(&dialog, &policy).anonymous_only);
+        let resolved = ids.resolve(&dialog, &policy);
+        assert!(resolved.identity.is_none() && resolved.anonymous_only);
     }
 
     fn transition(kind: WindowTransitionKind, window: WindowObservation) -> WindowTransition {

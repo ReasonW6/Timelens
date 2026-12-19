@@ -433,14 +433,15 @@ impl Storage {
         Ok(())
     }
 
-    /// After the user deletes history: repack the database and fold back the
-    /// WAL, so no old copy of what they deleted (earlier versions of rewritten
-    /// rows, pages freed long ago) stays in the file. Only routine retention
-    /// waits until a repack is worthwhile. The deletion is already committed,
-    /// so a repack that fails is reported here and left to the next cleanup.
+    /// After the user deletes history, whose rows `secure_delete` already zeroed:
+    /// repack the database and fold back the WAL, so no older copy of them
+    /// (versions of rewritten rows, pages freed long ago) stays in the file
+    /// either. Only routine retention waits until a repack is worthwhile. The
+    /// deletion is already committed, so a repack that fails, as on a nearly
+    /// full disk, is reported here rather than as a failed deletion.
     pub(crate) fn scrub_after_user_deletion(&self) {
         if let Err(error) = self.compact() {
-            eprintln!("repacking after a deletion failed; it is retried later: {error}");
+            eprintln!("repacking after a deletion failed: {error}");
         }
     }
 

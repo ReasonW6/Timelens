@@ -416,6 +416,22 @@ fn add_icon(hwnd: HWND) {
     }
 }
 
+/// Asks the collector to stop. Only a Windows shutdown or restart is a system
+/// end marker. The request appears whole, so the collector never reads it half
+/// written.
+fn write_stop_request(stop: &std::path::Path, shutdown: bool) -> std::io::Result<()> {
+    let pending = stop.with_extension("pending");
+    std::fs::write(
+        &pending,
+        if shutdown {
+            timelens_ipc::COLLECTOR_STOP_SHUTDOWN
+        } else {
+            timelens_ipc::COLLECTOR_STOP_QUIT
+        },
+    )?;
+    std::fs::rename(&pending, stop)
+}
+
 pub fn activate_existing(stop: bool) -> bool {
     // SAFETY: The class name is a temporary NUL-terminated string; window handles and process ids are passed by value, and a vanished window only makes the calls fail.
     unsafe {
@@ -581,19 +597,7 @@ pub fn install(
                                 s.control_directory()
                                     .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE)
                             };
-                            // Only a Windows shutdown or restart is a system end
-                            // marker. The request appears whole, so the collector
-                            // never reads it half written.
-                            let pending = stop.with_extension("pending");
-                            std::fs::write(
-                                &pending,
-                                if shutdown {
-                                    timelens_ipc::COLLECTOR_STOP_SHUTDOWN
-                                } else {
-                                    timelens_ipc::COLLECTOR_STOP_QUIT
-                                },
-                            )?;
-                            std::fs::rename(&pending, &stop)?;
+                            write_stop_request(&stop, shutdown)?;
                             let start = std::time::Instant::now();
                             loop {
                                 if let Ok(_collector) =
@@ -640,6 +644,26 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_request_says_whether_windows_is_shutting_down() {
+        let directory = tempfile::tempdir().unwrap();
+        let stop = directory
+            .path()
+            .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE);
+        write_stop_request(&stop, false).unwrap();
+        assert_eq!(
+            std::fs::read(&stop).unwrap(),
+            timelens_ipc::COLLECTOR_STOP_QUIT
+        );
+        // A request already waiting is replaced, and no side file stays.
+        write_stop_request(&stop, true).unwrap();
+        assert_eq!(
+            std::fs::read(&stop).unwrap(),
+            timelens_ipc::COLLECTOR_STOP_SHUTDOWN
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn menu_commands_pause_resume_capture_and_quit() {

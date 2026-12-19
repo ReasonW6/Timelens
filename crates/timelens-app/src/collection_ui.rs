@@ -162,31 +162,38 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
 /// A switch shows a rule on when any application merged into the one chosen
 /// has it, as the collector leaves out what any of them is excluded from.
 fn select(w: &AppWindow, d: &mut Data, s: &Storage, index: i32) -> Result<()> {
-    let (id, name) = d.apps.get(index as usize).context(tr!("请选择应用"))?;
+    let (id, name) = d
+        .apps
+        .get(index as usize)
+        .context(tr!("请选择应用"))?
+        .clone();
+    // Everything is read before anything is shown, so a failed read leaves the
+    // page as a whole on the application it showed before.
     let p = s.collection().policy()?;
     let shots = s.snapshots().exclusions()?;
-    let members = s.applications().merged_members(id)?;
+    let members = s.applications().merged_members(&id)?;
+    let windows = s.applications().deletion_impact(&id)?;
     let any = |has: &dyn Fn(&String) -> bool| members.iter().any(has);
-    d.shown = (
+    let shown = (
         any(&|m| p.activity.contains(m)),
         any(&|m| p.input.contains(m)),
         any(&|m| shots.contains(m)),
     );
+    // Reads its own data first, then shows it.
+    show_category(w, d, s, &id)?;
+    d.shown = shown;
     let g = w.global::<CollectionState>();
     g.set_app_index(index);
-    g.set_app_name(name.into());
-    g.set_activity(d.shown.0);
-    g.set_input(d.shown.1);
-    g.set_snapshots(d.shown.2);
-    let windows = s.applications().deletion_impact(id)?;
+    g.set_app_name(name.as_str().into());
+    g.set_activity(shown.0);
+    g.set_input(shown.1);
+    g.set_snapshots(shown.2);
     g.set_impact(trn!(windows, "将删除「{}」的 {} 个窗口实例。", name, windows).into());
-    let identity = id.clone();
-    show_category(w, d, s, &identity)?;
     g.set_delete_confirmed(false);
     g.set_merge_confirmed(false);
     g.set_merge_index(-1);
     g.set_merge_preview("".into());
-    d.selected = Some((identity, index));
+    d.selected = Some((id, index));
     Ok(())
 }
 /// The choice an entry of the category list makes: by folder, none, then the
@@ -247,8 +254,12 @@ fn rule_change(on: bool, shown: bool) -> Option<bool> {
     if on || shown { Some(on) } else { None }
 }
 /// The rules two applications share once merged: each list takes both.
-fn merge_preview(d: &Data, s: &Storage, first: i32, second: i32) -> Result<String> {
-    let (a, a_name) = d.apps.get(first as usize).context(tr!("请选择应用"))?;
+fn merge_preview(d: &Data, s: &Storage, second: i32) -> Result<String> {
+    let (a, a_name) = d
+        .selected
+        .as_ref()
+        .and_then(|(id, _)| d.apps.iter().find(|(app, _)| app == id))
+        .context(tr!("请选择应用"))?;
     let (b, b_name) = d
         .apps
         .get(second as usize)
@@ -352,7 +363,7 @@ pub fn install(
             let preview = if other == first {
                 Ok(tr!("不能和自己合并，请选择另一个应用。").to_owned())
             } else {
-                lock_now(&storage).and_then(|s| merge_preview(&data.borrow(), &s, first, other))
+                lock_now(&storage).and_then(|s| merge_preview(&data.borrow(), &s, other))
             };
             match preview {
                 Ok(preview) => g.set_merge_preview(preview.into()),

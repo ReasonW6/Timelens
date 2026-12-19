@@ -11,7 +11,7 @@ use crate::i18n::tr;
 /// threads use this, and so do a few one-off UI actions; the UI thread's
 /// periodic refresh uses `try_lock_storage` instead.
 pub(crate) fn lock_storage(storage: &Arc<Mutex<Storage>>) -> Result<MutexGuard<'_, Storage>> {
-    storage.lock().map_err(|_| anyhow!("storage lock poisoned"))
+    storage.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
 }
 
 /// Lock storage from the UI thread without waiting. `None` means a long task such
@@ -23,7 +23,7 @@ pub(crate) fn try_lock_storage(
     match storage.try_lock() {
         Ok(guard) => Ok(Some(guard)),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Poisoned(_)) => bail!("storage lock poisoned"),
+        Err(TryLockError::Poisoned(_)) => bail!(tr!("存储锁不可用")),
     }
 }
 

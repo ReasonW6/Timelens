@@ -353,6 +353,9 @@ impl Applications<'_> {
             };
         }
         let now = unix_time_ms();
+        // Deleted rows are zeroed as they go, so nothing of them stays even if
+        // the repack afterwards fails.
+        let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
@@ -385,6 +388,7 @@ impl Applications<'_> {
             }
         }
         tx.commit()?;
+        drop(scrub);
         self.storage.scrub_after_user_deletion();
         Ok(rows)
     }
@@ -403,6 +407,9 @@ impl Applications<'_> {
             return Ok(0);
         }
         let members = self.merged_members(identity)?;
+        // Deleted and cut rows are zeroed as they go, so nothing of them stays
+        // even if the repack afterwards fails.
+        let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
@@ -462,6 +469,7 @@ impl Applications<'_> {
             }
         }
         tx.commit()?;
+        drop(scrub);
         self.storage
             .timeline_cache
             .borrow_mut()
