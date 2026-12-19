@@ -21,7 +21,7 @@ use windows::{
             Dwm::{
                 DWM_CLOAKED_APP, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
             },
-            Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
         },
         Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFullName},
         System::{
@@ -263,7 +263,10 @@ impl WindowObserver {
                 let mut process_id = 0_u32;
                 // SAFETY: `hwnd` may be stale, which the call reports as process 0; `process_id` is a live out value.
                 unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-                excluded_processes.contains(&process_id)
+                // A process-wide match is for a web app's or a player's small
+                // pop-ups; a window as large as its display is more likely a
+                // shell surface of that process than a pop-up of the app.
+                (excluded_processes.contains(&process_id) && !covers_its_display(hwnd, &rect))
                     || (process_id != 0
                         && process_cache
                             .entry(process_id)
@@ -1294,11 +1297,13 @@ pub fn is_system_component(path: &str) -> bool {
 
 /// The desktop and taskbar windows of the shell, which belong to no application.
 fn is_shell_window(hwnd: HWND) -> bool {
-    const SHELL_CLASSES: [&str; 4] = [
+    const SHELL_CLASSES: [&str; 6] = [
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
     ];
     let mut buffer = [0_u16; 64];
     // SAFETY: The buffer is live and its length is passed with it; a stale handle only makes the call return 0.
@@ -1308,6 +1313,28 @@ fn is_shell_window(hwnd: HWND) -> bool {
     };
     let class = String::from_utf16_lossy(&buffer[..length.min(buffer.len())]);
     SHELL_CLASSES.contains(&class.as_str())
+}
+
+/// Whether `rect`, the window's frame, covers the whole display it is on.
+fn covers_its_display(hwnd: HWND, rect: &RECT) -> bool {
+    // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a live MONITORINFO whose size field is set, and the monitor handle came from Windows just above.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    let display = info.rcMonitor;
+    rect.left <= display.left
+        && rect.top <= display.top
+        && rect.right >= display.right
+        && rect.bottom >= display.bottom
 }
 
 /// The window's rectangle as it is drawn, without the invisible resize borders

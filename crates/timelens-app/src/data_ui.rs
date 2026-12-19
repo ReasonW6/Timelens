@@ -277,25 +277,59 @@ enum Update {
 /// the data directory, which usually has the room, unless its parent takes no
 /// new directory (as under Program Files); then the control directory.
 fn stage_parent(storage: &Storage) -> PathBuf {
-    storage
+    let parent = storage
         .data_directory()
         .parent()
         .filter(|parent| crate::recovery::accepts_new_directory(parent))
         .map_or_else(
             || storage.control_directory().to_path_buf(),
             Path::to_path_buf,
-        )
+        );
+    remember_stage_parent(storage.control_directory(), &parent);
+    parent
+}
+
+/// The control directory's list of other directories a restore unpacked into,
+/// so a restore cut short there is cleaned up too.
+const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
+
+/// Notes that a restore unpacks into `parent`, before it starts.
+pub fn remember_stage_parent(control: &Path, parent: &Path) {
+    if parent == control {
+        return;
+    }
+    let list = control.join(STAGE_PARENTS_FILE);
+    let mut parents = fs::read_to_string(&list).unwrap_or_default();
+    let line = parent.display().to_string();
+    if !parents.lines().any(|known| known == line) {
+        parents.push_str(&line);
+        parents.push('\n');
+        let _ = fs::create_dir_all(control).and_then(|()| fs::write(&list, parents));
+    }
 }
 
 /// What a restore cut short by the process ending left unpacked: a whole
-/// dataset with its key. Nothing restores at startup, so every one is stale.
+/// dataset with its key. Nothing restores at startup, so every one is stale,
+/// in the control directory, beside the data directory, or wherever a restore
+/// noted it unpacked.
 pub fn remove_stale_restore_stages(storage: &Storage) {
+    let list = storage.control_directory().join(STAGE_PARENTS_FILE);
+    let noted = fs::read_to_string(&list).unwrap_or_default();
     let parents = [
-        Some(storage.control_directory()),
-        storage.data_directory().parent(),
-    ];
-    for parent in parents.into_iter().flatten() {
-        let Ok(entries) = fs::read_dir(parent) else {
+        Some(storage.control_directory().to_path_buf()),
+        storage.data_directory().parent().map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        noted
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from),
+    );
+    let _ = fs::remove_file(&list);
+    for parent in parents {
+        let Ok(entries) = fs::read_dir(&parent) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -621,4 +655,24 @@ pub fn install(
 /// Wakes the UI thread to apply what a worker sent.
 fn updates_ready(window: &slint::Weak<AppWindow>) {
     let _ = window.upgrade_in_event_loop(|w| w.global::<DataState>().invoke_updates_ready());
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    #[test]
+    fn stage_parents_are_noted_once_and_the_control_directory_never() {
+        let control = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        remember_stage_parent(control.path(), control.path());
+        assert!(!control.path().join(STAGE_PARENTS_FILE).exists());
+        remember_stage_parent(control.path(), elsewhere.path());
+        remember_stage_parent(control.path(), elsewhere.path());
+        let noted = fs::read_to_string(control.path().join(STAGE_PARENTS_FILE)).unwrap();
+        assert_eq!(
+            noted.lines().collect::<Vec<_>>(),
+            [elsewhere.path().display().to_string()]
+        );
+    }
 }

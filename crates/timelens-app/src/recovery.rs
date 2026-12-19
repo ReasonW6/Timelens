@@ -67,13 +67,19 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
     );
     let initial = control.join(&name).display().to_string();
     window.set_destination(initial.as_str().into());
+    // Once any action starts, the location it used stays the one shown.
+    let acted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(parent) = source.parent().map(Path::to_path_buf) {
         let weak = window.as_weak();
+        let acted = Arc::clone(&acted);
         std::thread::spawn(move || {
             if accepts_new_directory(&parent) {
                 let beside = parent.join(&name).display().to_string();
                 let _ = weak.upgrade_in_event_loop(move |window| {
-                    if window.get_destination() == initial.as_str() {
+                    if !acted.load(std::sync::atomic::Ordering::Acquire)
+                        && !window.get_busy()
+                        && window.get_destination() == initial.as_str()
+                    {
                         window.set_destination(beside.into());
                     }
                 });
@@ -89,6 +95,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
     let weak = window.as_weak();
     window.on_action(move|action|{
         let Some(w)=weak.upgrade()else{return;};if w.get_busy(){return;}
+        acted.store(true,std::sync::atomic::Ordering::Release);
         let source=PathBuf::from(w.get_source().as_str());
         let destination=PathBuf::from(w.get_destination().as_str());
         let archive=PathBuf::from(w.get_archive().as_str());
@@ -119,6 +126,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 let parent=destination.parent().context(tr!("新目录无效"))?;std::fs::create_dir_all(parent)?;
                 match action {
                     1=>{
+                        crate::data_ui::remember_stage_parent(&control,parent);
                         let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
                         let mut storage=Storage::open(&destination)?;
                         storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
