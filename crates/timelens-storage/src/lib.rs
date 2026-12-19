@@ -591,9 +591,14 @@ const COMPACT_MIN_FREE_BYTES: u64 = 8 * 1024 * 1024;
 /// Free space that makes a repack worthwhile once it is a quarter of the file.
 const COMPACT_MIN_SHARE_BYTES: u64 = 1024 * 1024;
 
-/// Record a retention cleanup. A cleanup that meets or overlaps the latest one of
-/// the same kind extends it, so cleanups as the cutoff moves on each run keep one
-/// record rather than one per run. Returns the record's id.
+/// How far apart two retention cleanups of one kind may lie and still be one
+/// record. Everything before a cleanup's cutoff is gone, so the stretch between
+/// one cleanup's cutoff and the next cleanup's first removed row held nothing.
+const CLEANUP_MERGE_GAP_MS: i64 = 86_400_000;
+
+/// Record a retention cleanup. A cleanup that follows the latest one of the same
+/// kind within a day extends it, so cleanups as the cutoff moves on each run keep
+/// one record rather than one per run. Returns the record's id.
 fn record_cleanup(
     transaction: &Transaction<'_>,
     data_class: &str,
@@ -606,9 +611,15 @@ fn record_cleanup(
         .query_row(
             "SELECT availability_id FROM data_availability
              WHERE data_class = ?1 AND status = 'cleaned' AND reason = ?4
-               AND ended_utc_ms >= ?2 AND started_utc_ms <= ?3
+               AND ended_utc_ms >= ?2 - ?5 AND started_utc_ms <= ?3
              ORDER BY ended_utc_ms DESC, availability_id DESC LIMIT 1",
-            params![data_class, started_utc_ms, ended_utc_ms, reason],
+            params![
+                data_class,
+                started_utc_ms,
+                ended_utc_ms,
+                reason,
+                CLEANUP_MERGE_GAP_MS
+            ],
             |row| row.get::<_, i64>(0),
         )
         .optional()?;

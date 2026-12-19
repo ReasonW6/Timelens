@@ -311,6 +311,10 @@ impl Applications<'_> {
     /// [`Self::delete_activity_between`]: the open rows carry on from now, and the
     /// application itself stays, since the collector still reports it.
     pub fn delete_history(&self, identity: &str) -> Result<u64> {
+        self.storage
+            .timeline_cache
+            .borrow_mut()
+            .clear(self.storage.connection.total_changes());
         let members = self.merged_members(identity)?;
         let mut open = false;
         let mut earliest: Option<i64> = None;
@@ -321,14 +325,16 @@ impl Applications<'_> {
                         WHERE application_identity=?1 AND closed_utc_ms IS NULL)
                     OR EXISTS(SELECT 1 FROM tray_background_intervals
                         WHERE application_identity=?1 AND ended_utc_ms IS NULL),
-                    MIN(
-                        (SELECT MIN(opened_utc_ms) FROM window_instances
-                            WHERE application_identity=?1),
-                        (SELECT MIN(started_utc_ms) FROM tray_background_intervals
-                            WHERE application_identity=?1),
-                        (SELECT MIN(minute_started_utc_ms) FROM input_minute_buckets
-                            WHERE focused_application_identity=?1)
-                    )",
+                    (SELECT MIN(value) FROM (
+                        SELECT MIN(opened_utc_ms) AS value FROM window_instances
+                            WHERE application_identity=?1
+                        UNION ALL
+                        SELECT MIN(started_utc_ms) FROM tray_background_intervals
+                            WHERE application_identity=?1
+                        UNION ALL
+                        SELECT MIN(minute_started_utc_ms) FROM input_minute_buckets
+                            WHERE focused_application_identity=?1
+                    ))",
                 [member],
                 |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<i64>>(1)?)),
             )?;
@@ -343,10 +349,6 @@ impl Applications<'_> {
                 None => Ok(0),
             };
         }
-        self.storage
-            .timeline_cache
-            .borrow_mut()
-            .clear(self.storage.connection.total_changes());
         let now = unix_time_ms();
         // Deleted rows are overwritten in place rather than repacked away.
         let scrub = snapshot_container::SnapshotWrite::new(&self.storage.connection)?;
