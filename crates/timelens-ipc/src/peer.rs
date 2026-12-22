@@ -14,6 +14,7 @@ use std::{
 };
 
 use windows_sys::Win32::{
+    Globalization::{CSTR_EQUAL, CompareStringOrdinal},
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_ELEVATION,
         TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevation,
@@ -49,13 +50,19 @@ pub fn trust_peer_directory(directory: &Path) -> Result<()> {
     })
 }
 
+/// Whether this process has the ordinary half of an administrator's token pair,
+/// so that a task with the highest privileges would run elevated instead.
+pub fn has_elevated_counterpart() -> Result<bool> {
+    Ok(OwnIdentity::current()?.has_elevated_counterpart)
+}
+
 /// Accept only an elevated peer, because its task runs with the highest
 /// privileges. That elevates it only for a user who has an elevated token at all:
 /// for a standard user the same task runs unelevated, so nothing more is asked of
 /// the peer then. Returns whether the requirement applies. Set at startup, before
 /// any handshake.
 pub fn require_elevated_peer() -> Result<bool> {
-    let applies = OwnIdentity::current()?.has_elevated_counterpart;
+    let applies = has_elevated_counterpart()?;
     ELEVATED_PEER_ONLY.store(applies, Ordering::Relaxed);
     Ok(applies)
 }
@@ -370,9 +377,11 @@ fn parent_of(image: &Path) -> Result<&Path> {
         .ok_or_else(|| IpcError::PeerAuthentication("an executable has no directory".to_owned()))
 }
 
+/// Compares as the file system does, which ignores case beyond ASCII too.
 fn paths_equal_case_insensitive(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
+    let (left, right) = (wide(left), wide(right));
+    // SAFETY: Both strings are NUL-terminated and outlive the call; a length of -1 reads up to the terminator.
+    unsafe { CompareStringOrdinal(left.as_ptr(), -1, right.as_ptr(), -1, 1) == CSTR_EQUAL }
 }
 
 #[cfg(test)]
@@ -425,6 +434,19 @@ mod tests {
             ..collector()
         };
         assert!(authorize(&peer, &own(), &rules()).is_ok());
+    }
+
+    #[test]
+    fn paths_ignore_case_as_the_file_system_does() {
+        let equal = |left: &str, right: &str| {
+            paths_equal_case_insensitive(Path::new(left), Path::new(right))
+        };
+        assert!(equal(r"D:\Программы\Élan", r"d:\ПРОГРАММЫ\éLAN"));
+        assert!(equal(r"D:\应用\Timelens", r"D:\应用\timelens"));
+        // Folders the file system tells apart: ß and ss, K and the Kelvin sign.
+        assert!(!equal(r"D:\Maß", r"D:\Mass"));
+        assert!(!equal(r"D:\K", "D:\\\u{212a}"));
+        assert!(!equal(r"D:\Apps", r"D:\Apps2"));
     }
 
     #[test]
@@ -502,15 +524,13 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_is_gone_is_refused() {
-        let mut child = std::process::Command::new("cmd.exe")
-            .args(["/c", "exit"])
-            .spawn()
-            .unwrap();
-        let id = child.id();
-        child.wait().unwrap();
-        drop(child);
-        assert!(Peer::verify(id, &["cmd.exe"]).is_err());
+    fn a_process_that_does_not_exist_is_an_error() {
+        // Windows gives out process ids from the bottom, so none is this large. A
+        // process that just ended may stay open elsewhere and still be found.
+        assert!(matches!(
+            Peer::verify(u32::MAX - 3, &["Timelens.Collector.exe"]),
+            Err(IpcError::Io(_))
+        ));
     }
 
     #[test]

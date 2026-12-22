@@ -8,7 +8,7 @@ mod protocol;
 mod system_component;
 mod windows;
 
-pub use peer::{require_elevated_peer, trust_peer_directory};
+pub use peer::{has_elevated_counterpart, require_elevated_peer, trust_peer_directory};
 pub use protocol::{
     Ack, ClientHello, CollectorEvent, Envelope, EventBatch, HandshakeComplete, Heartbeat,
     IdentitySource, InputMinute, LiveInput, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,

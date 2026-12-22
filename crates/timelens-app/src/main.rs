@@ -149,7 +149,9 @@ fn run() -> Result<()> {
             SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
         let data = options.data_directory()?;
         let control = options.control_directory()?;
-        data_ui::remove_stale_restore_stages(&control, &data);
+        // One left behind would be a whole dataset with its key.
+        data_ui::remove_stale_restore_stages(&control, &data)
+            .context("an interrupted restore could not be cleaned up")?;
         Storage::delete_owned_dataset(&data)?;
         if data != control {
             Storage::delete_owned_dataset(&control)?;
@@ -212,7 +214,9 @@ fn run() -> Result<()> {
     )?;
     storage.set_control_directory(&control_directory)?;
     let data_directory = storage.data_directory().to_path_buf();
-    data_ui::remove_stale_restore_stages(&control_directory, &data_directory);
+    if let Err(error) = data_ui::remove_stale_restore_stages(&control_directory, &data_directory) {
+        eprintln!("an interrupted restore could not be cleaned up yet: {error}");
+    }
     let retention = storage
         .maintenance()
         .apply_retention(unix_time_ms())
@@ -242,7 +246,11 @@ fn run() -> Result<()> {
                 }
             }
             Ok(None) => {}
-            Err(error) => eprintln!("collector task {task} could not be read: {error}"),
+            // Nothing says that its collector may be unelevated.
+            Err(error) => {
+                eprintln!("collector task {task} could not be read: {error}");
+                require_elevated_peer()?;
+            }
         }
     }
     let pipe_name = match options.pipe_name {

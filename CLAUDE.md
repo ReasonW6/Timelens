@@ -31,6 +31,7 @@ cargo test --workspace --release -- --test-threads=2
 本地运行与调试：
 
 - 核心是单实例的，运行前先关闭已安装的 Timelens；用 `--data-dir <目录>`（或 `TIMELENS_DATA_DIR`）指向隔离数据。
+- 管理员账户下，采集器以普通权限、又不带 `--data-dir` / `--pipe-name`（或 `TIMELENS_DATA_DIR`）启动会直接退出：正式数据只收经登录任务提权的采集器。
 - 采集器自检：`cargo run -p timelens-collector -- --observe-windows-once`、`-- --observe-window-events-seconds 10`。
 - 调试构建可设 `TIMELENS_QA_CAPTURE=<目录>` 依次截取主要页面后自动退出；`TIMELENS_QA_VIEWPORT=WxH` 固定窗口尺寸（无头模式默认 1440×900，缩放 1.0）。
 - 再加 `TIMELENS_QA_HEADLESS=1` 则在内存中用软件渲染器出图：不弹窗口、不建托盘、使用独立管道，也不占用单实例锁，所以已安装的 Timelens 可以照常运行和采集。此模式必须配合独立的 `--data-dir`（拒绝已安装实例的数据集），可先用 `design_fixture` 示例生成合成数据：

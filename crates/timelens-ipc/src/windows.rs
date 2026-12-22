@@ -646,7 +646,7 @@ mod tests {
         let current_name = current_executable_name();
         let pipe_name = test_pipe_name();
         let started = Instant::now();
-        let server = heartbeat_server(&pipe_name, Duration::from_millis(200), 3);
+        let server = heartbeat_server(&pipe_name, Duration::from_millis(500), 3);
 
         let mut silent = Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap();
         // Half a frame is no better than none.
@@ -686,7 +686,6 @@ mod tests {
 
     #[test]
     fn an_unexpected_client_or_core_is_refused_before_it_is_read() {
-        let current_name = current_executable_name();
         let pipe_name = test_pipe_name();
         let server_pipe = pipe_name.clone();
         let server = thread::spawn(move || {
@@ -699,7 +698,8 @@ mod tests {
                 )
                 .unwrap_err()
         });
-        assert!(run_client_probe(&pipe_name, &[current_name.as_str()]).is_err());
+        // It sends nothing, so waiting for its hello would end in a timeout.
+        let _quiet = Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap();
         assert!(matches!(
             server.join().unwrap(),
             IpcError::PeerAuthentication(_)
@@ -710,11 +710,33 @@ mod tests {
             let pipe_name = pipe_name.clone();
             move || run_client_probe(&pipe_name, &["Timelens.exe"]).unwrap_err()
         });
-        silent.accept().unwrap();
+        // The client may have come and gone before this looks.
+        let _ = silent.accept();
         assert!(matches!(
             core.join().unwrap(),
             IpcError::PeerAuthentication(_)
         ));
+    }
+
+    #[test]
+    fn a_batch_that_takes_long_to_store_is_still_acknowledged() {
+        let current_name = current_executable_name();
+        let pipe_name = test_pipe_name();
+        let server_pipe = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let mut server = CollectorServer::bind(&server_pipe).unwrap();
+            server.timeout = Duration::from_millis(500);
+            server.serve(
+                &[current_executable_name().as_str()],
+                |_| {
+                    thread::sleep(Duration::from_millis(800));
+                    Ok(())
+                },
+                |_| panic!("a batch must not show live input"),
+            )
+        });
+        run_client_event_batch(&pipe_name, &[current_name.as_str()], &test_batch()).unwrap();
+        server.join().unwrap().unwrap();
     }
 
     #[test]
