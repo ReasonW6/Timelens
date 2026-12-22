@@ -715,7 +715,9 @@ mod tests {
 
     /// Record a focused window of `identity` open from `from` to `to`.
     fn window(s: &Storage, sequence: u64, id: u64, identity: &str, from: i64, to: i64) {
-        use timelens_ipc::{WindowTransition, WindowTransitionKind};
+        use timelens_ipc::{
+            IdentitySource, WindowObservation, WindowTransition, WindowTransitionKind,
+        };
         let path = identity.strip_prefix("path:").unwrap().to_owned();
         let event = |time: i64, kind: WindowTransitionKind| CollectorEvent {
             observed_at_utc_ms: time,

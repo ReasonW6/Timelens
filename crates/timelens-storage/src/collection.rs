@@ -594,7 +594,9 @@ impl Timeline<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use timelens_ipc::{WindowTransition, WindowTransitionKind};
+    use timelens_ipc::{
+        IdentitySource, InputMinute, WindowObservation, WindowTransition, WindowTransitionKind,
+    };
     #[test]
     fn anonymous_input_is_only_daily_and_idempotent() {
         let (_dir, s) = fixtures::storage();

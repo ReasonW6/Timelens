@@ -378,7 +378,7 @@ impl Timeline<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use timelens_ipc::{IdentitySource, WindowObservation, WindowTransition};
+    use timelens_ipc::{IdentitySource, WindowObservation, WindowTransition, WindowTransitionKind};
     const BASE: i64 = 1_700_000_000_000;
 
     #[test]

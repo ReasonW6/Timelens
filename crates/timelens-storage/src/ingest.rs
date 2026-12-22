@@ -1,5 +1,18 @@
 //! Accepting collector event batches into the activity tables.
-use super::*;
+use prost::Message;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use timelens_ipc::{
+    CollectorEvent, EventBatch, IdentitySource, InputMinute, MonitoringGap, MonitoringGapReason,
+    TrayTransition, TrayTransitionKind, WindowObservation, WindowTransitionKind, collector_event,
+};
+
+use super::{Ingest, Result, StorageError, collection, unix_time_ms};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowBatchOutcome {
+    Stored,
+    Duplicate,
+}
 
 impl Ingest<'_> {
     pub fn event_batch(&self, batch: &EventBatch) -> Result<WindowBatchOutcome> {
@@ -144,5 +157,1513 @@ impl Ingest<'_> {
             prior_run.is_none(),
         );
         Ok(WindowBatchOutcome::Stored)
+    }
+}
+
+fn validate_event_order(events: &[CollectorEvent]) -> Result<()> {
+    for event in events {
+        if event.observed_at_utc_ms <= 0 || event.monotonic_ms > i64::MAX as u64 {
+            return Err(StorageError::InvalidBatch(
+                "event timestamp is outside the supported range".to_owned(),
+            ));
+        }
+    }
+    if events.windows(2).any(|pair| {
+        pair[1].observed_at_utc_ms < pair[0].observed_at_utc_ms
+            || pair[1].monotonic_ms < pair[0].monotonic_ms
+    }) {
+        return Err(StorageError::InvalidBatch(
+            "event timestamps are not monotonic within the batch".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn close_stale_runs(
+    transaction: &Transaction<'_>,
+    resumed_at_utc_ms: i64,
+    record_restart_gap: bool,
+) -> Result<()> {
+    // The gap starts where the latest run stopped. After a clock rollback an older
+    // run can hold a later timestamp, which would hide a gap behind it.
+    let last_reliable = transaction
+        .query_row(
+            "SELECT last_observed_utc_ms FROM collector_runs ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let Some(last_reliable) = last_reliable else {
+        return Ok(());
+    };
+
+    // Open activity ends at its run's last event. A new run that begins earlier than
+    // that means the clock went back; ending the old activity where the new run
+    // begins keeps the repeated span from being counted twice.
+    transaction.execute(
+        "UPDATE window_state_intervals AS states SET
+            ended_utc_ms = MAX(states.started_utc_ms, MIN(?1, (
+                SELECT runs.last_observed_utc_ms
+                FROM window_instances AS instances
+                JOIN collector_runs AS runs ON runs.run_id = instances.run_id
+                WHERE instances.instance_id = states.window_instance_id
+            ))),
+            ended_monotonic_ms = MAX(states.started_monotonic_ms, (
+                SELECT runs.last_monotonic_ms - MAX(0, runs.last_observed_utc_ms - ?1)
+                FROM window_instances AS instances
+                JOIN collector_runs AS runs ON runs.run_id = instances.run_id
+                WHERE instances.instance_id = states.window_instance_id
+            ))
+         WHERE ended_utc_ms IS NULL",
+        params![resumed_at_utc_ms],
+    )?;
+    transaction.execute(
+        "UPDATE window_instances SET
+            closed_utc_ms = MAX(opened_utc_ms, MIN(?1, (
+                SELECT last_observed_utc_ms FROM collector_runs
+                WHERE collector_runs.run_id = window_instances.run_id
+            ))),
+            closed_monotonic_ms = MAX(opened_monotonic_ms, (
+                SELECT last_monotonic_ms - MAX(0, last_observed_utc_ms - ?1)
+                FROM collector_runs
+                WHERE collector_runs.run_id = window_instances.run_id
+            ))
+         WHERE closed_utc_ms IS NULL",
+        params![resumed_at_utc_ms],
+    )?;
+    transaction.execute(
+        "UPDATE tray_background_intervals AS tray SET
+            ended_utc_ms = MAX(tray.started_utc_ms, MIN(?1, (
+                SELECT last_observed_utc_ms FROM collector_runs
+                WHERE collector_runs.run_id = tray.start_run_id
+            ))),
+            ended_monotonic_ms = MAX(tray.started_monotonic_ms, (
+                SELECT last_monotonic_ms - MAX(0, last_observed_utc_ms - ?1)
+                FROM collector_runs
+                WHERE collector_runs.run_id = tray.start_run_id
+            ))
+         WHERE ended_utc_ms IS NULL",
+        params![resumed_at_utc_ms],
+    )?;
+    if record_restart_gap && resumed_at_utc_ms > last_reliable {
+        transaction.execute(
+            "INSERT INTO data_availability (
+                data_class, status, started_utc_ms, ended_utc_ms, reason
+             ) VALUES ('activity', 'monitoring_gap', ?1, ?2, 'collector_restart')",
+            params![last_reliable, resumed_at_utc_ms],
+        )?;
+    }
+    Ok(())
+}
+
+fn ingest_collector_event(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+) -> Result<()> {
+    let transition = match event.body.as_ref() {
+        Some(collector_event::Body::SystemInterval(interval)) => {
+            return collection::ingest_system_interval(transaction, event, interval);
+        }
+        Some(collector_event::Body::WindowTransition(transition)) => transition,
+        Some(collector_event::Body::MonitoringGap(gap)) => {
+            return ingest_monitoring_gap(transaction, event, gap);
+        }
+        Some(collector_event::Body::InputMinute(minute)) => {
+            return ingest_input_minute(transaction, event, minute);
+        }
+        Some(collector_event::Body::TrayTransition(transition)) => {
+            return ingest_tray_transition(transaction, run_id, sequence, event, transition);
+        }
+        None => {
+            return Err(StorageError::InvalidBatch(
+                "collector event body is missing".to_owned(),
+            ));
+        }
+    };
+    let kind = WindowTransitionKind::try_from(transition.kind)
+        .map_err(|_| StorageError::InvalidBatch("window transition kind is invalid".to_owned()))?;
+    if kind == WindowTransitionKind::Unspecified {
+        return Err(StorageError::InvalidBatch(
+            "window transition kind is unspecified".to_owned(),
+        ));
+    }
+    let window = transition.window.as_ref().ok_or_else(|| {
+        StorageError::InvalidBatch("window transition facts are missing".to_owned())
+    })?;
+    upsert_application(transaction, run_id, sequence, event, window)?;
+
+    match kind {
+        WindowTransitionKind::Opened => {
+            open_window_instance(transaction, run_id, sequence, event, window)
+        }
+        WindowTransitionKind::Updated => {
+            update_window_instance(transaction, run_id, sequence, event, window)
+        }
+        WindowTransitionKind::Closed => {
+            close_window_instance(transaction, run_id, sequence, event, window)
+        }
+        WindowTransitionKind::Unspecified => unreachable!("checked above"),
+    }
+}
+
+fn ingest_tray_transition(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+    transition: &TrayTransition,
+) -> Result<()> {
+    let kind = TrayTransitionKind::try_from(transition.kind)
+        .map_err(|_| StorageError::InvalidBatch("tray transition kind is invalid".to_owned()))?;
+    if kind == TrayTransitionKind::Unspecified
+        || transition.process_id == 0
+        || transition.process_started_at_100ns == 0
+    {
+        return Err(StorageError::InvalidBatch(
+            "tray transition facts are invalid".to_owned(),
+        ));
+    }
+    let application_exists = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)",
+        params![&transition.application_identity],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !application_exists {
+        let identity_source = if transition.application_identity.starts_with("aumid:") {
+            IdentitySource::ProcessAppUserModelId
+        } else if transition.application_identity.starts_with("package:") {
+            IdentitySource::Package
+        } else if transition.application_identity.starts_with("path:") {
+            IdentitySource::ExecutablePath
+        } else {
+            return Err(StorageError::InvalidBatch(
+                "tray transition refers to an unknown application identity type".to_owned(),
+            ));
+        };
+        transaction.execute(
+            "INSERT INTO applications (
+                identity, identity_source, first_observed_utc_ms, last_observed_utc_ms
+             ) VALUES (?1, ?2, ?3, ?3)",
+            params![
+                &transition.application_identity,
+                identity_source as i32,
+                event.observed_at_utc_ms
+            ],
+        )?;
+    }
+    let open_interval = transaction
+        .query_row(
+            "SELECT interval_id FROM tray_background_intervals
+             WHERE application_identity = ?1 AND process_id = ?2
+               AND process_started_at_100ns = ?3 AND ended_utc_ms IS NULL",
+            params![
+                &transition.application_identity,
+                i64::from(transition.process_id),
+                to_i64(transition.process_started_at_100ns, "process start time")?
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    match (kind, open_interval) {
+        (TrayTransitionKind::Started, None) => {
+            let (started, monotonic) =
+                start_after_deletions(transaction, &transition.application_identity, event)?;
+            transaction.execute(
+                "INSERT INTO tray_background_intervals (
+                    application_identity, process_id, process_started_at_100ns,
+                    started_utc_ms, started_monotonic_ms, start_run_id, start_sequence
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &transition.application_identity,
+                    i64::from(transition.process_id),
+                    to_i64(transition.process_started_at_100ns, "process start time")?,
+                    started,
+                    monotonic,
+                    run_id,
+                    to_i64(sequence, "sequence")?
+                ],
+            )?;
+        }
+        (TrayTransitionKind::Ended, Some(interval_id)) => {
+            // Ending before it starts, it lies wholly in deleted history.
+            if transaction.execute(
+                "DELETE FROM tray_background_intervals
+                 WHERE interval_id = ?1 AND started_utc_ms > ?2",
+                params![interval_id, event.observed_at_utc_ms],
+            )? == 1
+            {
+                return Ok(());
+            }
+            transaction.execute(
+                "UPDATE tray_background_intervals SET
+                    ended_utc_ms = ?2, ended_monotonic_ms = ?3,
+                    end_run_id = ?4, end_sequence = ?5
+                 WHERE interval_id = ?1",
+                params![
+                    interval_id,
+                    event.observed_at_utc_ms,
+                    to_i64(event.monotonic_ms, "monotonic timestamp")?,
+                    run_id,
+                    to_i64(sequence, "sequence")?
+                ],
+            )?;
+        }
+        (TrayTransitionKind::Started, Some(_)) => {
+            return Err(StorageError::InvalidBatch(
+                "tray background started while already open".to_owned(),
+            ));
+        }
+        (TrayTransitionKind::Ended, None) => {
+            return Err(StorageError::InvalidBatch(
+                "tray background ended without an open interval".to_owned(),
+            ));
+        }
+        (TrayTransitionKind::Unspecified, _) => unreachable!("checked above"),
+    }
+    Ok(())
+}
+
+fn ingest_monitoring_gap(
+    transaction: &Transaction<'_>,
+    event: &CollectorEvent,
+    gap: &MonitoringGap,
+) -> Result<()> {
+    if gap.started_at_utc_ms <= 0 || gap.started_at_utc_ms > event.observed_at_utc_ms {
+        return Err(StorageError::InvalidBatch(
+            "monitoring gap range is invalid".to_owned(),
+        ));
+    }
+    let (reason, data_classes): (&str, &[&str]) = match MonitoringGapReason::try_from(gap.reason)
+        .map_err(|_| StorageError::InvalidBatch("monitoring gap reason is invalid".to_owned()))?
+    {
+        MonitoringGapReason::BufferOverflow => ("buffer_overflow", &["activity", "input"]),
+        MonitoringGapReason::InputOverflow => ("input_overflow", &["input"]),
+        MonitoringGapReason::Unspecified => {
+            return Err(StorageError::InvalidBatch(
+                "monitoring gap reason is unspecified".to_owned(),
+            ));
+        }
+    };
+    for data_class in data_classes {
+        transaction.execute(
+            "INSERT INTO data_availability (
+                data_class, status, started_utc_ms, ended_utc_ms, reason
+             ) VALUES (?1, 'monitoring_gap', ?2, ?3, ?4)",
+            params![
+                data_class,
+                gap.started_at_utc_ms,
+                event.observed_at_utc_ms,
+                reason
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn ingest_input_minute(
+    transaction: &Transaction<'_>,
+    event: &CollectorEvent,
+    minute: &InputMinute,
+) -> Result<()> {
+    validate_input_minute(event, minute)?;
+    // A minute the user has deleted of its application since stays deleted;
+    // the daily counts never lose it, as they do not on deletion either. So does
+    // a minute of an application whose whole history the user just deleted,
+    // which took the application with it: it must not reject the collector's
+    // run. An application missing for any other reason still rejects the batch.
+    let deleted = match &minute.focused_application_identity {
+        Some(identity) => transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_application_stretches
+             WHERE application_identity = ?1 AND started_utc_ms <= ?2
+               AND ended_utc_ms >= ?2 + 60000)
+             OR (NOT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)
+                 AND EXISTS(SELECT 1 FROM deleted_application_stretches
+                     WHERE application_identity = ?1))",
+            params![identity, minute.minute_started_at_utc_ms],
+            |row| row.get::<_, bool>(0),
+        )?,
+        None => false,
+    };
+    if !minute.anonymous_only {
+        if !deleted {
+            let existing_bucket = transaction
+                .query_row(
+                    "SELECT bucket_id FROM input_minute_buckets
+                 WHERE minute_started_utc_ms = ?1
+                   AND timezone_offset_minutes = ?2
+                   AND focused_application_identity IS ?3",
+                    params![
+                        minute.minute_started_at_utc_ms,
+                        minute.timezone_offset_minutes,
+                        &minute.focused_application_identity
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if let Some(bucket_id) = existing_bucket {
+                transaction.execute(
+                    "UPDATE input_minute_buckets SET
+                    keyboard_count = keyboard_count + ?2,
+                    left_click_count = left_click_count + ?3,
+                    middle_click_count = middle_click_count + ?4,
+                    right_click_count = right_click_count + ?5
+                 WHERE bucket_id = ?1",
+                    params![
+                        bucket_id,
+                        i64::from(minute.keyboard_count),
+                        i64::from(minute.left_click_count),
+                        i64::from(minute.middle_click_count),
+                        i64::from(minute.right_click_count)
+                    ],
+                )?;
+            } else {
+                transaction.execute(
+                    "INSERT INTO input_minute_buckets (
+                    minute_started_utc_ms, timezone_offset_minutes, local_date,
+                    focused_application_identity, keyboard_count, left_click_count,
+                    middle_click_count, right_click_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        minute.minute_started_at_utc_ms,
+                        minute.timezone_offset_minutes,
+                        &minute.local_date,
+                        &minute.focused_application_identity,
+                        i64::from(minute.keyboard_count),
+                        i64::from(minute.left_click_count),
+                        i64::from(minute.middle_click_count),
+                        i64::from(minute.right_click_count)
+                    ],
+                )?;
+            }
+        }
+
+        for key in &minute.key_counts {
+            transaction.execute(
+                "INSERT INTO daily_physical_key_frequency (
+                local_date, timezone_offset_minutes, scan_code,
+                keyboard_layout, key_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (
+                local_date, timezone_offset_minutes, scan_code, keyboard_layout
+             ) DO UPDATE SET key_count = key_count + excluded.key_count",
+                params![
+                    &minute.local_date,
+                    minute.timezone_offset_minutes,
+                    i64::from(key.scan_code),
+                    to_i64(key.keyboard_layout, "keyboard layout")?,
+                    i64::from(key.count)
+                ],
+            )?;
+        }
+    }
+    transaction.execute(
+        "INSERT INTO anonymous_daily_input_ledger (
+            local_date, timezone_offset_minutes, keyboard_count,
+            left_click_count, middle_click_count, right_click_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (local_date, timezone_offset_minutes) DO UPDATE SET
+            keyboard_count = keyboard_count + excluded.keyboard_count,
+            left_click_count = left_click_count + excluded.left_click_count,
+            middle_click_count = middle_click_count + excluded.middle_click_count,
+            right_click_count = right_click_count + excluded.right_click_count",
+        params![
+            &minute.local_date,
+            minute.timezone_offset_minutes,
+            i64::from(minute.keyboard_count),
+            i64::from(minute.left_click_count),
+            i64::from(minute.middle_click_count),
+            i64::from(minute.right_click_count)
+        ],
+    )?;
+    Ok(())
+}
+
+fn validate_input_minute(event: &CollectorEvent, minute: &InputMinute) -> Result<()> {
+    if minute.anonymous_only
+        && (minute.focused_application_identity.is_some() || !minute.key_counts.is_empty())
+    {
+        return Err(StorageError::InvalidBatch(
+            "anonymous input contains detail".into(),
+        ));
+    }
+    let date = minute.local_date.as_bytes();
+    let valid_date = date.len() == 10
+        && date[4] == b'-'
+        && date[7] == b'-'
+        && date
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
+    if (!minute.anonymous_only && minute.minute_started_at_utc_ms <= 0)
+        || minute.minute_started_at_utc_ms % 60_000 != 0
+        || minute.minute_started_at_utc_ms >= event.observed_at_utc_ms
+        || !(-1_440..=1_440).contains(&minute.timezone_offset_minutes)
+        || !valid_date
+    {
+        return Err(StorageError::InvalidBatch(
+            "input minute boundaries are invalid".to_owned(),
+        ));
+    }
+    let mut keys = std::collections::HashSet::with_capacity(minute.key_counts.len());
+    let mut keyboard_total = 0_u64;
+    for key in &minute.key_counts {
+        if key.scan_code > 0x1ff
+            || key.count == 0
+            || !keys.insert((key.scan_code, key.keyboard_layout))
+        {
+            return Err(StorageError::InvalidBatch(
+                "input minute key counts are invalid".to_owned(),
+            ));
+        }
+        keyboard_total = keyboard_total
+            .checked_add(u64::from(key.count))
+            .ok_or_else(|| StorageError::InvalidBatch("input count overflow".to_owned()))?;
+    }
+    if (!minute.anonymous_only && keyboard_total != u64::from(minute.keyboard_count))
+        || minute
+            .keyboard_count
+            .saturating_add(minute.left_click_count)
+            .saturating_add(minute.middle_click_count)
+            .saturating_add(minute.right_click_count)
+            == 0
+    {
+        return Err(StorageError::InvalidBatch(
+            "input minute totals are inconsistent".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn upsert_application(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+    window: &WindowObservation,
+) -> Result<()> {
+    let identity_source = IdentitySource::try_from(window.identity_source).map_err(|_| {
+        StorageError::InvalidBatch("application identity source is invalid".to_owned())
+    })?;
+    if identity_source == IdentitySource::Unspecified {
+        return Err(StorageError::InvalidBatch(
+            "application identity source is unspecified".to_owned(),
+        ));
+    }
+    transaction.execute(
+        "INSERT INTO applications (
+            identity, identity_source, first_observed_utc_ms, last_observed_utc_ms
+         ) VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(identity) DO UPDATE SET
+            identity_source = MAX(identity_source, excluded.identity_source),
+            last_observed_utc_ms = MAX(last_observed_utc_ms, excluded.last_observed_utc_ms)",
+        params![
+            &window.application_identity,
+            identity_source as i32,
+            event.observed_at_utc_ms
+        ],
+    )?;
+
+    let latest = transaction
+        .query_row(
+            "SELECT executable_path, app_user_model_id, package_identity
+             FROM application_metadata_revisions
+             WHERE application_identity = ?1
+             ORDER BY revision_id DESC LIMIT 1",
+            params![&window.application_identity],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let current = (
+        window.executable_path.clone(),
+        window.app_user_model_id.clone(),
+        window.package_identity.clone(),
+    );
+    if latest.as_ref() != Some(&current) {
+        transaction.execute(
+            "INSERT INTO application_metadata_revisions (
+                application_identity, effective_utc_ms, run_id, sequence,
+                executable_path, app_user_model_id, package_identity
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &window.application_identity,
+                event.observed_at_utc_ms,
+                run_id,
+                to_i64(sequence, "sequence")?,
+                &window.executable_path,
+                &window.app_user_model_id,
+                &window.package_identity
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+struct OpenWindowInstance {
+    instance_id: i64,
+    process_id: i64,
+    process_started_at_100ns: i64,
+    application_identity: String,
+}
+
+fn find_open_window_instance(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sensor_window_id: u64,
+) -> Result<Option<OpenWindowInstance>> {
+    transaction
+        .query_row(
+            "SELECT instance_id, process_id, process_started_at_100ns, application_identity
+             FROM window_instances
+             WHERE run_id = ?1 AND sensor_window_id = ?2 AND closed_utc_ms IS NULL",
+            params![run_id, to_i64(sensor_window_id, "window ID")?],
+            |row| {
+                Ok(OpenWindowInstance {
+                    instance_id: row.get(0)?,
+                    process_id: row.get(1)?,
+                    process_started_at_100ns: row.get(2)?,
+                    application_identity: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn validate_open_window(window: &WindowObservation, open: &OpenWindowInstance) -> Result<()> {
+    if open.process_id != i64::from(window.process_id)
+        || open.process_started_at_100ns
+            != to_i64(window.process_started_at_100ns, "process start time")?
+        || open.application_identity != window.application_identity
+    {
+        return Err(StorageError::InvalidBatch(
+            "window transition does not match the open instance".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_window_instance(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+    window: &WindowObservation,
+) -> Result<()> {
+    if find_open_window_instance(transaction, run_id, window.window_id)?.is_some() {
+        return Err(StorageError::InvalidBatch(
+            "window opened while the same sensor handle is already open".to_owned(),
+        ));
+    }
+    let (opened, monotonic) =
+        start_after_deletions(transaction, &window.application_identity, event)?;
+    transaction.execute(
+        "INSERT INTO window_instances (
+            run_id, sensor_window_id, process_id, process_started_at_100ns,
+            application_identity, opened_utc_ms, opened_monotonic_ms, open_sequence
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run_id,
+            to_i64(window.window_id, "window ID")?,
+            i64::from(window.process_id),
+            to_i64(window.process_started_at_100ns, "process start time")?,
+            &window.application_identity,
+            opened,
+            monotonic,
+            to_i64(sequence, "sequence")?
+        ],
+    )?;
+    insert_window_state(
+        transaction,
+        transaction.last_insert_rowid(),
+        run_id,
+        sequence,
+        event,
+        window,
+    )
+}
+
+fn update_window_instance(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+    window: &WindowObservation,
+) -> Result<()> {
+    let open =
+        find_open_window_instance(transaction, run_id, window.window_id)?.ok_or_else(|| {
+            StorageError::InvalidBatch("window update has no open instance".to_owned())
+        })?;
+    validate_open_window(window, &open)?;
+    let previous = transaction.query_row(
+        "SELECT displayed, focused, on_current_virtual_desktop, virtual_desktop_id
+         FROM window_state_intervals
+         WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL",
+        params![open.instance_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )?;
+    let current = (
+        bool_i64(window.displayed),
+        bool_i64(window.focused),
+        window.on_current_virtual_desktop.map(bool_i64),
+        window.virtual_desktop_id.clone(),
+    );
+    if previous != current {
+        close_window_state(transaction, open.instance_id, event)?;
+        insert_window_state(
+            transaction,
+            open.instance_id,
+            run_id,
+            sequence,
+            event,
+            window,
+        )?;
+    }
+    Ok(())
+}
+
+fn close_window_instance(
+    transaction: &Transaction<'_>,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+    window: &WindowObservation,
+) -> Result<()> {
+    let open =
+        find_open_window_instance(transaction, run_id, window.window_id)?.ok_or_else(|| {
+            StorageError::InvalidBatch("window close has no open instance".to_owned())
+        })?;
+    validate_open_window(window, &open)?;
+    close_window_state(transaction, open.instance_id, event)?;
+    // Closing before it opens, it lies wholly in deleted history.
+    if transaction.execute(
+        "DELETE FROM window_instances
+         WHERE instance_id = ?1 AND opened_utc_ms > ?2
+           AND NOT EXISTS (SELECT 1 FROM window_state_intervals
+               WHERE window_instance_id = window_instances.instance_id)",
+        params![open.instance_id, event.observed_at_utc_ms],
+    )? == 1
+    {
+        return Ok(());
+    }
+    let changed = transaction.execute(
+        "UPDATE window_instances SET
+            closed_utc_ms = MAX(opened_utc_ms, ?2),
+            closed_monotonic_ms = MAX(opened_monotonic_ms, ?3),
+            close_sequence = ?4
+         WHERE instance_id = ?1 AND closed_utc_ms IS NULL",
+        params![
+            open.instance_id,
+            event.observed_at_utc_ms,
+            to_i64(event.monotonic_ms, "monotonic timestamp")?,
+            to_i64(sequence, "sequence")?
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StorageError::InvalidBatch(
+            "window instance was already closed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn insert_window_state(
+    transaction: &Transaction<'_>,
+    instance_id: i64,
+    run_id: &[u8],
+    sequence: u64,
+    event: &CollectorEvent,
+    window: &WindowObservation,
+) -> Result<()> {
+    let (started, monotonic) =
+        start_after_deletions(transaction, &window.application_identity, event)?;
+    transaction.execute(
+        "INSERT INTO window_state_intervals (
+            window_instance_id, started_utc_ms, started_monotonic_ms,
+            start_run_id, start_sequence, displayed, focused,
+            on_current_virtual_desktop, virtual_desktop_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            instance_id,
+            started,
+            monotonic,
+            run_id,
+            to_i64(sequence, "sequence")?,
+            bool_i64(window.displayed),
+            bool_i64(window.focused),
+            window.on_current_virtual_desktop.map(bool_i64),
+            &window.virtual_desktop_id
+        ],
+    )?;
+    Ok(())
+}
+
+fn close_window_state(
+    transaction: &Transaction<'_>,
+    instance_id: i64,
+    event: &CollectorEvent,
+) -> Result<()> {
+    // Ending before it starts, it lies wholly in deleted history.
+    let deleted = transaction.execute(
+        "DELETE FROM window_state_intervals
+         WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL AND started_utc_ms > ?2",
+        params![instance_id, event.observed_at_utc_ms],
+    )?;
+    let changed = deleted
+        + transaction.execute(
+            "UPDATE window_state_intervals SET
+            ended_utc_ms = ?2,
+            ended_monotonic_ms = ?3
+         WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL",
+            params![
+                instance_id,
+                event.observed_at_utc_ms,
+                to_i64(event.monotonic_ms, "monotonic timestamp")?
+            ],
+        )?;
+    if changed != 1 {
+        return Err(StorageError::InvalidBatch(
+            "window has no open state interval".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Where what `event` observed of `identity` starts: at the event, unless the
+/// user has deleted that time of its history since. Then it starts where the
+/// deletion ends, its monotonic time moved by as much, and what ends before
+/// that is dropped as it ends.
+fn start_after_deletions(
+    transaction: &Transaction<'_>,
+    identity: &str,
+    event: &CollectorEvent,
+) -> Result<(i64, i64)> {
+    let at = event.observed_at_utc_ms;
+    let monotonic = to_i64(event.monotonic_ms, "monotonic timestamp")?;
+    let deleted_until = transaction.query_row(
+        "SELECT MAX(ended_utc_ms) FROM deleted_application_stretches
+         WHERE application_identity = ?1 AND started_utc_ms <= ?2 AND ended_utc_ms > ?2",
+        params![identity, at],
+        |row| row.get::<_, Option<i64>>(0),
+    )?;
+    Ok(match deleted_until {
+        Some(end) => (end, monotonic.saturating_add(end - at)),
+        None => (at, monotonic),
+    })
+}
+
+fn bool_i64(value: bool) -> i64 {
+    i64::from(value)
+}
+
+fn to_i64(value: u64, label: &str) -> Result<i64> {
+    i64::try_from(value)
+        .map_err(|_| StorageError::InvalidBatch(format!("{label} exceeds SQLite range")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Storage,
+        fixtures::{contains_bytes, event_batch, window_event},
+    };
+    use std::fs;
+    use timelens_ipc::PhysicalKeyCount;
+
+    #[test]
+    fn window_batches_are_idempotent_and_close_state_intervals() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let opened = event_batch(
+            1,
+            1,
+            vec![window_event(
+                WindowTransitionKind::Opened,
+                1_700_000_000_000,
+                10,
+                true,
+                true,
+            )],
+        );
+        assert_eq!(
+            storage.ingest().event_batch(&opened).unwrap(),
+            WindowBatchOutcome::Stored
+        );
+        assert_eq!(
+            storage.ingest().event_batch(&opened).unwrap(),
+            WindowBatchOutcome::Duplicate
+        );
+        let mut conflicting = opened.clone();
+        let Some(collector_event::Body::WindowTransition(transition)) =
+            conflicting.events[0].body.as_mut()
+        else {
+            unreachable!()
+        };
+        transition.window.as_mut().unwrap().focused = false;
+        let error = storage.ingest().event_batch(&conflicting).unwrap_err();
+        assert!(error.to_string().contains("different content"));
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                2,
+                vec![window_event(
+                    WindowTransitionKind::Updated,
+                    1_700_000_000_100,
+                    110,
+                    false,
+                    false,
+                )],
+            ))
+            .unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                3,
+                vec![window_event(
+                    WindowTransitionKind::Closed,
+                    1_700_000_000_200,
+                    210,
+                    false,
+                    false,
+                )],
+            ))
+            .unwrap();
+
+        let instances: i64 = storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM window_instances", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let states: i64 = storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM window_state_intervals", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let open_states: i64 = storage
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM window_state_intervals WHERE ended_utc_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let batches: i64 = storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM collector_batches", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(instances, 1);
+        assert_eq!(states, 2);
+        assert_eq!(open_states, 0);
+        assert_eq!(batches, 3);
+
+        storage.maintenance().checkpoint().unwrap();
+        let database_path = storage.database_path().to_owned();
+        drop(storage);
+        let bytes = fs::read(database_path).unwrap();
+        assert!(!contains_bytes(&bytes, b"private-marker"));
+        assert!(!contains_bytes(&bytes, b"desktop-one"));
+    }
+
+    #[test]
+    fn a_run_that_goes_backwards_is_permanently_rejected_but_a_new_run_is_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let opened = window_event(
+            WindowTransitionKind::Opened,
+            1_700_000_100_000,
+            10,
+            true,
+            true,
+        );
+        storage
+            .ingest()
+            .event_batch(&event_batch(1, 1, vec![opened.clone()]))
+            .unwrap();
+
+        let rolled_back = window_event(
+            WindowTransitionKind::Updated,
+            1_700_000_000_000,
+            20,
+            true,
+            false,
+        );
+        let error = storage
+            .ingest()
+            .event_batch(&event_batch(1, 2, vec![rolled_back]))
+            .unwrap_err();
+        assert!(error.contradicts_durable_state());
+        let skipped = storage
+            .ingest()
+            .event_batch(&event_batch(1, 3, vec![opened.clone()]))
+            .unwrap_err();
+        assert!(skipped.contradicts_durable_state());
+        assert!(!StorageError::Integrity("paused".into()).contradicts_durable_state());
+
+        let mut restarted = opened;
+        restarted.observed_at_utc_ms = 1_700_000_000_000;
+        storage
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![restarted]))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_run_after_a_clock_rollback_ends_the_previous_runs_activity_where_it_begins() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![
+                    window_event(
+                        WindowTransitionKind::Opened,
+                        1_700_000_000_000,
+                        10,
+                        true,
+                        true,
+                    ),
+                    window_event(
+                        WindowTransitionKind::Updated,
+                        1_700_000_100_000,
+                        100_010,
+                        true,
+                        false,
+                    ),
+                ],
+            ))
+            .unwrap();
+
+        // The clock went back 50 seconds before the next run started.
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                2,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_050_000,
+                    100_020,
+                    true,
+                    true,
+                )],
+            ))
+            .unwrap();
+
+        let (closed, closed_monotonic): (i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT closed_utc_ms, closed_monotonic_ms FROM window_instances
+                 WHERE run_id = ?1",
+                params![vec![1_u8; 16]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((closed, closed_monotonic), (1_700_000_050_000, 50_010));
+        // The state that began after the new run's start is left with no length.
+        let last_state: (i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT states.started_utc_ms, states.ended_utc_ms
+                 FROM window_state_intervals AS states
+                 JOIN window_instances AS instances
+                   ON instances.instance_id = states.window_instance_id
+                 WHERE instances.run_id = ?1
+                 ORDER BY states.started_utc_ms DESC LIMIT 1",
+                params![vec![1_u8; 16]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(last_state, (1_700_000_100_000, 1_700_000_100_000));
+    }
+
+    #[test]
+    fn a_restart_after_a_clock_rollback_still_records_its_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let opened = |at: i64, monotonic: u64| {
+            window_event(WindowTransitionKind::Opened, at, monotonic, true, true)
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(1, 1, vec![opened(1_700_000_100_000, 10)]))
+            .unwrap();
+        // The clock went back, then that run stopped before reaching the old time.
+        storage
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![opened(1_700_000_050_000, 20)]))
+            .unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                2,
+                2,
+                vec![window_event(
+                    WindowTransitionKind::Updated,
+                    1_700_000_060_000,
+                    10_020,
+                    true,
+                    false,
+                )],
+            ))
+            .unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(3, 1, vec![opened(1_700_000_070_000, 30)]))
+            .unwrap();
+
+        let gaps = storage
+            .connection
+            .prepare(
+                "SELECT started_utc_ms, ended_utc_ms FROM data_availability
+                 WHERE reason = 'collector_restart' ORDER BY started_utc_ms",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(gaps, vec![(1_700_000_060_000, 1_700_000_070_000)]);
+    }
+
+    #[test]
+    fn an_active_state_ending_a_run_keeps_a_small_rollback_from_looking_like_a_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let ended = CollectorEvent {
+            observed_at_utc_ms: 1_700_000_020_000,
+            monotonic_ms: 20_010,
+            body: Some(collector_event::Body::SystemInterval(
+                timelens_ipc::SystemInterval {
+                    kind: "active".into(),
+                    started_utc_ms: 1_700_000_000_000,
+                    duration_ms: 20_000,
+                    timezone_offset_minutes: 0,
+                },
+            )),
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![
+                    window_event(
+                        WindowTransitionKind::Opened,
+                        1_700_000_000_000,
+                        10,
+                        true,
+                        true,
+                    ),
+                    ended,
+                ],
+            ))
+            .unwrap();
+        // The clock went back three seconds after the run's last event.
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                2,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_017_000,
+                    20_020,
+                    true,
+                    true,
+                )],
+            ))
+            .unwrap();
+
+        let gaps: i64 = storage
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM data_availability WHERE reason = 'collector_restart'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(gaps, 0);
+        let closed: i64 = storage
+            .connection
+            .query_row(
+                "SELECT closed_utc_ms FROM window_instances WHERE run_id = ?1",
+                params![vec![1_u8; 16]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(closed, 1_700_000_017_000);
+    }
+
+    #[test]
+    fn current_window_state_lookup_uses_the_partial_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let detail: String = storage
+            .connection
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT displayed, focused, on_current_virtual_desktop, virtual_desktop_id
+                 FROM window_state_intervals
+                 WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL",
+                params![1],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            detail.contains("one_open_state_per_window_instance"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn rejects_sequence_gaps_without_partial_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                2,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_001_000,
+                    10,
+                    true,
+                    false,
+                )],
+            ))
+            .unwrap();
+        let error = storage
+            .ingest()
+            .event_batch(&event_batch(
+                2,
+                3,
+                vec![window_event(
+                    WindowTransitionKind::Updated,
+                    1_700_000_001_100,
+                    110,
+                    false,
+                    false,
+                )],
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("contiguous"));
+        let batches: i64 = storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM collector_batches", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(batches, 1);
+    }
+
+    #[test]
+    fn a_new_collector_run_closes_old_facts_and_records_a_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                3,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_002_000,
+                    10,
+                    true,
+                    false,
+                )],
+            ))
+            .unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                4,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_003_000,
+                    5,
+                    true,
+                    false,
+                )],
+            ))
+            .unwrap();
+
+        let old_close: i64 = storage
+            .connection
+            .query_row(
+                "SELECT closed_utc_ms FROM window_instances WHERE run_id = ?1",
+                params![vec![3_u8; 16]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let gap: (i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT started_utc_ms, ended_utc_ms FROM data_availability",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old_close, 1_700_000_002_000);
+        assert_eq!(gap, (1_700_000_002_000, 1_700_000_003_000));
+    }
+
+    #[test]
+    fn an_explicit_buffer_gap_replaces_the_generic_restart_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                5,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_004_000,
+                    10,
+                    true,
+                    false,
+                )],
+            ))
+            .unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                6,
+                1,
+                vec![CollectorEvent {
+                    observed_at_utc_ms: 1_700_000_006_000,
+                    monotonic_ms: 5,
+                    body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                        started_at_utc_ms: 1_700_000_004_500,
+                        reason: MonitoringGapReason::BufferOverflow as i32,
+                    })),
+                }],
+            ))
+            .unwrap();
+
+        let gaps: i64 = storage
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM data_availability
+                 WHERE reason = 'buffer_overflow'
+                   AND started_utc_ms = 1700000004500
+                   AND ended_utc_ms = 1700000006000",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(gaps, 2);
+    }
+
+    #[test]
+    fn input_minutes_update_buckets_key_frequency_and_anonymous_ledger() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                7,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_699_999_980_000,
+                    10,
+                    true,
+                    true,
+                )],
+            ))
+            .unwrap();
+        let input = CollectorEvent {
+            observed_at_utc_ms: 1_700_000_040_000,
+            monotonic_ms: 60_010,
+            body: Some(collector_event::Body::InputMinute(InputMinute {
+                anonymous_only: false,
+                minute_started_at_utc_ms: 1_699_999_980_000,
+                timezone_offset_minutes: 480,
+                local_date: "2023-11-15".to_owned(),
+                focused_application_identity: Some("path:c:\\apps\\private-marker.exe".to_owned()),
+                keyboard_count: 3,
+                left_click_count: 2,
+                middle_click_count: 1,
+                right_click_count: 0,
+                key_counts: vec![
+                    PhysicalKeyCount {
+                        scan_code: 0x1e,
+                        keyboard_layout: 0x0804_0804,
+                        count: 2,
+                    },
+                    PhysicalKeyCount {
+                        scan_code: 0x11d,
+                        keyboard_layout: 0x0804_0804,
+                        count: 1,
+                    },
+                ],
+            })),
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(7, 2, vec![input]))
+            .unwrap();
+
+        let bucket: (i64, i64, i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT keyboard_count, left_click_count,
+                        middle_click_count, right_click_count
+                 FROM input_minute_buckets",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(bucket, (3, 2, 1, 0));
+        let key_total: i64 = storage
+            .connection
+            .query_row(
+                "SELECT SUM(key_count) FROM daily_physical_key_frequency",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let ledger: (i64, i64, i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT keyboard_count, left_click_count,
+                        middle_click_count, right_click_count
+                 FROM anonymous_daily_input_ledger",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(key_total, 3);
+        assert_eq!(ledger, bucket);
+    }
+
+    #[test]
+    fn tray_background_is_an_application_interval_not_a_window_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                8,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    1_700_000_100_000,
+                    10,
+                    true,
+                    true,
+                )],
+            ))
+            .unwrap();
+        let tray = |kind, utc_ms, monotonic_ms| CollectorEvent {
+            observed_at_utc_ms: utc_ms,
+            monotonic_ms,
+            body: Some(collector_event::Body::TrayTransition(TrayTransition {
+                kind: kind as i32,
+                application_identity: "path:c:\\apps\\private-marker.exe".to_owned(),
+                process_id: 200,
+                process_started_at_100ns: 300,
+            })),
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                8,
+                2,
+                vec![
+                    window_event(
+                        WindowTransitionKind::Closed,
+                        1_700_000_100_100,
+                        110,
+                        false,
+                        false,
+                    ),
+                    tray(TrayTransitionKind::Started, 1_700_000_100_100, 110),
+                ],
+            ))
+            .unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                8,
+                4,
+                vec![tray(TrayTransitionKind::Ended, 1_700_000_100_500, 510)],
+            ))
+            .unwrap();
+
+        let interval: (i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT started_utc_ms, ended_utc_ms FROM tray_background_intervals",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let windows: i64 = storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM window_instances", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(interval, (1_700_000_100_100, 1_700_000_100_500));
+        assert_eq!(windows, 1);
+    }
+
+    #[test]
+    fn tray_snapshot_can_recreate_an_application_after_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let base = 1_700_000_500_000;
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                11,
+                1,
+                vec![CollectorEvent {
+                    observed_at_utc_ms: base,
+                    monotonic_ms: 10,
+                    body: Some(collector_event::Body::TrayTransition(TrayTransition {
+                        kind: TrayTransitionKind::Started as i32,
+                        application_identity: "path:c:\\apps\\tray-only.exe".to_owned(),
+                        process_id: 400,
+                        process_started_at_100ns: 500,
+                    })),
+                }],
+            ))
+            .unwrap();
+
+        let timeline = storage.timeline().between(base, base + 1_000).unwrap();
+        assert_eq!(timeline.applications.len(), 1);
+        assert_eq!(timeline.applications[0].display_name, "tray-only");
+        assert_eq!(timeline.applications[0].opened_ms, 1_000);
+        assert_eq!(timeline.applications[0].background_ms, 1_000);
+        assert!(timeline.applications[0].segments[0].inferred_tray);
     }
 }
