@@ -647,33 +647,6 @@ impl Backup<'_> {
     }
 }
 
-impl Maintenance<'_> {
-    pub fn verify_integrity(&self) -> Result<()> {
-        let result = full_check(&self.storage.connection);
-        if result.is_err() {
-            self.storage.connection.quarantine();
-        }
-        result
-    }
-
-    pub fn periodic_integrity_check(&self, now: i64) -> Result<()> {
-        self.storage.ensure_writable()?;
-        let previous: i64 = self.storage.connection.query_row(
-            "SELECT last_full_check_utc_ms FROM storage_checks WHERE id=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if now.saturating_sub(previous) >= 86_400_000 {
-            self.verify_integrity()?;
-            self.storage.connection.execute(
-                "UPDATE storage_checks SET last_full_check_utc_ms=? WHERE id=1",
-                [now],
-            )?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
