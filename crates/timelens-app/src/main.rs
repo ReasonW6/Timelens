@@ -115,6 +115,23 @@ fn require_ordinary_privilege() -> Result<()> {
     Ok(())
 }
 
+/// Deletes everything Timelens keeps for this user, when the uninstaller asks.
+fn delete_user_data(options: &Options) -> Result<()> {
+    let _instance = SingleInstanceGuard::acquire_core()?;
+    let _collector =
+        SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
+    let data = options.data_directory()?;
+    let control = options.control_directory()?;
+    // One left behind would be a whole dataset with its key.
+    data_ui::remove_stale_restore_stages(&control, &data)
+        .context("an interrupted restore could not be cleaned up")?;
+    Storage::delete_owned_dataset(&data)?;
+    if data != control {
+        Storage::delete_owned_dataset(&control)?;
+    }
+    local_config::delete_all(&control)
+}
+
 fn main() -> Result<()> {
     run().inspect_err(|error| diagnostics::record(&format!("exited with an error: {error:#}")))
 }
@@ -144,20 +161,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if options.uninstall_data {
-        let _instance = SingleInstanceGuard::acquire_core()?;
-        let _collector =
-            SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
-        let data = options.data_directory()?;
-        let control = options.control_directory()?;
-        // One left behind would be a whole dataset with its key.
-        data_ui::remove_stale_restore_stages(&control, &data)
-            .context("an interrupted restore could not be cleaned up")?;
-        Storage::delete_owned_dataset(&data)?;
-        if data != control {
-            Storage::delete_owned_dataset(&control)?;
-        }
-        local_config::delete_all(&control)?;
-        return Ok(());
+        // Logging starts only once it failed: the log is among what gets deleted.
+        return delete_user_data(&options).inspect_err(|_| {
+            if let Ok(control) = options.control_directory() {
+                diagnostics::install(control.join(diagnostics::CORE_LOG_FILE), "Timelens");
+            }
+        });
     }
     #[cfg(debug_assertions)]
     let qa_headless = qa::start_headless(options.data_directory.as_deref())?;

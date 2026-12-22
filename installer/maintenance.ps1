@@ -187,7 +187,7 @@ function Invoke-UserCore([string] $Arguments) {
             $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $name
             if ((Get-Date) - $started -gt [TimeSpan]::FromMinutes(5)) { throw 'Per-user maintenance timed out; uninstall has not continued.' }
         } while ($state.State -eq 'Running' -or $state.State -eq 'Queued' -or $info.LastRunTime -lt $started.AddSeconds(-1))
-        if ($info.LastTaskResult -ne 0) { throw "Per-user maintenance returned $($info.LastTaskResult). Local data may require recovery." }
+        if ($info.LastTaskResult -ne 0) { throw "Per-user maintenance returned $($info.LastTaskResult). Local data may require recovery. The reason is in timelens.log, by default in the user's %LOCALAPPDATA%\Timelens folder." }
     } finally {
         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue

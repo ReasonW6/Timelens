@@ -214,12 +214,18 @@ if ($UserDataDirectory) {
     } catch {
         $dataProblem = $_.Exception.Message
     }
-} elseif (-not $DataDirectory -and -not $sharedDirectory -and
+}
+if ((-not $UserDataDirectory -or $dataProblem) -and -not $DataDirectory -and -not $sharedDirectory -and
     -not (Test-Path -LiteralPath (Join-Path $resolvedInstallDir 'TimelensData'))) {
     # The user cannot create folders in the protected installation directory, so
     # an empty TimelensData is prepared for moving existing data there from the app's data settings.
     # Installed into the collector's own directory, there is nowhere the data may go.
-    New-InstallDataDirectory -Path (Join-Path $resolvedInstallDir 'TimelensData')
+    try {
+        New-InstallDataDirectory -Path (Join-Path $resolvedInstallDir 'TimelensData')
+    } catch {
+        # This may be the very folder that could not be prepared above; the tasks still matter more.
+        if (-not $dataProblem) { throw }
+    }
 }
 
 function New-ProductLogonTrigger([string] $Name) {

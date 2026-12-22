@@ -329,21 +329,36 @@ pub fn remove_stale_restore_stages(control: &Path, data: &Path) -> std::io::Resu
     result
 }
 
-/// Removes every one it can and returns the first failure.
+/// Removes every one it can and returns the first failure, with its path.
 fn remove_restore_stages(parent: &Path) -> std::io::Result<()> {
+    let named = |path: &Path, error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
     let entries = match fs::read_dir(parent) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
+        entries => entries.map_err(|error| named(parent, error))?,
     };
     let mut result = Ok(());
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Windows could answer every further read the same way.
+            Err(error) => return result.and(Err(named(parent, error))),
+        };
         let stale = entry
             .file_name()
             .to_str()
             .is_some_and(|name| name.starts_with(timelens_storage::RESTORE_STAGE_PREFIX));
-        if stale && entry.file_type()?.is_dir() {
-            result = result.and(fs::remove_dir_all(entry.path()));
+        if stale {
+            let path = entry.path();
+            let removed = entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    Ok(())
+                }
+            });
+            result = result.and(removed.map_err(|error| named(&path, error)));
         }
     }
     result
@@ -707,7 +722,11 @@ mod stage_tests {
             .share_mode(0)
             .open(stages[1].join("key"))
             .unwrap();
-        assert!(remove_stale_restore_stages(control.path(), &data).is_err());
+        let error = remove_stale_restore_stages(control.path(), &data).unwrap_err();
+        assert!(
+            error.to_string().contains(&stages[1].display().to_string()),
+            "{error}"
+        );
         assert!(!stages[0].exists());
         assert!(list.exists());
 

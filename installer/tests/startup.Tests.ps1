@@ -295,6 +295,11 @@ public static class Program {
             Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$TestDrive\Denied") | Should Be 3
             Get-Content -LiteralPath $reason -Raw | Should Match 'where this user can write'
             Get-TaskNames | Should Be 'Collector Core'
+            # The message sends the user to the app's settings, which can move the data here.
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $granted = (Get-Acl -LiteralPath "$app\TimelensData").GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference -eq $user -and ([int] $_.FileSystemRights -band 2) }
+            @($granted).Count | Should Be 1
             Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$protected\Data") | Should Be 3
             Get-Content -LiteralPath $reason -Raw | Should Match 'protected collector directory'
 
