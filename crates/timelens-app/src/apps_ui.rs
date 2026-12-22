@@ -5,11 +5,7 @@ use std::{
     cell::RefCell,
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -18,14 +14,14 @@ use anyhow::{Context, Result};
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 use timelens_storage::{ExportFormat, Storage, TimelineApplication, TimelineSnapshot};
 
+use crate::background::Actions;
 use crate::i18n::{tr, trn};
-use crate::state::{ActionStatus, AppsScope, AppsState, Coverage, UiState};
+use crate::state::{AppsScope, AppsState, Coverage, UiState};
 use crate::{
     AppRow, AppWindow, Page, SegmentRow, SettingsState, ShellState, StatsFormat, StatsState,
     StatsTab, WindowRow, app_icon, data_ui, format_duration, gap_reason_label, grouped_count,
-    history, live_input, moment_label, ratio, short_apps, snapshot, span_label,
-    status_ui::show_status, storage_lock::lock_storage, timeline_ui, timeline_view, ui_model,
-    unix_time_ms,
+    history, live_input, moment_label, ratio, short_apps, span_label, status_ui::show_status,
+    storage_lock::lock_storage, timeline_ui, timeline_view, ui_model, unix_time_ms,
 };
 
 /// The application list's own callbacks: choosing an application, by row or
@@ -33,7 +29,7 @@ use crate::{
 pub(crate) fn install(
     window: &AppWindow,
     ui_state: Rc<RefCell<UiState>>,
-    action_busy: Arc<AtomicBool>,
+    actions: Actions,
     control_directory: PathBuf,
 ) {
     let stats = window.global::<StatsState>();
@@ -41,9 +37,9 @@ pub(crate) fn install(
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
-        let action_busy = Arc::clone(&action_busy);
+        let actions = actions.clone();
         stats.on_app_selected(move |index| {
-            if action_busy.load(Ordering::Acquire) || index < 0 {
+            if actions.running() || index < 0 {
                 return;
             }
             let mut state = ui_state.borrow_mut();
@@ -70,7 +66,7 @@ pub(crate) fn install(
     let weak = window.as_weak();
     stats.on_app_identity_selected(move |identity| {
         let mut state = ui_state.borrow_mut();
-        if action_busy.load(Ordering::Acquire)
+        if actions.running()
             || !state
                 .application_identities
                 .iter()
@@ -611,10 +607,8 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
 /// input, and what the range is missing.
 pub(crate) fn install_export_callback(
     window: &AppWindow,
-    storage: Arc<Mutex<Storage>>,
     ui_state: Rc<RefCell<UiState>>,
-    busy: Arc<AtomicBool>,
-    sender: mpsc::Sender<ActionStatus>,
+    actions: Actions,
 ) {
     let stats = window.global::<StatsState>();
     let weak = window.as_weak();
@@ -635,30 +629,22 @@ pub(crate) fn install_export_callback(
                 return;
             }
         };
-        if busy.swap(true, Ordering::AcqRel) {
+        let Some(action) = actions.begin() else {
             return;
-        }
-        let storage = Arc::clone(&storage);
-        let busy = Arc::clone(&busy);
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let result = snapshot::run_heavy_task(|| -> Result<()> {
-                let mut storage = lock_storage(&storage)?;
+        };
+        let saved = path.clone();
+        action.run(
+            false,
+            move |storage| {
                 let now = unix_time_ms();
-                let range =
-                    stats_range(&storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
+                let range = stats_range(storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
                 Ok(storage.backup().export_range(range, now, &path, format)?)
-            });
-            busy.store(false, Ordering::Release);
-            let message = match result {
-                Ok(()) => tr!("统计已导出到 {}", path.display()),
+            },
+            move |result| match result {
+                Ok(()) => tr!("统计已导出到 {}", saved.display()),
                 Err(error) => tr!("导出失败：{}", error),
-            };
-            let _ = sender.send(ActionStatus {
-                message,
-                refresh: false,
-            });
-        });
+            },
+        );
     });
 }
 

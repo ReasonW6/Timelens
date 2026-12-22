@@ -1,4 +1,6 @@
+use crate::background::with_storage;
 use crate::i18n::{tr, trn};
+use crate::storage_lock::lock_storage;
 use crate::{AppWindow, DataAction, DataState, MovePhase, SnapshotUiState};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::TimeZone;
@@ -26,9 +28,6 @@ pub fn dataset_changed() {
     crate::snapshot::wake_scheduler();
 }
 
-fn lock(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
-    s.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
-}
 pub fn choose_file(save: bool, extension: &str) -> Result<Option<PathBuf>> {
     choose_named(save, extension, None)
 }
@@ -351,7 +350,7 @@ pub fn install(
     let stage = Arc::new(Mutex::new(None::<PreparedRestore>));
     // The control directory never changes while Timelens runs.
     let mut control_directory = None;
-    if let Ok(s) = lock(&storage) {
+    if let Ok(s) = lock_storage(&storage) {
         w.global::<DataState>()
             .set_current_directory(s.data_directory().display().to_string().into());
         control_directory = Some(s.control_directory().to_path_buf());
@@ -445,7 +444,7 @@ pub fn install(
                         };
                         crate::snapshot::run_heavy_task(|| {
                             let parent = {
-                                let mut s = lock(&storage)?;
+                                let mut s = lock_storage(&storage)?;
                                 s.backup().export(
                                     &path,
                                     BackupOptions {
@@ -471,7 +470,7 @@ pub fn install(
                         })
                     }
                     DataAction::CheckBackup => crate::snapshot::run_heavy_task(|| {
-                        let parent = stage_parent(&*lock(&storage)?);
+                        let parent = stage_parent(&*lock_storage(&storage)?);
                         let prepared = Storage::prepare_restore(&path, password, &parent)?;
                         let created = chrono::Local
                             .timestamp_millis_opt(prepared.info.created_utc_ms)
@@ -505,9 +504,10 @@ pub fn install(
                             .take()
                             .context(tr!("请先重新校验备份"))?;
                         crate::snapshot::run_heavy_task(|| {
-                            let directory = lock(&storage)?.control_directory().to_path_buf();
+                            let directory =
+                                lock_storage(&storage)?.control_directory().to_path_buf();
                             let _collector = pause_collector(&directory)?;
-                            lock(&storage)?.backup().replace(prepared, true)?;
+                            lock_storage(&storage)?.backup().replace(prepared, true)?;
                             dataset_changed();
                             Ok(Update::Done(tr!("数据集已恢复。").into()))
                         })
@@ -518,7 +518,7 @@ pub fn install(
                             return Ok(Update::Canceled);
                         };
                         crate::snapshot::run_heavy_task(|| {
-                            let bytes = lock(&storage)?.snapshots().load_image(id)?.webp;
+                            let bytes = lock_storage(&storage)?.snapshots().load_image(id)?.webp;
                             let mut file = fs::OpenOptions::new()
                                 .create_new(true)
                                 .write(true)
@@ -528,8 +528,8 @@ pub fn install(
                             Ok(Update::Done(tr!("快照已导出到 {}", path.display())))
                         })
                     }
-                    DataAction::VerifyIntegrity => crate::snapshot::run_heavy_task(|| {
-                        lock(&storage)?.maintenance().verify_integrity()?;
+                    DataAction::VerifyIntegrity => with_storage(&storage, |storage| {
+                        storage.maintenance().verify_integrity()?;
                         Ok(Update::Checked(tr!(
                             "上次检查：{} · 通过",
                             chrono::Local::now().format("%H:%M")
@@ -539,10 +539,11 @@ pub fn install(
                         let moved = (|| {
                             let target = move_target(&destination)?;
                             crate::snapshot::run_heavy_task(|| {
-                                let control = lock(&storage)?.control_directory().to_path_buf();
+                                let control =
+                                    lock_storage(&storage)?.control_directory().to_path_buf();
                                 let _collector = pause_collector(&control)?;
                                 let mut shown = (-1.0_f32, Instant::now());
-                                let mut guard = lock(&storage)?;
+                                let mut guard = lock_storage(&storage)?;
                                 let remaining = guard.relocate(
                                     &target,
                                     |path| crate::local_config::publish(&control, path),

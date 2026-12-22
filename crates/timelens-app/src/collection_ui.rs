@@ -1,4 +1,5 @@
 use crate::i18n::{tr, trn};
+use crate::storage_lock::{lock_storage, lock_storage_now};
 use crate::{
     AppWindow, ButtonHeat, CollectionAction, CollectionConfirm, CollectionState, ItemAction,
     KeyCell, StatsState, SystemRow, UiState,
@@ -71,13 +72,6 @@ pub(crate) fn stretch_label(start: i64, end: i64) -> String {
             to.format("%H:%M")
         )
     }
-}
-fn lock(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
-    s.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
-}
-/// The lock for an action on the UI thread: it never waits for a long task.
-fn lock_now(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
-    crate::storage_lock::lock_storage_now(s)
 }
 fn strings(values: impl IntoIterator<Item = String>) -> ModelRc<slint::SharedString> {
     Rc::new(VecModel::from(
@@ -295,7 +289,7 @@ pub fn install(
         mpsc::channel::<(CollectionAction, String, Result<Option<String>, String>)>();
     // Whether the running rule change came from an application's menu.
     let from_menu = Rc::new(std::cell::Cell::new(false));
-    refresh(w, &mut data.borrow_mut(), &*lock(&storage)?)?;
+    refresh(w, &mut data.borrow_mut(), &*lock_storage(&storage)?)?;
     {
         let weak = w.as_weak();
         let data = data.clone();
@@ -333,7 +327,7 @@ pub fn install(
                     None
                 };
                 let result = (|| {
-                    let s = lock_now(&storage)?;
+                    let s = lock_storage_now(&storage)?;
                     let mut d = data.borrow_mut();
                     refresh(&w, &mut d, &s)?;
                     let index = d
@@ -374,7 +368,7 @@ pub fn install(
             let preview = if other == first {
                 Ok(tr!("不能和自己合并，请选择另一个应用。").to_owned())
             } else {
-                lock_now(&storage).and_then(|s| merge_preview(&data.borrow(), &s, other))
+                lock_storage_now(&storage).and_then(|s| merge_preview(&data.borrow(), &s, other))
             };
             match preview {
                 Ok(preview) => g.set_merge_preview(preview.into()),
@@ -395,7 +389,7 @@ pub fn install(
         w.global::<CollectionState>().on_opened(move || {
             if let Some(w) = weak.upgrade() {
                 let result = (|| {
-                    let s = lock_now(&storage)?;
+                    let s = lock_storage_now(&storage)?;
                     let mut d = data.borrow_mut();
                     refresh(&w, &mut d, &s)?;
                     let index = timeline
@@ -426,7 +420,7 @@ pub fn install(
                     return;
                 };
                 let result = (|| {
-                    let s = match lock_now(&storage) {
+                    let s = match lock_storage_now(&storage) {
                         Ok(s) => s,
                         Err(e) => {
                             // Unsaved, the list goes back to what is in effect.
@@ -464,8 +458,8 @@ pub fn install(
         let storage = storage.clone();
         w.global::<CollectionState>().on_choose(move |index| {
             if let Some(w) = weak.upgrade()
-                && let Err(e) =
-                    lock_now(&storage).and_then(|s| select(&w, &mut data.borrow_mut(), &s, index))
+                && let Err(e) = lock_storage_now(&storage)
+                    .and_then(|s| select(&w, &mut data.borrow_mut(), &s, index))
             {
                 let g = w.global::<CollectionState>();
                 // The list goes back to the application the page still shows.
@@ -527,12 +521,12 @@ pub fn install(
                 }
                 crate::snapshot::run_heavy_task(|| {
                     let _collector = if action == CollectionAction::DeleteHistory {
-                        let control = lock(&storage)?.control_directory().to_path_buf();
+                        let control = lock_storage(&storage)?.control_directory().to_path_buf();
                         Some(crate::data_ui::pause_collector(&control)?)
                     } else {
                         None
                     };
-                    let s = lock(&storage)?;
+                    let s = lock_storage(&storage)?;
                     match action {
                         CollectionAction::SetPaused => {
                             let mut p = s.collection().policy()?;
@@ -849,7 +843,7 @@ fn load_statistics(w: &AppWindow, storage: &Arc<Mutex<Storage>>, range: &UiState
     let storage = storage.clone();
     let weak = w.as_weak();
     std::thread::spawn(move || {
-        let read = lock(&storage).and_then(|s| read_statistics(&s, &ask));
+        let read = lock_storage(&storage).and_then(|s| read_statistics(&s, &ask));
         let _ = weak.upgrade_in_event_loop(move |w| {
             let latest = READS.with(|reads| {
                 let mut reads = reads.borrow_mut();

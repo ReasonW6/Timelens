@@ -1,75 +1,40 @@
 //! Retention, cleanup and clearing all data from the settings page; each runs
 //! off the UI thread and reports through the action status.
 
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
-    time::Duration,
-};
+use std::time::Duration;
 
-use anyhow::Result;
 use slint::ComponentHandle;
 use timelens_ipc::PROTOCOL_VERSION;
-use timelens_storage::Storage;
 
+use crate::background::Actions;
 use crate::i18n::{tr, trn};
-use crate::state::ActionStatus;
-use crate::{
-    AppWindow, SettingsState, data_ui, format_bytes, snapshot, storage_lock::lock_storage,
-    unix_time_ms,
-};
+use crate::{AppWindow, SettingsState, data_ui, format_bytes, unix_time_ms};
 
 /// The data settings' retention, cleanup and clear-all actions.
-pub(crate) fn install(
-    window: &AppWindow,
-    storage: Arc<Mutex<Storage>>,
-    busy: Arc<AtomicBool>,
-    sender: mpsc::Sender<ActionStatus>,
-) {
-    install_retention_callback(
-        window,
-        Arc::clone(&storage),
-        Arc::clone(&busy),
-        sender.clone(),
-    );
-    install_cleanup_callback(
-        window,
-        Arc::clone(&storage),
-        Arc::clone(&busy),
-        sender.clone(),
-    );
-    install_clear_callback(window, storage, busy, sender);
+pub(crate) fn install(window: &AppWindow, actions: &Actions) {
+    install_retention_callback(window, actions);
+    install_cleanup_callback(window, actions);
+    install_clear_callback(window, actions);
 }
 
-fn install_retention_callback(
-    window: &AppWindow,
-    storage: Arc<Mutex<Storage>>,
-    busy: Arc<AtomicBool>,
-    sender: mpsc::Sender<ActionStatus>,
-) {
+fn install_retention_callback(window: &AppWindow, actions: &Actions) {
     let settings = window.global::<SettingsState>();
     settings.on_retention_cutoff(|days| {
         let cutoff = chrono::Local::now() - chrono::Duration::days(i64::from(days.max(0)));
         cutoff.format(tr!("%Y年%-m月%-d日")).to_string().into()
     });
     {
-        let storage = Arc::clone(&storage);
-        let busy = Arc::clone(&busy);
-        let sender = sender.clone();
+        let actions = actions.clone();
         settings.on_retention_space_selected(move |mib| {
-            if mib <= 0 || busy.swap(true, Ordering::AcqRel) {
+            if mib <= 0 {
                 return;
             }
-            let storage = Arc::clone(&storage);
-            let busy = Arc::clone(&busy);
-            let sender = sender.clone();
-            thread::spawn(move || {
-                let result = snapshot::run_heavy_task(|| -> Result<String> {
-                    let storage = lock_storage(&storage)?;
+            let Some(action) = actions.begin() else {
+                return;
+            };
+            action.run(
+                true,
+                move |storage| {
                     let mut policy = storage.maintenance().retention_policy()?;
                     policy.max_bytes = u64::try_from(mib)? * 1024 * 1024;
                     storage.maintenance().set_retention_policy(policy)?;
@@ -84,25 +49,19 @@ fn install_retention_callback(
                             report.input_items
                         )
                     })
-                });
-                busy.store(false, Ordering::Release);
-                let _ = sender.send(ActionStatus {
-                    message: result.unwrap_or_else(|error| tr!("空间上限保存失败：{}", error)),
-                    refresh: true,
-                });
-            });
+                },
+                |result| result.unwrap_or_else(|error| tr!("空间上限保存失败：{}", error)),
+            );
         });
     }
+    let actions = actions.clone();
     settings.on_retention_selected(move |days| {
-        if busy.swap(true, Ordering::AcqRel) {
+        let Some(action) = actions.begin() else {
             return;
-        }
-        let storage = Arc::clone(&storage);
-        let busy = Arc::clone(&busy);
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let result = snapshot::run_heavy_task(|| -> Result<String> {
-                let storage = lock_storage(&storage)?;
+        };
+        action.run(
+            true,
+            move |storage| {
                 let mut policy = storage.maintenance().retention_policy()?;
                 policy.days = (days > 0).then_some(days as u32);
                 storage.maintenance().set_retention_policy(policy)?;
@@ -113,41 +72,27 @@ fn install_retention_callback(
                     report.activity_items,
                     report.input_items
                 ))
-            });
-            busy.store(false, Ordering::Release);
-            let _ = sender.send(ActionStatus {
-                message: result.unwrap_or_else(|error| tr!("保留策略失败：{}", error)),
-                refresh: true,
-            });
-        });
+            },
+            |result| result.unwrap_or_else(|error| tr!("保留策略失败：{}", error)),
+        );
     });
 }
 
-fn install_cleanup_callback(
-    window: &AppWindow,
-    storage: Arc<Mutex<Storage>>,
-    busy: Arc<AtomicBool>,
-    sender: mpsc::Sender<ActionStatus>,
-) {
+fn install_cleanup_callback(window: &AppWindow, actions: &Actions) {
     let settings = window.global::<SettingsState>();
+    let actions = actions.clone();
     settings.on_run_cleanup(move || {
-        if busy.swap(true, Ordering::AcqRel) {
+        let Some(action) = actions.begin() else {
             return;
-        }
-        let storage = Arc::clone(&storage);
-        let busy = Arc::clone(&busy);
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let result = snapshot::run_heavy_task(|| {
-                lock_storage(&storage).and_then(|storage| {
-                    storage
-                        .maintenance()
-                        .apply_retention_and_compact(unix_time_ms())
-                        .map_err(Into::into)
-                })
-            });
-            busy.store(false, Ordering::Release);
-            let message = match result {
+        };
+        action.run(
+            true,
+            |storage| {
+                Ok(storage
+                    .maintenance()
+                    .apply_retention_and_compact(unix_time_ms())?)
+            },
+            |result| match result {
                 Ok(report) => tr!(
                     "清理完成：快照 {} 项、活动 {} 项、输入 {} 项、释放 {}",
                     report.snapshot_items,
@@ -156,36 +101,22 @@ fn install_cleanup_callback(
                     format_bytes(report.released_bytes)
                 ),
                 Err(error) => tr!("清理失败：{}", error),
-            };
-            let _ = sender.send(ActionStatus {
-                message,
-                refresh: true,
-            });
-        });
+            },
+        );
     });
 }
 
-fn install_clear_callback(
-    window: &AppWindow,
-    storage: Arc<Mutex<Storage>>,
-    busy: Arc<AtomicBool>,
-    sender: mpsc::Sender<ActionStatus>,
-) {
+fn install_clear_callback(window: &AppWindow, actions: &Actions) {
     let settings = window.global::<SettingsState>();
+    let actions = actions.clone();
     settings.on_clear_all(move || {
-        if busy.swap(true, Ordering::AcqRel) {
+        let Some(action) = actions.begin() else {
             return;
-        }
-        let storage = Arc::clone(&storage);
-        let busy = Arc::clone(&busy);
-        let sender = sender.clone();
-        let _ = sender.send(ActionStatus {
-            message: tr!("正在暂停采集器并轮换全部数据密钥…").to_owned(),
-            refresh: false,
-        });
-        thread::spawn(move || {
-            let result = snapshot::run_heavy_task(|| -> Result<String> {
-                let storage = lock_storage(&storage)?;
+        };
+        action.say(tr!("正在暂停采集器并轮换全部数据密钥…").to_owned());
+        action.run(
+            true,
+            |storage| {
                 let report = storage
                     .maintenance()
                     .clear_all_coordinated(Duration::from_secs(12))?;
@@ -196,12 +127,8 @@ fn install_clear_callback(
                     "已清空 {} 行本地数据并轮换数据密钥",
                     report.deleted_rows
                 ))
-            });
-            busy.store(false, Ordering::Release);
-            let _ = sender.send(ActionStatus {
-                message: result.unwrap_or_else(|error| tr!("清空失败：{}", error)),
-                refresh: true,
-            });
-        });
+            },
+            |result| result.unwrap_or_else(|error| tr!("清空失败：{}", error)),
+        );
     });
 }

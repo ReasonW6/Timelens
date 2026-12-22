@@ -5,17 +5,14 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 use slint::{ComponentHandle, Timer, TimerMode};
 use timelens_storage::Storage;
 
+use crate::background::Actions;
 use crate::collector_link::{self, CollectorStatus};
 use crate::i18n::tr;
 use crate::state::{ActionStatus, AppsState, SnapshotUiState, UiState};
@@ -46,9 +43,9 @@ pub(crate) struct UiTick {
     ui_state: Rc<RefCell<UiState>>,
     snapshot_state: Rc<RefCell<SnapshotUiState>>,
     history_state: Rc<RefCell<history::HistoryState>>,
-    action_busy: Arc<AtomicBool>,
+    actions: Actions,
     collector_statuses: mpsc::Receiver<CollectorStatus>,
-    actions: mpsc::Receiver<ActionStatus>,
+    action_statuses: mpsc::Receiver<ActionStatus>,
     /// Set when the interface language changes; Rust-written words are
     /// rewritten on the next tick.
     relabel_pending: Rc<Cell<bool>>,
@@ -69,9 +66,9 @@ impl UiTick {
         ui_state: Rc<RefCell<UiState>>,
         snapshot_state: Rc<RefCell<SnapshotUiState>>,
         history_state: Rc<RefCell<history::HistoryState>>,
-        action_busy: Arc<AtomicBool>,
+        actions: Actions,
         collector_statuses: mpsc::Receiver<CollectorStatus>,
-        actions: mpsc::Receiver<ActionStatus>,
+        action_statuses: mpsc::Receiver<ActionStatus>,
         relabel_pending: Rc<Cell<bool>>,
     ) -> Self {
         Self {
@@ -80,9 +77,9 @@ impl UiTick {
             ui_state,
             snapshot_state,
             history_state,
-            action_busy,
-            collector_statuses,
             actions,
+            collector_statuses,
+            action_statuses,
             relabel_pending,
             ui_refresh: ui_refresh::UiRefresh::new(Instant::now()),
             recovery_shown: false,
@@ -140,7 +137,7 @@ impl UiTick {
         show_page_statuses(window);
         window
             .global::<ShellState>()
-            .set_action_busy(self.action_busy.load(Ordering::Acquire));
+            .set_action_busy(self.actions.running());
         let ui_active = window.window().is_visible() && !window.window().is_minimized();
         self.follow_live_input(window, ui_active);
         if ui_active {
@@ -155,11 +152,10 @@ impl UiTick {
         refresh_requested |= self.follow_relabel(window);
         refresh_requested |= self.show_action_results(window);
         self.ui_refresh.request(refresh_requested);
-        if self.ui_refresh.due(
-            ui_active,
-            self.action_busy.load(Ordering::Acquire),
-            Instant::now(),
-        ) {
+        if self
+            .ui_refresh
+            .due(ui_active, self.actions.running(), Instant::now())
+        {
             self.refresh_pages(window);
         }
     }
@@ -260,7 +256,7 @@ impl UiTick {
 
     fn show_action_results(&self, window: &AppWindow) -> bool {
         let mut refresh_requested = false;
-        while let Ok(status) = self.actions.try_recv() {
+        while let Ok(status) = self.action_statuses.try_recv() {
             show_status(window, status.message);
             if status.refresh {
                 // Cleaning or clearing may have removed earlier days' records.

@@ -7,8 +7,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -18,8 +17,9 @@ use anyhow::{Context, Result};
 use slint::{ComponentHandle, Image, Model, SharedString, Timer};
 use timelens_storage::{SnapshotDisplay, SnapshotPolicy, SnapshotSlot, Storage};
 
+use crate::background::Actions;
 use crate::i18n::{tr, trn};
-use crate::state::{ActionStatus, SnapshotUiState, UiState};
+use crate::state::{SnapshotUiState, UiState};
 use crate::{
     AppWindow, SnapshotRow, SnapshotState, StatsState, clock_label, format_bytes, grouped_count,
     moment_label, snapshot, snapshot_grid, snapshot_policy_label, snapshot_reason_label,
@@ -36,23 +36,22 @@ pub(crate) fn install(
     data_directory: &Path,
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
-    busy: &Arc<AtomicBool>,
-    sender: &mpsc::Sender<ActionStatus>,
+    actions: &Actions,
 ) {
     install_opened(window, storage, ui_state, snapshot_state);
     install_preview(window, storage, snapshot_state);
-    install_delete_selected(window, storage, ui_state, snapshot_state, busy, sender);
+    install_delete_selected(window, storage, ui_state, snapshot_state, actions);
     install_grid(window, storage, snapshot_state);
-    install_delete_checked(window, storage, snapshot_state, busy, sender);
+    install_delete_checked(window, snapshot_state, actions);
     install_capture(
         window,
         storage,
         data_directory,
         ui_state,
         snapshot_state,
-        busy,
+        actions,
     );
-    install_policy(window, storage, busy, sender);
+    install_policy(window, actions);
     install_exclusion(window, storage, ui_state, snapshot_state);
 }
 
@@ -175,7 +174,6 @@ struct DeleteContext {
     storage: Arc<Mutex<Storage>>,
     ui_state: Rc<RefCell<UiState>>,
     snapshot_state: Rc<RefCell<SnapshotUiState>>,
-    busy: Arc<AtomicBool>,
 }
 
 /// Deleting the selected snapshot off the UI thread, then selecting its
@@ -186,8 +184,7 @@ fn install_delete_selected(
     storage: &Arc<Mutex<Storage>>,
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
-    busy: &Arc<AtomicBool>,
-    sender: &mpsc::Sender<ActionStatus>,
+    actions: &Actions,
 ) {
     let snapshots = window.global::<SnapshotState>();
     DELETE_SELECTED.with(|context| {
@@ -195,47 +192,35 @@ fn install_delete_selected(
             storage: Arc::clone(storage),
             ui_state: Rc::clone(ui_state),
             snapshot_state: Rc::clone(snapshot_state),
-            busy: Arc::clone(busy),
         });
     });
     let weak = window.as_weak();
-    let storage = Arc::clone(storage);
     let snapshot_state = Rc::clone(snapshot_state);
-    let busy = Arc::clone(busy);
-    let sender = sender.clone();
+    let actions = actions.clone();
     snapshots.on_delete_selected(move || {
         let Some(slot_id) = snapshot_state.borrow().selected_slot_id else {
             return;
         };
-        if busy.swap(true, Ordering::AcqRel) {
-            let _ = sender.send(ActionStatus {
-                message: tr!("正在处理数据，请稍后再试").to_owned(),
-                refresh: false,
-            });
+        let Some(action) = actions.begin_or_report() else {
             return;
-        }
-        let storage = Arc::clone(&storage);
-        let weak = weak.clone();
-        thread::spawn(move || {
-            let result = snapshot::run_heavy_task(|| {
-                match lock_storage(&storage)?.snapshots().delete(slot_id) {
-                    // The slot is deleted; only scrubbing its old data waits for retention.
-                    Err(timelens_storage::StorageError::SnapshotCleanupPending(error)) => {
-                        Ok((true, Some(error.to_string())))
-                    }
-                    result => Ok((result?, None)),
+        };
+        action.run_then(
+            weak.clone(),
+            move |storage| match storage.snapshots().delete(slot_id) {
+                // The slot is deleted; only scrubbing its old data waits for retention.
+                Err(timelens_storage::StorageError::SnapshotCleanupPending(error)) => {
+                    Ok((true, Some(error.to_string())))
                 }
-            })
-            .map_err(|error| error.to_string());
-            let _ = weak.upgrade_in_event_loop(move |window| {
+                result => Ok((result?, None)),
+            },
+            move |window, result| {
                 DELETE_SELECTED.with(|context| {
                     if let Some(context) = &*context.borrow() {
-                        context.busy.store(false, Ordering::Release);
                         finish_delete_selected(&window, context, slot_id, result);
                     }
                 });
-            });
-        });
+            },
+        );
     });
 }
 
@@ -250,7 +235,6 @@ fn finish_delete_selected(
         storage,
         ui_state,
         snapshot_state,
-        ..
     } = context;
     match result {
         Ok((true, postponed)) => {
@@ -359,17 +343,13 @@ fn install_grid(
 /// Deleting the ticked snapshots off the UI thread.
 fn install_delete_checked(
     window: &AppWindow,
-    storage: &Arc<Mutex<Storage>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
-    busy: &Arc<AtomicBool>,
-    sender: &mpsc::Sender<ActionStatus>,
+    actions: &Actions,
 ) {
     let snapshots = window.global::<SnapshotState>();
     let weak = window.as_weak();
-    let storage = Arc::clone(storage);
     let snapshot_state = Rc::clone(snapshot_state);
-    let busy = Arc::clone(busy);
-    let sender = sender.clone();
+    let actions = actions.clone();
     snapshots.on_delete_checked(move || {
         let Some(window) = weak.upgrade() else {
             return;
@@ -377,9 +357,12 @@ fn install_delete_checked(
         let snapshots = window.global::<SnapshotState>();
         let mut state = snapshot_state.borrow_mut();
         let ids = state.checked.iter().copied().collect::<Vec<_>>();
-        if ids.is_empty() || busy.swap(true, Ordering::AcqRel) {
+        if ids.is_empty() {
             return;
         }
+        let Some(action) = actions.begin() else {
+            return;
+        };
         if state
             .selected_slot_id
             .is_some_and(|id| state.checked.contains(&id))
@@ -393,15 +376,10 @@ fn install_delete_checked(
         snapshot_grid::tick_all(&mut state, false);
         snapshot_grid::show_ticks(&window, &state);
         snapshots.set_selecting(false);
-        let storage = Arc::clone(&storage);
-        let busy = Arc::clone(&busy);
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let result = snapshot::run_heavy_task(|| {
-                Ok(lock_storage(&storage)?.snapshots().delete_many(&ids)?)
-            });
-            busy.store(false, Ordering::Release);
-            let message = match result {
+        action.run(
+            true,
+            move |storage| Ok(storage.snapshots().delete_many(&ids)?),
+            |result| match result {
                 Ok(deletion) => {
                     let mut message = trn!(
                         deletion.deleted,
@@ -415,12 +393,8 @@ fn install_delete_checked(
                     message
                 }
                 Err(error) => tr!("批量删除失败：{}", error),
-            };
-            let _ = sender.send(ActionStatus {
-                message,
-                refresh: true,
-            });
-        });
+            },
+        );
     });
 }
 
@@ -431,22 +405,22 @@ fn install_capture(
     data_directory: &Path,
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
-    busy: &Arc<AtomicBool>,
+    actions: &Actions,
 ) {
     let snapshots = window.global::<SnapshotState>();
     let weak = window.as_weak();
     let capture_storage = Arc::clone(storage);
     let data_directory = data_directory.to_path_buf();
-    let busy = Arc::clone(busy);
+    let actions = actions.clone();
     let restore = Rc::new(Cell::new(false));
     let restore_after = Rc::clone(&restore);
     snapshots.on_capture_now(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        if busy.swap(true, Ordering::AcqRel) {
+        let Some(action) = actions.begin() else {
             return;
-        }
+        };
         // Timelens would otherwise photograph itself: step aside, let the
         // minimize animation finish, then capture.
         let shown = window.window().is_visible() && !window.window().is_minimized();
@@ -456,14 +430,13 @@ fn install_capture(
         }
         let storage = Arc::clone(&capture_storage);
         let data_directory = data_directory.clone();
-        let busy = Arc::clone(&busy);
         let weak = window.as_weak();
         Timer::single_shot(
             Duration::from_millis(if shown { 450 } else { 0 }),
             move || {
                 thread::spawn(move || {
                     let result = snapshot::capture_now(&storage, &data_directory);
-                    busy.store(false, Ordering::Release);
+                    drop(action);
                     let (message, slot) = match result {
                         Ok(summary) => (capture_message(&summary), summary.slot_utc_ms),
                         Err(error) => (tr!("拍摄失败：{}", error), 0),
@@ -569,18 +542,11 @@ fn install_exclusion(
 
 /// The capture policy: on or off, interval, which displays and how long
 /// images are kept.
-fn install_policy(
-    window: &AppWindow,
-    storage: &Arc<Mutex<Storage>>,
-    busy: &Arc<AtomicBool>,
-    sender: &mpsc::Sender<ActionStatus>,
-) {
+fn install_policy(window: &AppWindow, actions: &Actions) {
     let snapshots = window.global::<SnapshotState>();
     let change = |update: fn(&mut SnapshotPolicy, i32)| {
-        let storage = Arc::clone(storage);
-        let busy = Arc::clone(busy);
-        let sender = sender.clone();
-        move |value: i32| update_snapshot_policy(&storage, &busy, &sender, update, value)
+        let actions = actions.clone();
+        move |value: i32| update_snapshot_policy(&actions, update, value)
     };
     let toggle_enabled = change(|policy, _| policy.enabled = !policy.enabled);
     snapshots.on_toggle_enabled(move || toggle_enabled(0));
@@ -599,43 +565,27 @@ fn install_policy(
 /// Saves a policy change off the UI thread. Shortening how long images are kept
 /// deletes the older days' containers, which can take a while, so it waits for
 /// other long tasks there and reports through the action status.
-fn update_snapshot_policy(
-    storage: &Arc<Mutex<Storage>>,
-    busy: &Arc<AtomicBool>,
-    sender: &mpsc::Sender<ActionStatus>,
-    update: fn(&mut SnapshotPolicy, i32),
-    value: i32,
-) {
-    if busy.swap(true, Ordering::AcqRel) {
-        // The controls show the saved policy, which has not changed.
-        let _ = sender.send(ActionStatus {
-            message: tr!("正在处理数据，请稍后再试").to_owned(),
-            refresh: false,
-        });
+fn update_snapshot_policy(actions: &Actions, update: fn(&mut SnapshotPolicy, i32), value: i32) {
+    // While another action runs, the controls show the saved policy, which has
+    // not changed.
+    let Some(action) = actions.begin_or_report() else {
         return;
-    }
-    let storage = Arc::clone(storage);
-    let busy = Arc::clone(busy);
-    let sender = sender.clone();
-    thread::spawn(move || {
-        let result = snapshot::run_heavy_task(|| -> Result<()> {
-            let storage = lock_storage(&storage)?;
+    };
+    action.run(
+        true,
+        move |storage| {
             let mut policy = storage.snapshots().policy()?;
             update(&mut policy, value);
             storage.snapshots().set_policy(policy, unix_time_ms())?;
             snapshot::wake_scheduler();
             storage.maintenance().apply_retention(unix_time_ms())?;
             Ok(())
-        });
-        busy.store(false, Ordering::Release);
-        let _ = sender.send(ActionStatus {
-            message: match result {
-                Ok(()) => tr!("快照策略已更新；固定周期从现在重新开始").to_owned(),
-                Err(error) => tr!("快照策略失败：{}", error),
-            },
-            refresh: true,
-        });
-    });
+        },
+        |result| match result {
+            Ok(()) => tr!("快照策略已更新；固定周期从现在重新开始").to_owned(),
+            Err(error) => tr!("快照策略失败：{}", error),
+        },
+    );
 }
 
 pub(crate) fn refresh_snapshot_panel(

@@ -1,4 +1,5 @@
 //! Native presentation wiring. Storage remains the source of every displayed fact.
+use crate::background::Actions;
 use crate::i18n::{tr, trn};
 use crate::{
     AppWindow, CollectionAction, CollectionPage, CollectionState, DataState, Page, RangeState,
@@ -12,10 +13,7 @@ use slint::{ComponentHandle, Model};
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use timelens_storage::{RetentionPolicy, Storage, TimelineSnapshot};
 
@@ -56,7 +54,7 @@ pub fn install(
     window: &AppWindow,
     storage: Arc<Mutex<Storage>>,
     state: Rc<RefCell<UiState>>,
-    busy: Arc<AtomicBool>,
+    actions: Actions,
 ) {
     let shell = window.global::<ShellState>();
     let range = window.global::<RangeState>();
@@ -65,9 +63,9 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        let busy = Arc::clone(&busy);
+        let actions = actions.clone();
         range.on_horizon_selected(move |hours| {
-            if busy.load(Ordering::Acquire) || hours <= 0 {
+            if actions.running() || hours <= 0 {
                 return;
             }
             *state.borrow_mut() = UiState::recent_hours(i64::from(hours));
@@ -137,9 +135,9 @@ pub fn install(
         let weak = window.as_weak();
         let state = state.clone();
         let storage = storage.clone();
-        let busy = busy.clone();
+        let actions = actions.clone();
         range.on_date_selected(move |date| {
-            if busy.load(Ordering::Acquire) {
+            if actions.running() {
                 return;
             }
             let Some(w) = weak.upgrade() else {
@@ -164,9 +162,9 @@ pub fn install(
         let weak = window.as_weak();
         let state = state.clone();
         let storage = storage.clone();
-        let busy = busy.clone();
+        let actions = actions.clone();
         range.on_day_selected(move |offset| {
-            if busy.load(Ordering::Acquire) {
+            if actions.running() {
                 return;
             }
             let anchor = {
@@ -188,9 +186,9 @@ pub fn install(
         let weak = window.as_weak();
         let state = state.clone();
         let storage = storage.clone();
-        let busy = busy.clone();
+        let actions = actions.clone();
         range.on_today_selected(move || {
-            if busy.load(Ordering::Acquire) {
+            if actions.running() {
                 return;
             }
             let mut next = today_state();
@@ -205,9 +203,9 @@ pub fn install(
         let weak = window.as_weak();
         let state = state.clone();
         let storage = storage.clone();
-        let busy = busy.clone();
+        let actions = actions.clone();
         range.on_days_ago_selected(move |days| {
-            if busy.load(Ordering::Acquire) {
+            if actions.running() {
                 return;
             }
             let Some(mut next) = state_for_day(unix_time_ms(), -days.max(0)) else {
@@ -224,9 +222,9 @@ pub fn install(
         let weak = window.as_weak();
         let state = state.clone();
         let storage = storage.clone();
-        let busy = busy.clone();
+        let actions = actions.clone();
         range.on_time_range_selected(move |start, end| {
-            if busy.load(Ordering::Acquire) {
+            if actions.running() {
                 return;
             }
             let Some(w) = weak.upgrade() else {
