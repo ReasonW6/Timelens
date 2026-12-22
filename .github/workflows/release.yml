@@ -1,77 +1,83 @@
 name: Release
 
-# Push a tag such as v0.1.1 after bumping the version in Cargo.toml. The workflow
-# builds the installer and leaves a draft release to review and publish by hand.
+# Push a tag such as v0.1.1 after bumping the version in Cargo.toml and merging it. The
+# workflow builds the installer and leaves a draft release to review and publish by hand.
+#
+# The jobs are split by what they may do: the build runs every dependency's build script
+# with a read-only token, and only publish, which runs none of the repository's code, can
+# write. That limits what a bad dependency reaches; it does not vouch for the installer
+# itself, so try the draft before publishing it.
 on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-  # SQLCipher's vendored OpenSSL needs a native Perl; Git for Windows' Perl is not enough.
-  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
-  INNO_SETUP_VERSION: 7.0.2
-  # The file-hash in innosetup-7.0.2-x64.exe.issig, published beside the installer.
-  INNO_SETUP_SHA256: 5ad54ca3def786f8f4212552e54cc6d8d61329e2d24a1cfee0571d42c2684ff1
+permissions: {}
 
 jobs:
-  installer:
-    name: Build installer
-    runs-on: windows-latest
-    timeout-minutes: 90
+  check:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
+      # The whole history, to tell whether the tag is on main.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Check the tag matches Cargo.toml
-        shell: pwsh
+        id: version
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
-          }
-          "VERSION=$version" >> $env:GITHUB_ENV
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
-
-      - name: Build
-        run: cargo build --release --locked -p timelens-app -p timelens-collector
-
-      - name: Install Inno Setup
-        shell: pwsh
+      # Only merged commits are released. This guards against tagging the wrong commit by
+      # mistake: a tag on a commit that edits this file could leave the check out, so who
+      # may create v* tags is for a tag ruleset in the repository's settings.
+      - name: Check the tag is on main
         run: |
-          $tag = 'is-' + ($env:INNO_SETUP_VERSION -replace '\.', '_')
-          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
-          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:INNO_SETUP_VERSION-x64.exe" -OutFile $installer
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $env:INNO_SETUP_SHA256) {
-            throw 'The Inno Setup installer does not match its published hash'
-          }
-          $dir = Join-Path $env:RUNNER_TEMP 'innosetup'
-          Start-Process $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait
-          if (-not (Test-Path "$dir\ISCC.exe")) { throw 'Inno Setup did not install' }
-          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main: tag a commit that has been merged"
+            exit 1
+          fi
 
-      - name: Build installer
-        shell: pwsh
-        run: |
-          & $env:ISCC installer\Timelens.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $setup = "dist\Timelens-$env:VERSION-x64-setup.exe"
-          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          "SETUP=$setup" >> $env:GITHUB_ENV
-          "SETUP_SHA256=$hash" >> $env:GITHUB_ENV
+  installer:
+    name: Installer
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/installer.yml
+
+  publish:
+    name: Create draft release
+    needs: [check, installer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
 
       - name: Create draft release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          $name = Split-Path $env:SETUP -Leaf
-          $notes = "``$name`` SHA-256: ``$env:SETUP_SHA256``"
+          setup="Timelens-$VERSION-x64-setup.exe"
+          hash=$(sha256sum "$setup" | cut -d ' ' -f 1)
           # 0.x versions and versions with a suffix are previews.
-          $flags = @('--draft', '--verify-tag')
-          if ($env:VERSION -match '^0\.|-') { $flags += '--prerelease' }
-          gh release create $env:GITHUB_REF_NAME $env:SETUP --title "Timelens $env:VERSION" --notes $notes @flags
+          flags=(--draft --verify-tag)
+          case "$VERSION" in 0.* | *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "$setup" --title "Timelens $VERSION" \
+            --notes "\`$setup\` SHA-256: \`$hash\`" "${flags[@]}"

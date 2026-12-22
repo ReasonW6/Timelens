@@ -16,12 +16,15 @@ chrono.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 timelens-ipc = { path = "../timelens-ipc" }
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 zeroize.workspace = true
 zip.workspace = true
-tempfile.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

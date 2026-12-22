@@ -162,8 +162,8 @@ $env:OPENSSL_SRC_PERL = 'C:\path\to\perl.exe'
 
 # 与 CI 一致的检查
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --release -- --test-threads=2
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --release -- --test-threads=2
 
 # 构建并打安装包，产物在 dist\
 # 安装包的版本号取自 release 构建，release 构建又取自 Cargo.toml
