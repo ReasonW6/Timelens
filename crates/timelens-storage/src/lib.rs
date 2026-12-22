@@ -19,7 +19,9 @@ pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
     FocusSpans, normalize_folder,
 };
-pub use portable::{BackupInfo, BackupOptions, ExportFormat, PreparedRestore};
+pub use portable::{
+    BackupInfo, BackupOptions, ExportFormat, PreparedRestore, RESTORE_STAGE_PREFIX,
+};
 pub use recovery::RecoveryReport;
 pub use refusal::{Refusal, SwitchFailure, set_refusal_text};
 pub use relocation::RelocationStep;
@@ -431,19 +433,56 @@ impl Storage {
         Ok(())
     }
 
+    /// After the user deletes history, whose rows `secure_delete` already zeroed:
+    /// repack the database and fold back the WAL, so no older copy of them
+    /// (versions of rewritten rows, pages freed long ago) stays in the file
+    /// either. Only routine retention waits until a repack is worthwhile. The
+    /// deletion is already committed, so a repack that fails, as on a nearly
+    /// full disk, is reported here rather than as a failed deletion.
+    pub(crate) fn scrub_after_user_deletion(&self) {
+        if let Err(error) = self.compact() {
+            eprintln!("repacking after a deletion failed: {error}");
+        }
+    }
+
+    /// Repack only once enough pages are free to be worth it. A repack rewrites
+    /// the whole database and holds the storage lock meanwhile, so routine
+    /// cleanups leave small amounts of free space for SQLite to reuse. Returns
+    /// whether it repacked.
+    fn compact_if_worthwhile(&self) -> Result<bool> {
+        let page_size = self.database_pragma("page_size")?;
+        let free = self
+            .database_pragma("freelist_count")?
+            .saturating_mul(page_size);
+        let total = self
+            .database_pragma("page_count")?
+            .saturating_mul(page_size);
+        if free >= COMPACT_MIN_FREE_BYTES
+            || (free >= COMPACT_MIN_SHARE_BYTES && free.saturating_mul(4) >= total)
+        {
+            self.compact()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Bytes held by pages that still store data, excluding free pages and the WAL.
     fn live_database_bytes(&self) -> Result<u64> {
+        let live_pages = self
+            .database_pragma("page_count")?
+            .saturating_sub(self.database_pragma("freelist_count")?);
+        Ok(live_pages.saturating_mul(self.database_pragma("page_size")?))
+    }
+
+    /// A numeric pragma of the main database.
+    fn database_pragma(&self, name: &str) -> Result<u64> {
         // SQLCipher reports page_size as text, so every value is cast explicitly.
-        let pragma = |name: &str| -> Result<u64> {
-            let value: i64 = self.connection.query_row(
-                &format!("SELECT CAST({name} AS INTEGER) FROM pragma_{name}()"),
-                [],
-                |row| row.get(0),
-            )?;
-            Ok(value.max(0) as u64)
-        };
-        let live_pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
-        Ok(live_pages.saturating_mul(pragma("page_size")?))
+        let value: i64 = self.connection.query_row(
+            &format!("SELECT CAST({name} AS INTEGER) FROM pragma_{name}()"),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(value.max(0) as u64)
     }
 
     fn cleanup_before(&self, cutoff_utc_ms: i64, reason: &str) -> Result<CleanupOutcome> {
@@ -519,34 +558,24 @@ impl Storage {
 
         let mut availability_ids = Vec::new();
         if activity_items > 0 {
-            transaction.execute(
-                "INSERT INTO data_availability (
-                    data_class, status, started_utc_ms, ended_utc_ms, reason,
-                    item_count, released_bytes
-                 ) VALUES ('activity', 'cleaned', ?1, ?2, ?3, ?4, 0)",
-                params![
-                    activity_started.unwrap_or(cutoff_utc_ms),
-                    cutoff_utc_ms,
-                    reason,
-                    to_sql_u64(activity_items, "cleaned activity items")?
-                ],
-            )?;
-            availability_ids.push(transaction.last_insert_rowid());
+            availability_ids.push(record_cleanup(
+                &transaction,
+                "activity",
+                activity_started.unwrap_or(cutoff_utc_ms),
+                cutoff_utc_ms,
+                reason,
+                to_sql_u64(activity_items, "cleaned activity items")?,
+            )?);
         }
         if input_items > 0 {
-            transaction.execute(
-                "INSERT INTO data_availability (
-                    data_class, status, started_utc_ms, ended_utc_ms, reason,
-                    item_count, released_bytes
-                 ) VALUES ('input', 'cleaned', ?1, ?2, ?3, ?4, 0)",
-                params![
-                    input_started.unwrap_or(cutoff_utc_ms),
-                    cutoff_utc_ms,
-                    reason,
-                    to_sql_u64(input_items, "cleaned input items")?
-                ],
-            )?;
-            availability_ids.push(transaction.last_insert_rowid());
+            availability_ids.push(record_cleanup(
+                &transaction,
+                "input",
+                input_started.unwrap_or(cutoff_utc_ms),
+                cutoff_utc_ms,
+                reason,
+                to_sql_u64(input_items, "cleaned input items")?,
+            )?);
         }
         transaction.commit()?;
         Ok(CleanupOutcome {
@@ -559,6 +588,64 @@ impl Storage {
             availability_ids,
         })
     }
+}
+
+/// Free space that always makes a repack worthwhile.
+const COMPACT_MIN_FREE_BYTES: u64 = 8 * 1024 * 1024;
+/// Free space that makes a repack worthwhile once it is a quarter of the file.
+const COMPACT_MIN_SHARE_BYTES: u64 = 1024 * 1024;
+
+/// How far apart two retention cleanups of one kind may lie and still be one
+/// record. Everything before a cleanup's cutoff is gone, so the stretch between
+/// one cleanup's cutoff and the next cleanup's first removed row held nothing.
+const CLEANUP_MERGE_GAP_MS: i64 = 86_400_000;
+
+/// Record a retention cleanup. A cleanup that follows the latest one of the same
+/// kind within a day extends it, so cleanups as the cutoff moves on each run keep
+/// one record rather than one per run. Returns the record's id.
+fn record_cleanup(
+    transaction: &Transaction<'_>,
+    data_class: &str,
+    started_utc_ms: i64,
+    ended_utc_ms: i64,
+    reason: &str,
+    items: i64,
+) -> Result<i64> {
+    let previous = transaction
+        .query_row(
+            "SELECT availability_id FROM data_availability
+             WHERE data_class = ?1 AND status = 'cleaned' AND reason = ?4
+               AND ended_utc_ms >= ?2 - ?5 AND started_utc_ms <= ?3
+             ORDER BY ended_utc_ms DESC, availability_id DESC LIMIT 1",
+            params![
+                data_class,
+                started_utc_ms,
+                ended_utc_ms,
+                reason,
+                CLEANUP_MERGE_GAP_MS
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(availability_id) = previous {
+        transaction.execute(
+            "UPDATE data_availability SET
+                started_utc_ms = MIN(started_utc_ms, ?2),
+                ended_utc_ms = MAX(ended_utc_ms, ?3),
+                item_count = COALESCE(item_count, 0) + ?4
+             WHERE availability_id = ?1",
+            params![availability_id, started_utc_ms, ended_utc_ms, items],
+        )?;
+        return Ok(availability_id);
+    }
+    transaction.execute(
+        "INSERT INTO data_availability (
+            data_class, status, started_utc_ms, ended_utc_ms, reason,
+            item_count, released_bytes
+         ) VALUES (?1, 'cleaned', ?2, ?3, ?4, ?5, 0)",
+        params![data_class, started_utc_ms, ended_utc_ms, reason, items],
+    )?;
+    Ok(transaction.last_insert_rowid())
 }
 
 #[derive(Default)]
@@ -1564,12 +1651,18 @@ fn ingest_input_minute(
 ) -> Result<()> {
     validate_input_minute(event, minute)?;
     // A minute the user has deleted of its application since stays deleted;
-    // the daily counts never lose it, as they do not on deletion either.
+    // the daily counts never lose it, as they do not on deletion either. So does
+    // a minute of an application whose whole history the user just deleted,
+    // which took the application with it: it must not reject the collector's
+    // run. An application missing for any other reason still rejects the batch.
     let deleted = match &minute.focused_application_identity {
         Some(identity) => transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM deleted_application_stretches
              WHERE application_identity = ?1 AND started_utc_ms <= ?2
-               AND ended_utc_ms >= ?2 + 60000)",
+               AND ended_utc_ms >= ?2 + 60000)
+             OR (NOT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)
+                 AND EXISTS(SELECT 1 FROM deleted_application_stretches
+                     WHERE application_identity = ?1))",
             params![identity, minute.minute_started_at_utc_ms],
             |row| row.get::<_, bool>(0),
         )?,
@@ -2093,7 +2186,7 @@ fn migrate_database(
         check_integrity(&connection)?;
         connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         drop(connection);
-        copy_and_sync(database_path, backup_path)?;
+        copy_atomically(database_path, backup_path)?;
         connection = open_encrypted(database_path, key, false)?;
     }
 
@@ -2130,6 +2223,9 @@ fn recover_interrupted_migration(
     backup_path: &Path,
     key: &[u8],
 ) -> Result<()> {
+    // A copy cut short (by power loss or a full disk) never replaced anything.
+    remove_file_if_present(&partial_path(backup_path))?;
+    remove_file_if_present(&partial_path(database_path))?;
     if !backup_path.exists() {
         return Ok(());
     }
@@ -2138,7 +2234,23 @@ fn recover_interrupted_migration(
         return Ok(());
     }
 
-    let backup_version = inspect_database(backup_path, key)?;
+    let backup_version = match inspect_database(backup_path, key) {
+        Ok(version) => version,
+        // A copy cut short is not a database, or fails its integrity check. The
+        // database it was taken of then never changed, so when that one is
+        // populated and sound it is the one to keep. Any other failure, such as
+        // another program briefly holding the copy, leaves both as they are.
+        Err(error) if is_damage(&error) => {
+            let populated = database_path.metadata().is_ok_and(|m| m.len() > 0)
+                && inspect_database(database_path, key).is_ok_and(|version| version > 0);
+            if populated {
+                remove_file_if_present(backup_path)?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     match inspect_database(database_path, key) {
         Ok(current_version) if current_version >= backup_version => {
             remove_file_if_present(backup_path)?;
@@ -2146,6 +2258,19 @@ fn recover_interrupted_migration(
         _ => restore_backup(database_path, backup_path)?,
     }
     Ok(())
+}
+
+/// Whether opening a file failed because it is not a sound database, rather
+/// than because it could not be read just now.
+fn is_damage(error: &StorageError) -> bool {
+    match error {
+        StorageError::Integrity(_) => true,
+        StorageError::Sqlite(error) => matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        ),
+        _ => false,
+    }
 }
 
 fn inspect_database(path: &Path, key: &[u8]) -> Result<i64> {
@@ -2157,7 +2282,7 @@ fn inspect_database(path: &Path, key: &[u8]) -> Result<i64> {
 fn restore_backup(database_path: &Path, backup_path: &Path) -> Result<()> {
     remove_file_if_present(&wal_path(database_path))?;
     remove_file_if_present(&shm_path(database_path))?;
-    copy_and_sync(backup_path, database_path)?;
+    copy_atomically(backup_path, database_path)?;
     remove_file_if_present(backup_path)?;
     Ok(())
 }
@@ -2378,6 +2503,43 @@ fn copy_and_sync(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where a copy is written before it replaces `destination`.
+fn partial_path(destination: &Path) -> PathBuf {
+    let mut name = destination.as_os_str().to_owned();
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+/// Copy `source` over `destination` so that `destination` is either untouched or
+/// the whole, synced copy: the copy goes to a side file that replaces it only
+/// once complete. A copy cut short leaves only the side file, which is removed.
+fn copy_atomically(source: &Path, destination: &Path) -> Result<()> {
+    let partial = partial_path(destination);
+    let copied = copy_and_sync(source, &partial).and_then(|()| replace_file(&partial, destination));
+    if copied.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    copied
+}
+
+/// Move `from` over `to`, flushed to disk before returning.
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    let source = wide(from);
+    let destination = wide(to);
+    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 fn remove_file_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -2459,7 +2621,19 @@ impl Maintenance<'_> {
         Ok(())
     }
 
+    /// Apply the retention policies. Space freed by a routine cleanup is left
+    /// for reuse until enough of it is free to be worth repacking the database.
     pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
+        self.retention(now_utc_ms, false)
+    }
+
+    /// Apply the retention policies and, when anything was removed, repack the
+    /// database to return the freed space, as when the user runs a cleanup.
+    pub fn apply_retention_and_compact(&self, now_utc_ms: i64) -> Result<RetentionReport> {
+        self.retention(now_utc_ms, true)
+    }
+
+    fn retention(&self, now_utc_ms: i64, repack: bool) -> Result<RetentionReport> {
         let before_changes = self.storage.connection.total_changes();
         let policy = self.retention_policy()?;
         // Fold the WAL back first so the released-bytes figure does not count log
@@ -2506,9 +2680,18 @@ impl Maintenance<'_> {
             compacted = false;
         }
 
-        // Return every freed page to the file system, unless the last step already did.
-        if outcome.has_database_cleanup() && !compacted {
-            self.storage.compact()?;
+        // Return the freed pages to the file system, unless the last step already did.
+        if !compacted {
+            if repack {
+                // Asked for, a cleanup also returns space freed earlier.
+                if outcome.has_database_cleanup()
+                    || self.storage.database_pragma("freelist_count")? > 0
+                {
+                    self.storage.compact()?;
+                }
+            } else if outcome.has_database_cleanup() {
+                self.storage.compact_if_worthwhile()?;
+            }
         }
 
         if outcome.has_any_cleanup() {
@@ -2517,7 +2700,7 @@ impl Maintenance<'_> {
             outcome.report.released_bytes = outcome.report.released_bytes.saturating_add(released);
             if let Some(availability_id) = outcome.availability_ids.last() {
                 self.storage.connection.execute(
-                    "UPDATE data_availability SET released_bytes = ?2
+                    "UPDATE data_availability SET released_bytes = COALESCE(released_bytes, 0) + ?2
                      WHERE availability_id = ?1",
                     params![*availability_id, to_sql_u64(released, "released bytes")?],
                 )?;
@@ -2804,6 +2987,39 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM runtime_health", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn a_torn_migration_backup_does_not_block_an_intact_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage.maintenance().checkpoint().unwrap();
+        drop(storage);
+        let database_path = directory.path().join(DATABASE_FILE);
+        let backup_path = directory.path().join(BACKUP_FILE);
+        // The copy was cut short half way, and a side copy was left behind too.
+        let bytes = fs::read(&database_path).unwrap();
+        fs::write(&backup_path, &bytes[..bytes.len() / 2]).unwrap();
+        fs::write(partial_path(&backup_path), &bytes[..10]).unwrap();
+        let reopened = Storage::open(directory.path()).unwrap();
+        reopened.maintenance().verify_integrity().unwrap();
+        assert!(!backup_path.exists());
+        assert!(!partial_path(&backup_path).exists());
+    }
+
+    #[test]
+    fn copies_replace_their_destination_only_when_complete() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        fs::write(&destination, b"old").unwrap();
+        assert!(copy_atomically(&directory.path().join("missing"), &destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert!(!partial_path(&destination).exists());
+        fs::write(&source, b"new").unwrap();
+        copy_atomically(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(!partial_path(&destination).exists());
     }
 
     #[test]
@@ -3750,6 +3966,99 @@ mod tests {
         assert_eq!(ledger, 1);
         assert_eq!(cleanup_records, 2);
         assert_eq!(system_intervals, 0);
+    }
+
+    #[test]
+    fn retention_each_minute_extends_one_record_and_does_not_repack() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .maintenance()
+            .set_retention_policy(RetentionPolicy {
+                days: Some(1),
+                max_bytes: 100 * 1024 * 1024,
+            })
+            .unwrap();
+        let base = 1_699_999_980_000_i64;
+        for minute in 0..3 {
+            storage
+                .connection
+                .execute(
+                    "INSERT INTO input_minute_buckets(
+                        minute_started_utc_ms, timezone_offset_minutes, local_date,
+                        focused_application_identity, keyboard_count, left_click_count,
+                        middle_click_count, right_click_count
+                     ) VALUES (?1, 0, '2023-11-14', NULL, 1, 0, 0, 0)",
+                    params![base + minute * 60_000],
+                )
+                .unwrap();
+        }
+        let cleaned = || -> (i64, i64) {
+            storage
+                .connection
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(item_count), 0) FROM data_availability
+                     WHERE status = 'cleaned' AND data_class = 'input'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let day = 86_400_000;
+        let first = storage
+            .maintenance()
+            .apply_retention(base + day + 30_000)
+            .unwrap();
+        assert_eq!(first.input_items, 1);
+        assert_eq!(cleaned(), (1, 1));
+        // A minute later the cutoff has moved on by one row: the same record grows.
+        storage
+            .maintenance()
+            .apply_retention(base + day + 90_000)
+            .unwrap();
+        assert_eq!(cleaned(), (1, 2));
+        // With nothing past the cutoff, nothing is recorded.
+        storage
+            .maintenance()
+            .apply_retention(base + day + 90_000)
+            .unwrap();
+        assert_eq!(cleaned(), (1, 2));
+        // A small cleanup leaves its free pages for SQLite to reuse.
+        assert!(!storage.compact_if_worthwhile().unwrap());
+    }
+
+    #[test]
+    fn a_cleanup_the_user_runs_returns_free_space_left_by_earlier_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let (storage, _) = fragmented_storage(directory.path());
+        storage
+            .connection
+            .execute(
+                "DELETE FROM input_minute_buckets WHERE bucket_id % 3 = 0",
+                [],
+            )
+            .unwrap();
+        assert!(storage.database_pragma("freelist_count").unwrap() > 0);
+        // Routine retention with nothing past its cutoff leaves the pages alone.
+        storage
+            .maintenance()
+            .apply_retention(FRAGMENTED_START)
+            .unwrap();
+        assert!(storage.database_pragma("freelist_count").unwrap() > 0);
+        storage
+            .maintenance()
+            .apply_retention_and_compact(FRAGMENTED_START)
+            .unwrap();
+        assert_eq!(storage.database_pragma("freelist_count").unwrap(), 0);
+    }
+
+    #[test]
+    fn only_damage_lets_a_migration_backup_go() {
+        assert!(is_damage(&StorageError::Integrity("bad".into())));
+        assert!(!is_damage(&StorageError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "in use"
+        ))));
     }
 
     #[test]

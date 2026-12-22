@@ -20,6 +20,12 @@ struct Data {
     shown: (bool, bool, bool),
     /// The categories its category list offers after by folder and none.
     categories: Vec<i64>,
+    /// The application the page last showed, and where it stood in the list.
+    /// Actions go by it rather than by the list's index, which a choice that
+    /// could not be shown leaves pointing at another application.
+    selected: Option<(String, i32)>,
+    /// The category list's entry in effect for that application.
+    category_index: i32,
 }
 thread_local! {
     /// The stretch an activity's menu asks to delete next; the statistics
@@ -65,6 +71,10 @@ pub(crate) fn stretch_label(start: i64, end: i64) -> String {
 }
 fn lock(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
     s.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
+}
+/// The lock for an action on the UI thread: it never waits for a long task.
+fn lock_now(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
+    crate::storage_lock::lock_storage_now(s)
 }
 fn strings(values: impl IntoIterator<Item = String>) -> ModelRc<slint::SharedString> {
     Rc::new(VecModel::from(
@@ -152,30 +162,38 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
 /// A switch shows a rule on when any application merged into the one chosen
 /// has it, as the collector leaves out what any of them is excluded from.
 fn select(w: &AppWindow, d: &mut Data, s: &Storage, index: i32) -> Result<()> {
-    let (id, name) = d.apps.get(index as usize).context(tr!("请选择应用"))?;
+    let (id, name) = d
+        .apps
+        .get(index as usize)
+        .context(tr!("请选择应用"))?
+        .clone();
+    // Everything is read before anything is shown, so a failed read leaves the
+    // page as a whole on the application it showed before.
     let p = s.collection().policy()?;
     let shots = s.snapshots().exclusions()?;
-    let members = s.applications().merged_members(id)?;
+    let members = s.applications().merged_members(&id)?;
+    let windows = s.applications().deletion_impact(&id)?;
     let any = |has: &dyn Fn(&String) -> bool| members.iter().any(has);
-    d.shown = (
+    let shown = (
         any(&|m| p.activity.contains(m)),
         any(&|m| p.input.contains(m)),
         any(&|m| shots.contains(m)),
     );
+    // Reads its own data first, then shows it.
+    show_category(w, d, s, &id)?;
+    d.shown = shown;
     let g = w.global::<CollectionState>();
     g.set_app_index(index);
-    g.set_app_name(name.into());
-    g.set_activity(d.shown.0);
-    g.set_input(d.shown.1);
-    g.set_snapshots(d.shown.2);
-    let windows = s.applications().deletion_impact(id)?;
+    g.set_app_name(name.as_str().into());
+    g.set_activity(shown.0);
+    g.set_input(shown.1);
+    g.set_snapshots(shown.2);
     g.set_impact(trn!(windows, "将删除「{}」的 {} 个窗口实例。", name, windows).into());
-    let identity = id.clone();
-    show_category(w, d, s, &identity)?;
     g.set_delete_confirmed(false);
     g.set_merge_confirmed(false);
     g.set_merge_index(-1);
     g.set_merge_preview("".into());
+    d.selected = Some((id, index));
     Ok(())
 }
 /// The choice an entry of the category list makes: by folder, none, then the
@@ -217,6 +235,7 @@ fn show_category(w: &AppWindow, d: &mut Data, s: &Storage, identity: &str) -> Re
         ),
     };
     d.categories = categories.iter().map(|c| c.id).collect();
+    d.category_index = index;
     let g = w.global::<CollectionState>();
     g.set_category_options(strings(
         [tr!("按目录自动").to_owned(), tr!("未分类").to_owned()]
@@ -235,8 +254,12 @@ fn rule_change(on: bool, shown: bool) -> Option<bool> {
     if on || shown { Some(on) } else { None }
 }
 /// The rules two applications share once merged: each list takes both.
-fn merge_preview(d: &Data, s: &Storage, first: i32, second: i32) -> Result<String> {
-    let (a, a_name) = d.apps.get(first as usize).context(tr!("请选择应用"))?;
+fn merge_preview(d: &Data, s: &Storage, second: i32) -> Result<String> {
+    let (a, a_name) = d
+        .selected
+        .as_ref()
+        .and_then(|(id, _)| d.apps.iter().find(|(app, _)| app == id))
+        .context(tr!("请选择应用"))?;
     let (b, b_name) = d
         .apps
         .get(second as usize)
@@ -299,7 +322,7 @@ pub fn install(
                     None
                 };
                 let result = (|| {
-                    let s = lock(&storage)?;
+                    let s = lock_now(&storage)?;
                     let mut d = data.borrow_mut();
                     refresh(&w, &mut d, &s)?;
                     let index = d
@@ -334,15 +357,23 @@ pub fn install(
                 return;
             };
             let g = w.global::<CollectionState>();
-            let first = g.get_app_index();
-            let preview = if other == first {
-                tr!("不能和自己合并，请选择另一个应用。").to_owned()
-            } else {
-                lock(&storage)
-                    .and_then(|s| merge_preview(&data.borrow(), &s, first, other))
-                    .unwrap_or_else(|e| tr!("读取规则失败：{}", e))
+            let Some(first) = data.borrow().selected.as_ref().map(|(_, index)| *index) else {
+                return;
             };
-            g.set_merge_preview(preview.into());
+            let preview = if other == first {
+                Ok(tr!("不能和自己合并，请选择另一个应用。").to_owned())
+            } else {
+                lock_now(&storage).and_then(|s| merge_preview(&data.borrow(), &s, other))
+            };
+            match preview {
+                Ok(preview) => g.set_merge_preview(preview.into()),
+                Err(e) => {
+                    // Unread, the merge has no preview to confirm, so it is not chosen.
+                    g.set_merge_index(-1);
+                    g.set_merge_confirmed(false);
+                    g.set_merge_preview(tr!("读取规则失败：{}", e).into());
+                }
+            }
         });
     }
     {
@@ -353,7 +384,7 @@ pub fn install(
         w.global::<CollectionState>().on_opened(move || {
             if let Some(w) = weak.upgrade() {
                 let result = (|| {
-                    let s = lock(&storage)?;
+                    let s = lock_now(&storage)?;
                     let mut d = data.borrow_mut();
                     refresh(&w, &mut d, &s)?;
                     let index = timeline
@@ -384,12 +415,19 @@ pub fn install(
                     return;
                 };
                 let result = (|| {
-                    let s = lock(&storage)?;
+                    let s = match lock_now(&storage) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            // Unsaved, the list goes back to what is in effect.
+                            w.global::<CollectionState>()
+                                .set_category_index(data.borrow().category_index);
+                            return Err(e);
+                        }
+                    };
                     let mut d = data.borrow_mut();
-                    let g = w.global::<CollectionState>();
                     let id = d
-                        .apps
-                        .get(g.get_app_index() as usize)
+                        .selected
+                        .as_ref()
                         .map(|(id, _)| id.clone())
                         .context(tr!("请选择应用"))?;
                     let saved = category_choice(index, &d.categories)
@@ -416,10 +454,14 @@ pub fn install(
         w.global::<CollectionState>().on_choose(move |index| {
             if let Some(w) = weak.upgrade()
                 && let Err(e) =
-                    lock(&storage).and_then(|s| select(&w, &mut data.borrow_mut(), &s, index))
+                    lock_now(&storage).and_then(|s| select(&w, &mut data.borrow_mut(), &s, index))
             {
-                w.global::<CollectionState>()
-                    .set_status(tr!("读取统计失败：{}", e).into());
+                let g = w.global::<CollectionState>();
+                // The list goes back to the application the page still shows.
+                if let Some((_, shown)) = &data.borrow().selected {
+                    g.set_app_index(*shown);
+                }
+                g.set_status(tr!("读取统计失败：{}", e).into());
             }
         });
     }
@@ -439,10 +481,7 @@ pub fn install(
             return;
         }
         let d = state_data.borrow();
-        let id = d
-            .apps
-            .get(g.get_app_index() as usize)
-            .map(|(id, _)| id.clone());
+        let id = d.selected.as_ref().map(|(id, _)| id.clone());
         let other = d
             .apps
             .get(g.get_merge_index() as usize)

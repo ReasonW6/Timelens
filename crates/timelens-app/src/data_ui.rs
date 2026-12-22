@@ -268,8 +268,80 @@ enum Update {
     Failed(String),
     Canceled,
     Progress(f32, String),
-    Moved(String),
+    /// The message, and the data location it moved to.
+    Moved(String, String),
     MoveFailed(String),
+}
+
+/// Where a restore unpacks a backup before it is checked or installed: beside
+/// the data directory, which usually has the room, unless its parent takes no
+/// new directory (as under Program Files); then the control directory.
+fn stage_parent(storage: &Storage) -> PathBuf {
+    let parent = storage
+        .data_directory()
+        .parent()
+        .filter(|parent| crate::recovery::accepts_new_directory(parent))
+        .map_or_else(
+            || storage.control_directory().to_path_buf(),
+            Path::to_path_buf,
+        );
+    remember_stage_parent(storage.control_directory(), &parent);
+    parent
+}
+
+/// The control directory's list of other directories a restore unpacked into,
+/// so a restore cut short there is cleaned up too.
+const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
+
+/// Notes that a restore unpacks into `parent`, before it starts.
+pub fn remember_stage_parent(control: &Path, parent: &Path) {
+    if parent == control {
+        return;
+    }
+    let list = control.join(STAGE_PARENTS_FILE);
+    let mut parents = fs::read_to_string(&list).unwrap_or_default();
+    let line = parent.display().to_string();
+    if !parents.lines().any(|known| known == line) {
+        parents.push_str(&line);
+        parents.push('\n');
+        let _ = fs::create_dir_all(control).and_then(|()| fs::write(&list, parents));
+    }
+}
+
+/// What a restore cut short by the process ending left unpacked: a whole
+/// dataset with its key. Nothing restores at startup, so every one is stale,
+/// in the control directory, beside the data directory, or wherever a restore
+/// noted it unpacked.
+pub fn remove_stale_restore_stages(storage: &Storage) {
+    let list = storage.control_directory().join(STAGE_PARENTS_FILE);
+    let noted = fs::read_to_string(&list).unwrap_or_default();
+    let parents = [
+        Some(storage.control_directory().to_path_buf()),
+        storage.data_directory().parent().map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        noted
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from),
+    );
+    let _ = fs::remove_file(&list);
+    for parent in parents {
+        let Ok(entries) = fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(timelens_storage::RESTORE_STAGE_PREFIX));
+            if stale && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 }
 pub fn install(
     w: &AppWindow,
@@ -277,10 +349,12 @@ pub fn install(
     snapshots: Rc<RefCell<SnapshotUiState>>,
 ) {
     let stage = Arc::new(Mutex::new(None::<PreparedRestore>));
-    let ui_storage = Arc::clone(&storage);
+    // The control directory never changes while Timelens runs.
+    let mut control_directory = None;
     if let Ok(s) = lock(&storage) {
         w.global::<DataState>()
             .set_current_directory(s.data_directory().display().to_string().into());
+        control_directory = Some(s.control_directory().to_path_buf());
     }
     let (sender, receiver) = mpsc::channel();
     let weak = w.as_weak();
@@ -327,7 +401,7 @@ pub fn install(
         if action == 10 {
             let result: Result<()> = (|| {
                 use std::os::windows::process::CommandExt;
-                let control = lock(&storage)?.control_directory().to_path_buf();
+                let control = control_directory.clone().context(tr!("存储锁不可用"))?;
                 std::process::Command::new(std::env::current_exe()?)
                     .args(["--recover", "--data-dir"])
                     .arg(control)
@@ -381,10 +455,7 @@ pub fn install(
                                         password,
                                     },
                                 )?;
-                                s.data_directory()
-                                    .parent()
-                                    .context(tr!("数据父目录不可用"))?
-                                    .to_path_buf()
+                                stage_parent(&s)
                             };
                             // Read the backup back, as a restore would, before
                             // calling it done; a typo in the password shows now.
@@ -402,11 +473,7 @@ pub fn install(
                         })
                     }
                     3 => crate::snapshot::run_heavy_task(|| {
-                        let parent = lock(&storage)?
-                            .data_directory()
-                            .parent()
-                            .context(tr!("数据父目录不可用"))?
-                            .to_path_buf();
+                        let parent = stage_parent(&*lock(&storage)?);
                         let prepared = Storage::prepare_restore(&path, password, &parent)?;
                         let created = chrono::Local
                             .timestamp_millis_opt(prepared.info.created_utc_ms)
@@ -503,11 +570,11 @@ pub fn install(
                                         remaining
                                     )
                                 };
-                                Ok(tr!("数据现在保存在：\n{}\n{}", location, suffix))
+                                Ok((tr!("数据现在保存在：\n{}\n{}", location, suffix), location))
                             })
                         })();
                         Ok(match moved {
-                            Ok(message) => Update::Moved(message),
+                            Ok((message, location)) => Update::Moved(message, location),
                             Err(error) => Update::MoveFailed(tr!(
                                 "{}\n原来的数据没有改动，Timelens 会继续使用原位置。",
                                 format!("{error:#}")
@@ -537,14 +604,12 @@ pub fn install(
                     g.set_move_progress(fraction);
                     g.set_move_step(label.into());
                 }
-                Update::Moved(message) => {
+                Update::Moved(message, location) => {
                     g.set_move_progress(1.0);
                     g.set_move_message(message.into());
                     g.set_move_phase(2);
                     g.set_destination("".into());
-                    if let Ok(s) = lock(&ui_storage) {
-                        g.set_current_directory(s.data_directory().display().to_string().into());
-                    }
+                    g.set_current_directory(location.into());
                 }
                 Update::MoveFailed(message) => {
                     g.set_move_message(message.into());
@@ -570,10 +635,8 @@ pub fn install(
                     g.set_replace_confirmed(false);
                 }
                 Update::Done(message) => {
+                    // A restore replaces the dataset where it is; the location stays.
                     g.set_status(message.into());
-                    if let Ok(s) = lock(&ui_storage) {
-                        g.set_current_directory(s.data_directory().display().to_string().into());
-                    }
                     g.set_restore_ready(false);
                     g.set_password("".into());
                     g.set_password_again("".into());
@@ -592,4 +655,24 @@ pub fn install(
 /// Wakes the UI thread to apply what a worker sent.
 fn updates_ready(window: &slint::Weak<AppWindow>) {
     let _ = window.upgrade_in_event_loop(|w| w.global::<DataState>().invoke_updates_ready());
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    #[test]
+    fn stage_parents_are_noted_once_and_the_control_directory_never() {
+        let control = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        remember_stage_parent(control.path(), control.path());
+        assert!(!control.path().join(STAGE_PARENTS_FILE).exists());
+        remember_stage_parent(control.path(), elsewhere.path());
+        remember_stage_parent(control.path(), elsewhere.path());
+        let noted = fs::read_to_string(control.path().join(STAGE_PARENTS_FILE)).unwrap();
+        assert_eq!(
+            noted.lines().collect::<Vec<_>>(),
+            [elsewhere.path().display().to_string()]
+        );
+    }
 }

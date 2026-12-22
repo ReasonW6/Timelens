@@ -58,18 +58,34 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
     let window = RecoveryWindow::new()?;
     crate::i18n::apply_interface(&window.global::<crate::Theme>());
     window.set_source(source.display().to_string().into());
-    window.set_destination(
-        source
-            .parent()
-            .unwrap_or(control)
-            .join(format!(
-                "Timelens-recovery-{}",
-                chrono::Local::now().format("%Y%m%d-%H%M%S")
-            ))
-            .display()
-            .to_string()
-            .into(),
+    // The control directory to start with; beside the damaged dataset once a
+    // check off this thread (a disconnected network drive can take long) finds
+    // that its parent takes a new directory, unless one was chosen meanwhile.
+    let name = format!(
+        "Timelens-recovery-{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
     );
+    let initial = control.join(&name).display().to_string();
+    window.set_destination(initial.as_str().into());
+    // Once any action starts, the location it used stays the one shown.
+    let acted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(parent) = source.parent().map(Path::to_path_buf) {
+        let weak = window.as_weak();
+        let acted = Arc::clone(&acted);
+        std::thread::spawn(move || {
+            if accepts_new_directory(&parent) {
+                let beside = parent.join(&name).display().to_string();
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    if !acted.load(std::sync::atomic::Ordering::Acquire)
+                        && !window.get_busy()
+                        && window.get_destination() == initial.as_str()
+                    {
+                        window.set_destination(beside.into());
+                    }
+                });
+            }
+        });
+    }
     window.set_detail(detail.as_str().into());
     window.set_upgrade(upgrade);
     let candidate = Arc::new(Mutex::new(None::<Storage>));
@@ -79,6 +95,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
     let weak = window.as_weak();
     window.on_action(move|action|{
         let Some(w)=weak.upgrade()else{return;};if w.get_busy(){return;}
+        acted.store(true,std::sync::atomic::Ordering::Release);
         let source=PathBuf::from(w.get_source().as_str());
         let destination=PathBuf::from(w.get_destination().as_str());
         let archive=PathBuf::from(w.get_archive().as_str());
@@ -109,6 +126,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 let parent=destination.parent().context(tr!("新目录无效"))?;std::fs::create_dir_all(parent)?;
                 match action {
                     1=>{
+                        crate::data_ui::remember_stage_parent(&control,parent);
                         let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
                         let mut storage=Storage::open(&destination)?;
                         storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
@@ -171,4 +189,16 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
         .borrow_mut()
         .take()
         .ok_or_else(|| anyhow!(tr!("用户关闭了数据恢复窗口；原件仍保留")))
+}
+
+/// Whether the user can create a directory in `parent`. The probe has a fixed
+/// name, so one left behind by an earlier check is removed by the next.
+pub(crate) fn accepts_new_directory(parent: &Path) -> bool {
+    let probe = parent.join("timelens-write-probe");
+    let _ = std::fs::remove_dir(&probe);
+    if std::fs::create_dir(&probe).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_dir(&probe);
+    true
 }

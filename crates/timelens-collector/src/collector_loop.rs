@@ -12,9 +12,9 @@ use std::{
 use anyhow::Result;
 use timelens_ipc::{
     COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, COLLECTOR_STOP_REQUEST_FILE,
-    CollectorEvent, MonitoringGap, MonitoringGapReason, SingleInstanceGuard,
-    TrayTransition as ProtocolTrayTransition, TrayTransitionKind as ProtocolTrayTransitionKind,
-    WindowTransition as ProtocolWindowTransition,
+    COLLECTOR_STOP_SHUTDOWN, CollectorEvent, MonitoringGap, MonitoringGapReason,
+    SingleInstanceGuard, TrayTransition as ProtocolTrayTransition,
+    TrayTransitionKind as ProtocolTrayTransitionKind, WindowTransition as ProtocolWindowTransition,
     WindowTransitionKind as ProtocolWindowTransitionKind, collector_event, new_collector_run_id,
 };
 use timelens_observer::{InputMonitor, TrayPresence, WinEventMonitor, WindowObservation};
@@ -148,8 +148,8 @@ impl CollectorLoop {
     pub(crate) fn run(mut self) -> Result<()> {
         loop {
             self.repair_delivery()?;
-            if self.take_stop_request()? {
-                return self.stop();
+            if let Some(shutdown) = self.take_stop_request()? {
+                return self.stop(shutdown);
             }
             if self.reset_request_path.exists() {
                 self.pause_for_reset()?;
@@ -191,19 +191,24 @@ impl CollectorLoop {
         Ok(())
     }
 
-    /// Whether the core asked the collector to stop; the request is consumed.
-    fn take_stop_request(&self) -> Result<bool> {
+    /// Whether the core asked the collector to stop, and whether that is because
+    /// Windows is shutting down; the request is consumed.
+    fn take_stop_request(&self) -> Result<Option<bool>> {
         let stop = self.data_directory.join(COLLECTOR_STOP_REQUEST_FILE);
         if !stop.is_file() {
-            return Ok(false);
+            return Ok(None);
         }
+        // An unreadable request is still a stop, but never claims a system end.
+        let shutdown = fs::read(&stop).is_ok_and(|reason| is_shutdown_request(&reason));
         fs::remove_file(stop)?;
-        Ok(true)
+        Ok(Some(shutdown))
     }
 
     /// Ends the run: counts the last input, closes every open window and tray
-    /// application, then gives delivery a moment to empty the spool.
-    fn stop(mut self) -> Result<()> {
+    /// application, then gives delivery a moment to empty the spool. Only a
+    /// Windows shutdown or restart records a system end marker; any other stop
+    /// leaves the next run to record a collector restart gap.
+    fn stop(mut self, shutdown: bool) -> Result<()> {
         self.drain_input()?;
         // Nothing after this point is counted, so release the input hooks now.
         drop(self.input_monitor);
@@ -240,7 +245,15 @@ impl CollectorLoop {
                 },
             )),
         }));
-        events.push(system_interval("system_end", now, mono)?);
+        // Close the system state in progress so the time up to the stop stays observed.
+        events.push(self.filter.current_system_interval(
+            now,
+            mono,
+            local_time_facts(now)?.timezone_offset_minutes,
+        ));
+        if shutdown {
+            events.push(system_interval("system_end", now, mono)?);
+        }
         queue_events(
             &self.spool,
             &self.delivery_wake,
@@ -452,6 +465,11 @@ fn lock(spool: &Mutex<PendingSpool>) -> Result<std::sync::MutexGuard<'_, Pending
         .map_err(|_| anyhow::anyhow!("spool lock poisoned"))
 }
 
+/// Only the core's shutdown request (sent on WM_ENDSESSION) is a system end.
+fn is_shutdown_request(contents: &[u8]) -> bool {
+    contents.trim_ascii() == COLLECTOR_STOP_SHUTDOWN
+}
+
 /// A zero-length system interval of `kind` at `now`.
 fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
     Ok(CollectorEvent {
@@ -466,4 +484,18 @@ fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
             },
         )),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shutdown_request_is_a_system_end() {
+        assert!(is_shutdown_request(COLLECTOR_STOP_SHUTDOWN));
+        assert!(is_shutdown_request(b"shutdown\r\n"));
+        assert!(!is_shutdown_request(timelens_ipc::COLLECTOR_STOP_QUIT));
+        assert!(!is_shutdown_request(b""));
+        assert!(!is_shutdown_request(b"garbage"));
+    }
 }

@@ -75,6 +75,11 @@ use timeline_ui::refresh_timeline;
 
 slint::include_modules!();
 
+/// How often the maintenance thread runs the daily integrity check when due and
+/// the retention cleanup. Snapshots and settings changes clean up on their own,
+/// so history past its retention lingers at most this long.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// Timelens runs as the signed-in user; only the collector is elevated.
 fn require_ordinary_privilege() -> Result<()> {
     use windows_sys::Win32::{
@@ -213,6 +218,7 @@ fn run() -> Result<()> {
         options.recover,
     )?;
     storage.set_control_directory(&control_directory)?;
+    data_ui::remove_stale_restore_stages(&storage);
     let data_directory = storage.data_directory().to_path_buf();
     let retention = storage
         .maintenance()
@@ -283,13 +289,28 @@ fn run() -> Result<()> {
     let maintenance_storage = Arc::clone(&storage);
     thread::spawn(move || {
         loop {
-            let _ = snapshot::run_heavy_task(|| {
-                let s = lock_storage(&maintenance_storage)?;
-                s.maintenance().periodic_integrity_check(unix_time_ms())?;
-                s.maintenance().apply_retention(unix_time_ms())?;
+            // Each step runs on its own, so one that fails (as the integrity check
+            // does on a quarantined dataset) does not skip the other; failures are
+            // recorded instead of dropped.
+            let checked = snapshot::run_heavy_task(|| {
+                lock_storage(&maintenance_storage)?
+                    .maintenance()
+                    .periodic_integrity_check(unix_time_ms())?;
                 Ok(())
             });
-            thread::sleep(Duration::from_secs(60));
+            if let Err(error) = checked {
+                diagnostics::record(&format!("periodic integrity check failed: {error:#}"));
+            }
+            let cleaned = snapshot::run_heavy_task(|| {
+                lock_storage(&maintenance_storage)?
+                    .maintenance()
+                    .apply_retention(unix_time_ms())?;
+                Ok(())
+            });
+            if let Err(error) = cleaned {
+                diagnostics::record(&format!("retention cleanup failed: {error:#}"));
+            }
+            thread::sleep(MAINTENANCE_INTERVAL);
         }
     });
 

@@ -930,9 +930,9 @@ msgstr "데이터베이스 버전이 백업 목록과 다릅니다"
 msgid "数据库状态写入失败：{}"
 msgstr "데이터베이스 상태 쓰기 실패: {}"
 
-#: data_ui.rs
-msgid "数据父目录不可用"
-msgstr "상위 데이터 폴더 사용 불가"
+#: storage_errors.rs
+msgid "数据库超过备份能恢复的大小（512 MiB），导出的备份将无法恢复。请先清理旧数据或缩短保留期后再导出"
+msgstr "데이터베이스가 백업으로 복원할 수 있는 크기(512 MiB)를 넘어서 내보낸 백업을 복원할 수 없습니다. 오래된 데이터를 정리하거나 보관 기간을 줄인 뒤 다시 내보내세요"
 
 #: data_ui.rs
 msgid "数据现在保存在：\n{}\n{}"
@@ -1182,6 +1182,10 @@ msgstr "준비 중…"
 #: data_ui.rs
 msgid "正在切换到新位置…"
 msgstr "새 위치로 전환하는 중…"
+
+#: snapshot_ui.rs storage_lock.rs
+msgid "正在处理数据，请稍后再试"
+msgstr "데이터를 처리하고 있습니다. 잠시 후 다시 시도하세요"
 
 #: data_ui.rs qa.rs
 msgid "正在复制 {} / {}"

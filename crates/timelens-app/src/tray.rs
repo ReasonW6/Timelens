@@ -16,6 +16,15 @@ const CALLBACK: u32 = WM_APP + 27;
 const SHOW: u32 = WM_APP + 28;
 const STOP: u32 = WM_APP + 29;
 const TIP: u32 = WM_APP + 30;
+/// Retries adding the tray icon while the notification area is not ready yet,
+/// as at sign-in before Explorer has started.
+const ADD_ICON_TIMER: usize = 1;
+/// The first retry's delay; each further retry waits twice as long.
+const ADD_ICON_RETRY_MS: u32 = 2_000;
+/// After this many retries the timer stops: Explorer's TaskbarCreated
+/// broadcast adds the icon once a notification area appears.
+const ADD_ICON_RETRIES: u32 = 6;
+static ADD_ICON_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The file whose presence says the hide-to-tray notice was already shown.
 pub const EXPLAINED_FILE: &str = "tray-explained.txt";
 static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -60,7 +69,10 @@ enum Event {
     SetPaused(bool),
     PauseFor(i32),
     Capture,
-    Quit,
+    /// `shutdown` is true only when Windows itself is ending the session.
+    Quit {
+        shutdown: bool,
+    },
     QuitReady,
     QuitFailed(String),
     /// A system setting such as the light or dark theme changed.
@@ -168,7 +180,7 @@ fn menu_event(selected: i32, state: &CollectionMenu) -> Option<Event> {
     match selected {
         1 => Some(Event::Open),
         2 if !state.busy => Some(Event::SetPaused(false)),
-        3 => Some(Event::Quit),
+        3 => Some(Event::Quit { shutdown: false }),
         4 => Some(Event::Capture),
         id if !state.busy => pauses()
             .iter()
@@ -240,6 +252,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             crate::snapshot::wake_scheduler();
             1
         }
+        WM_TIMER if w == ADD_ICON_TIMER => {
+            add_icon(hwnd);
+            0
+        }
         WM_TIMECHANGE | WM_SETTINGCHANGE => {
             crate::snapshot::wake_scheduler();
             crate::history::invalidate();
@@ -250,8 +266,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION if w != 0 => {
             // This native message thread can wait while Slint, IPC and the
-            // shutdown worker continue flushing on their own threads.
-            emit(Event::Quit);
+            // shutdown worker continue flushing on their own threads. Only a
+            // shutdown or restart is a system end: signing out and Restart
+            // Manager closing applications leave Windows running.
+            let flags = l as u32;
+            emit(Event::Quit {
+                shutdown: flags & (ENDSESSION_LOGOFF | ENDSESSION_CLOSEAPP) == 0,
+            });
             let started = std::time::Instant::now();
             while !SHUTDOWN_READY.load(std::sync::atomic::Ordering::Acquire)
                 && started.elapsed() < std::time::Duration::from_secs(4)
@@ -265,7 +286,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         STOP => {
-            emit(Event::Quit);
+            emit(Event::Quit { shutdown: false });
             0
         }
         TIP => {
@@ -308,7 +329,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     // Open command activates the main window on the UI thread.
                     PostMessageW(hwnd, WM_NULL, 0, 0);
                     match menu_event(selected, &state) {
-                        Some(Event::Quit) if !confirm_quit(hwnd) => {}
+                        Some(Event::Quit { .. }) if !confirm_quit(hwnd) => {}
                         Some(event) => emit(event),
                         None => {}
                     }
@@ -354,10 +375,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             // SAFETY: The temporary wide string is NUL-terminated and outlives the call.
             let restart = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
             if message == restart {
-                // SAFETY: The notification data is a temporary that outlives the call.
-                unsafe {
-                    Shell_NotifyIconW(NIM_ADD, &notification_data(hwnd));
-                }
+                add_icon(hwnd);
                 0
             } else {
                 // SAFETY: Passes the window procedure's own arguments on unchanged.
@@ -366,6 +384,54 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
     }
 }
+/// Adds the tray icon. Until that succeeds a timer retries with growing delays
+/// for a while; Explorer's TaskbarCreated broadcast also adds it again whenever
+/// the taskbar (re)starts.
+fn add_icon(hwnd: HWND) {
+    use std::sync::atomic::Ordering;
+    let data = notification_data(hwnd);
+    // SAFETY: The notification data is a local that outlives the calls. A busy
+    // Explorer can report a failed add that did take effect; then the icon is
+    // already there and modifying it succeeds.
+    let present = unsafe {
+        Shell_NotifyIconW(NIM_ADD, &data) != 0 || Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+    };
+    let attempts = if present {
+        ADD_ICON_ATTEMPTS.store(0, Ordering::Relaxed);
+        None
+    } else {
+        Some(ADD_ICON_ATTEMPTS.fetch_add(1, Ordering::Relaxed))
+    };
+    // SAFETY: The timer belongs to this thread's window; setting an existing one
+    // replaces it and killing a missing one just fails.
+    unsafe {
+        match attempts {
+            Some(done) if done < ADD_ICON_RETRIES => {
+                SetTimer(hwnd, ADD_ICON_TIMER, ADD_ICON_RETRY_MS << done, None);
+            }
+            _ => {
+                KillTimer(hwnd, ADD_ICON_TIMER);
+            }
+        }
+    }
+}
+
+/// Asks the collector to stop. Only a Windows shutdown or restart is a system
+/// end marker. The request appears whole, so the collector never reads it half
+/// written.
+fn write_stop_request(stop: &std::path::Path, shutdown: bool) -> std::io::Result<()> {
+    let pending = stop.with_extension("pending");
+    std::fs::write(
+        &pending,
+        if shutdown {
+            timelens_ipc::COLLECTOR_STOP_SHUTDOWN
+        } else {
+            timelens_ipc::COLLECTOR_STOP_QUIT
+        },
+    )?;
+    std::fs::rename(&pending, stop)
+}
+
 pub fn activate_existing(stop: bool) -> bool {
     // SAFETY: The class name is a temporary NUL-terminated string; window handles and process ids are passed by value, and a vanished window only makes the calls fail.
     unsafe {
@@ -447,8 +513,10 @@ pub fn install(
             return;
         }
         WINDOW.store(hwnd as isize, std::sync::atomic::Ordering::Release);
-        let added = Shell_NotifyIconW(NIM_ADD, &notification_data(hwnd)) != 0;
-        let _ = ready_sender.send(added);
+        // The notification area may not be ready yet, as at sign-in: Timelens
+        // keeps running and the icon follows once it can be added.
+        add_icon(hwnd);
+        let _ = ready_sender.send(true);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -512,7 +580,7 @@ pub fn install(
                         w.invoke_snapshot_capture_now();
                     }
                 }
-                Event::Quit => {
+                Event::Quit { shutdown } => {
                     if quitting.get() {
                         continue;
                     }
@@ -529,7 +597,7 @@ pub fn install(
                                 s.control_directory()
                                     .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE)
                             };
-                            std::fs::write(&stop, b"stop")?;
+                            write_stop_request(&stop, shutdown)?;
                             let start = std::time::Instant::now();
                             loop {
                                 if let Ok(_collector) =
@@ -578,10 +646,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stop_request_says_whether_windows_is_shutting_down() {
+        let directory = tempfile::tempdir().unwrap();
+        let stop = directory
+            .path()
+            .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE);
+        write_stop_request(&stop, false).unwrap();
+        assert_eq!(
+            std::fs::read(&stop).unwrap(),
+            timelens_ipc::COLLECTOR_STOP_QUIT
+        );
+        // A request already waiting is replaced, and no side file stays.
+        write_stop_request(&stop, true).unwrap();
+        assert_eq!(
+            std::fs::read(&stop).unwrap(),
+            timelens_ipc::COLLECTOR_STOP_SHUTDOWN
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn menu_commands_pause_resume_capture_and_quit() {
         let running = CollectionMenu::default();
         assert_eq!(menu_event(1, &running), Some(Event::Open));
-        assert_eq!(menu_event(3, &running), Some(Event::Quit));
+        assert_eq!(
+            menu_event(3, &running),
+            Some(Event::Quit { shutdown: false })
+        );
         assert_eq!(menu_event(4, &running), Some(Event::Capture));
         assert_eq!(menu_event(10, &running), Some(Event::PauseFor(15)));
         assert_eq!(menu_event(13, &running), Some(Event::PauseFor(-1)));

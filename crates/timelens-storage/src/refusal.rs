@@ -70,6 +70,8 @@ pub enum Refusal {
     RestoreCopyIncomplete,
     /// A backup file exceeds the size limit.
     BackupFileTooLarge,
+    /// The database is larger than a backup can restore, so an export would be unrestorable.
+    BackupDatabaseTooLarge,
     /// A backup file unpacks to more than the limit.
     BackupFileExpandsTooFar,
     /// The backup is missing a required file.

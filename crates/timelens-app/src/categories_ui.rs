@@ -50,10 +50,6 @@ pub fn name(category: &Category) -> String {
     .to_owned()
 }
 
-fn lock(storage: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
-    storage.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
-}
-
 /// A new name checked against the limit and the other categories' names.
 fn checked_name(text: &str, categories: &[Category], renamed: Option<i64>) -> Result<String> {
     let text = text.trim();
@@ -147,7 +143,7 @@ fn apply(
     change: impl FnOnce(&Storage) -> Result<Option<String>>,
 ) {
     let state = window.global::<CategoryState>();
-    let storage = match lock(storage) {
+    let storage = match crate::storage_lock::lock_storage_now(storage) {
         Ok(storage) => storage,
         Err(error) => {
             state.set_status(tr!("保存失败：{}", error).into());
@@ -218,7 +214,9 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
             };
             let state = window.global::<CategoryState>();
             state.set_confirm_delete(-1);
-            if let Err(error) = lock(&storage).and_then(|storage| show(&storage)) {
+            if let Err(error) =
+                crate::storage_lock::lock_storage_now(&storage).and_then(|storage| show(&storage))
+            {
                 state.set_status(tr!("读取分类失败：{}", error).into());
             }
         });

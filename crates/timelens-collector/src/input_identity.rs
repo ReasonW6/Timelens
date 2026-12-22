@@ -158,10 +158,50 @@ impl InputIdentities {
                     .then_some(identity),
                 anonymous_only,
             }
+        } else if let Some(resolved) = self.same_process(sample, policy) {
+            resolved
         } else {
             ResolvedInput { identity: None, anonymous_only: self.retired.get(&(sample.window_id, sample.window_process_id))
                 .is_some_and(|retired| matches!(retired, Attribution::Ambiguous(versions) if versions.iter().any(|id| policy.input.contains(id.as_ref())))) }
         }
+    }
+
+    /// Input in an owned window whose owner chain ends at a window that is not
+    /// tracked, such as a dialog whose owner is a hidden window. Its process is
+    /// only consulted for privacy: when any window of the process is input
+    /// excluded, the input stays anonymous. It is never attributed this way,
+    /// because the observer marks a window focused only when the owner chain
+    /// reaches it, and the shell's own dialogs (the Run box) share a process
+    /// with File Explorer windows.
+    fn same_process(
+        &self,
+        sample: &InputSample,
+        policy: &timelens_ipc::privacy::Policy,
+    ) -> Option<ResolvedInput<'_>> {
+        if !sample.owned || sample.window_process_id == 0 {
+            return None;
+        }
+        let pid = sample.window_process_id;
+        let current = self
+            .current
+            .iter()
+            .filter(|((_, process_id), _)| *process_id == pid)
+            .map(|(_, window)| &window.identity);
+        let retired = self
+            .retired
+            .iter()
+            .filter(|((_, process_id), _)| *process_id == pid)
+            .flat_map(|(_, attribution)| match attribution {
+                Attribution::Known(identity) => std::slice::from_ref(identity),
+                Attribution::Ambiguous(versions) => versions.as_slice(),
+            });
+        current
+            .chain(retired)
+            .any(|identity| policy.input.contains(identity.as_ref()))
+            .then_some(ResolvedInput {
+                identity: None,
+                anonymous_only: true,
+            })
     }
 
     #[cfg(test)]
@@ -233,6 +273,7 @@ mod tests {
             minute_started_at_utc_ms: 1_700_000_000_000,
             window_id: 10,
             window_process_id: pid,
+            owned: false,
             kind: InputSampleKind::Mouse(MouseButton::Left),
             count: 1,
         }
@@ -266,6 +307,75 @@ mod tests {
         ids.settled();
         assert_eq!(ids.identity(&sample(1)), Some("new"));
         assert!(!ids.anonymous_only(&sample(1), &policy));
+    }
+
+    #[test]
+    fn input_in_an_owned_dialog_keeps_its_process_exclusions() {
+        let ids = InputIdentities::from_windows(&[window(1, "vault")]);
+        // The dialog's owner chain ends at a hidden window that is not tracked.
+        let dialog = InputSample {
+            window_id: 99,
+            owned: true,
+            ..sample(1)
+        };
+        let mut policy = timelens_ipc::privacy::Policy::default();
+        let resolved = ids.resolve(&dialog, &policy);
+        assert!(resolved.identity.is_none() && !resolved.anonymous_only);
+        policy.input.insert("vault".into());
+        let resolved = ids.resolve(&dialog, &policy);
+        assert!(resolved.identity.is_none());
+        assert!(resolved.anonymous_only);
+        // A window of another process is not affected.
+        let other = InputSample {
+            window_id: 99,
+            owned: true,
+            ..sample(2)
+        };
+        let resolved = ids.resolve(&other, &policy);
+        assert!(resolved.identity.is_none() && !resolved.anonymous_only);
+    }
+
+    #[test]
+    fn the_shell_does_not_count_toward_an_unfocused_file_explorer_window() {
+        // A File Explorer window, open but not focused, in the shell's process.
+        let explorer = WindowObservation {
+            focused: false,
+            ..window(4, "explorer")
+        };
+        let ids = InputIdentities::from_windows(&[explorer]);
+        let policy = timelens_ipc::privacy::Policy::default();
+        // The desktop, task switching and the taskbar have no owner.
+        let desktop = InputSample {
+            window_id: 65_552,
+            ..sample(4)
+        };
+        let resolved = ids.resolve(&desktop, &policy);
+        assert!(resolved.identity.is_none() && !resolved.anonymous_only);
+        // The Run box is owned by a hidden shell window; Explorer is not focused.
+        let run = InputSample {
+            window_id: 65_560,
+            owned: true,
+            ..sample(4)
+        };
+        let resolved = ids.resolve(&run, &policy);
+        assert!(resolved.identity.is_none() && !resolved.anonymous_only);
+    }
+
+    #[test]
+    fn any_input_exclusion_in_the_process_keeps_a_dialog_anonymous() {
+        let mut second = window(1, "other");
+        second.window_id = 11;
+        let ids = InputIdentities::from_windows(&[window(1, "first"), second]);
+        let dialog = InputSample {
+            window_id: 99,
+            owned: true,
+            ..sample(1)
+        };
+        let mut policy = timelens_ipc::privacy::Policy::default();
+        assert!(!ids.resolve(&dialog, &policy).anonymous_only);
+        policy.input.insert("other".into());
+        let resolved = ids.resolve(&dialog, &policy);
+        assert!(resolved.identity.is_none() && resolved.anonymous_only);
     }
 
     fn transition(kind: WindowTransitionKind, window: WindowObservation) -> WindowTransition {
