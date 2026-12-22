@@ -1,16 +1,31 @@
 //! Portable archives never contain a DPAPI key, credential, runtime spool or log.
 //! Plain SQLite exists only in memory. Replacement commits in one SQLite transaction;
 //! newly encrypted blobs are installed first and unreferenced blobs are reconciled later.
-use super::*;
-use crypto::{encrypt_snapshot, random_snapshot_file_name, sha256};
-use serde::{Deserialize, Serialize};
-use snapshots::snapshot_pixel_hash;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek},
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, Write},
+    path::Path,
 };
+
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+use super::{
+    Backup, Refusal, Result, Storage, StorageError,
+    crypto::{encrypt_snapshot, random_snapshot_file_name, sha256},
+    database::{
+        DATABASE_FILE, cipher_version, full_check, open_encrypted, row_u64, schema_version,
+    },
+    keys::{KEY_FILE, load_key, load_or_create_key},
+    migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS},
+    snapshot_container,
+    snapshots::snapshot_pixel_hash,
+    staging::write_new_file,
+    unix_time_ms,
+};
 
 const FORMAT: u32 = 1;
 /// The name a restore's unpacked backup goes under, beside the data directory or
@@ -268,7 +283,7 @@ impl Storage {
                 .map_err(|_| StorageError::Refused(Refusal::ImageHashInvalid))?;
             let encrypted = encrypt_snapshot(&key, &bytes, &hash)?;
             let name = random_snapshot_file_name()?;
-            snapshots::write_new_file(&directory.path().join("snapshots").join(&name), &encrypted)?;
+            write_new_file(&directory.path().join("snapshots").join(&name), &encrypted)?;
             storage.connection.execute(
                 "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                 params![name, encrypted.len() as i64, id],
@@ -650,6 +665,7 @@ impl Backup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SnapshotDisplay, SnapshotStoreRequest, SnapshotTrigger, fixtures};
 
     #[test]
     fn a_database_a_restore_could_not_read_is_not_exported() {

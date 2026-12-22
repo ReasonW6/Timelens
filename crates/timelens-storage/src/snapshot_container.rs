@@ -13,11 +13,12 @@ use chrono::{Days, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256};
-use super::snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash};
 use super::{
-    Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError, load_key,
-    random_key, row_u64, to_sql_u64,
+    Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError,
+    crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256},
+    database::{row_u64, to_sql_u64},
+    keys::{load_key, random_key},
+    snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash},
 };
 
 pub(crate) const MAGIC: &[u8; 8] = b"TLSDAY\0\x01";
@@ -1151,7 +1152,7 @@ pub(crate) mod tests {
             let bytes =
                 encrypt_snapshot(&load_key(&storage.key_path).unwrap(), &plain, &hash).unwrap();
             let path = storage.snapshot_directory().join(name);
-            super::super::snapshots::write_new_file(&path, &bytes).unwrap();
+            crate::staging::write_new_file(&path, &bytes).unwrap();
             originals.push((path, bytes));
         }
         for name in storage.snapshot_container_files().unwrap() {
@@ -1164,7 +1165,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch(include_str!("ai-schema.sql"))
             .unwrap();
-        let reports = crate::MIGRATIONS
+        let reports = crate::migrations::MIGRATIONS
             .iter()
             .find(|m| m.version == 9)
             .unwrap()
@@ -1359,7 +1360,7 @@ pub(crate) mod tests {
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
         let key = load_key(&storage.key_path).unwrap();
-        let reader = super::super::open_encrypted(&storage.database_path, &key, true).unwrap();
+        let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
@@ -1399,7 +1400,7 @@ pub(crate) mod tests {
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
         let key = load_key(&storage.key_path).unwrap();
-        let reader = super::super::open_encrypted(&storage.database_path, &key, true).unwrap();
+        let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
@@ -1542,7 +1543,7 @@ pub(crate) mod tests {
         let pages = storage.connection.serialize("main").unwrap().to_vec();
         assert!(!pages.windows(r.key.len()).any(|w| w == r.key.as_slice()));
         assert_eq!(
-            fs::metadata(super::super::wal_path(&storage.database_path)).map_or(0, |m| m.len()),
+            fs::metadata(crate::database::wal_path(&storage.database_path)).map_or(0, |m| m.len()),
             0
         );
         assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
@@ -1710,7 +1711,7 @@ pub(crate) mod tests {
         let migrated = Storage::open(directory.path()).unwrap();
         assert_eq!(
             migrated.schema_version().unwrap(),
-            crate::LATEST_SCHEMA_VERSION
+            crate::migrations::LATEST_SCHEMA_VERSION
         );
         assert_eq!(migrated.snapshots().policy().unwrap(), policy);
         assert_eq!(files(&migrated).len(), 2);
@@ -2107,9 +2108,9 @@ pub(crate) mod tests {
         for (path, bytes) in &originals {
             assert_eq!(fs::read(path).unwrap(), *bytes);
         }
-        let key = load_key(&directory.path().join(super::super::KEY_FILE)).unwrap();
-        let db = super::super::open_encrypted(
-            &directory.path().join(super::super::DATABASE_FILE),
+        let key = load_key(&directory.path().join(crate::keys::KEY_FILE)).unwrap();
+        let db = crate::database::open_encrypted(
+            &directory.path().join(crate::database::DATABASE_FILE),
             &key,
             true,
         )
@@ -2195,7 +2196,7 @@ pub(crate) mod tests {
             .connection
             .pragma_update(Some("legacy"), "user_version", 12)
             .unwrap();
-        super::super::portable::sanitize(&source.connection, "legacy", true).unwrap();
+        crate::portable::sanitize(&source.connection, "legacy", true).unwrap();
         let db = source.connection.serialize("legacy").unwrap().to_vec();
         source
             .connection
@@ -2219,7 +2220,7 @@ pub(crate) mod tests {
             zip.start_file(&name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(&bytes).unwrap();
-            manifest.files.push(super::super::portable::BackupEntry {
+            manifest.files.push(crate::portable::BackupEntry {
                 name,
                 bytes: bytes.len() as u64,
                 sha256: hex::encode(sha256(&bytes).unwrap()),
@@ -2236,7 +2237,7 @@ pub(crate) mod tests {
         target.backup().replace(prepared, false).unwrap();
         assert_eq!(
             target.schema_version().unwrap(),
-            crate::LATEST_SCHEMA_VERSION
+            crate::migrations::LATEST_SCHEMA_VERSION
         );
         assert_eq!(files(&target).len(), 2);
         assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);

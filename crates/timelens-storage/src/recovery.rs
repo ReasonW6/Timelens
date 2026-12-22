@@ -1,8 +1,23 @@
 //! Repair operates on an encrypted working copy and only publishes a new directory.
 //! Original database, WAL, keys and images are never rewritten or deleted here.
-use super::*;
-use portable::{quoted, table_names};
-use rusqlite::{params_from_iter, types::Value};
+use std::{fs, path::Path};
+
+use rusqlite::{TransactionBehavior, params, params_from_iter, types::Value};
+
+use super::{
+    Refusal, Result, Storage, StorageError, crypto,
+    database::{DATABASE_FILE, cipher_version, open_encrypted, schema_version},
+    keys::{KEY_FILE, load_key, load_or_create_key},
+    migrations::{
+        BACKUP_FILE, LATEST_SCHEMA_VERSION, MIGRATIONS, inspect_database, migrate_database,
+        recover_interrupted_migration,
+    },
+    portable::{quoted, sanitize, table_names},
+    relocation, snapshot_container,
+    snapshots::snapshot_pixel_hash,
+    staging::{copy_and_sync, write_new_file},
+    unix_time_ms,
+};
 
 #[derive(Debug, Default)]
 pub struct RecoveryReport {
@@ -264,14 +279,13 @@ impl Storage {
                     .or(plain);
                 }
                 let plain = plain?;
-                if plain.len() as u64 != size
-                    || snapshots::snapshot_pixel_hash(&plain, width, height)? != hash
+                if plain.len() as u64 != size || snapshot_pixel_hash(&plain, width, height)? != hash
                 {
                     return Err(StorageError::Refused(Refusal::SnapshotPixelsUnverifiable));
                 }
                 let name = crypto::random_snapshot_file_name()?;
                 let bytes = crypto::encrypt_snapshot(&key, &plain, &hash)?;
-                snapshots::write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
+                write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
                 repaired.connection.execute(
                     "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                     params![name, bytes.len() as i64, id],
@@ -289,7 +303,7 @@ impl Storage {
         repaired.connection.execute_batch("DELETE FROM snapshot_container_records; DELETE FROM snapshot_containers; DELETE FROM snapshot_slot_days WHERE slot_id IN(SELECT slot_id FROM snapshot_slots WHERE result<>'success');")?;
         repaired.reconcile_snapshot_files()?;
         repaired.verify_snapshot_containers()?;
-        portable::sanitize(&repaired.connection, "main", true)?;
+        sanitize(&repaired.connection, "main", true)?;
         let now = unix_time_ms();
         let earliest: Option<i64> = repaired.connection.query_row(
             "SELECT MIN(first_observed_utc_ms) FROM collector_runs",
@@ -321,6 +335,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures;
     #[test]
     fn any_sqlite_corruption_error_latches_read_only_before_next_operation() {
         let (source, s) = fixtures::storage();

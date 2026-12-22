@@ -4,7 +4,8 @@ use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 use rusqlite::{OptionalExtension, params};
 
 use super::{
-    Result, Storage, StorageError, Timeline, TimelineSeries, nonnegative_u64, unix_time_ms,
+    Result, Storage, StorageError, Timeline, TimelineSeries, database::nonnegative_u64,
+    unix_time_ms,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]

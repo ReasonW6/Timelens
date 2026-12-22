@@ -15,8 +15,10 @@ use timelens_ipc::{
 };
 
 use super::{
-    Maintenance, Result, Storage, StorageError, check_integrity, database_files_bytes, full_check,
-    load_key, random_key, rekey, remove_file_if_present, replace_key_file, to_sql_u64,
+    Maintenance, Result, Storage, StorageError,
+    database::{check_integrity, database_files_bytes, full_check, rekey, to_sql_u64},
+    keys::{load_key, random_key, replace_key_file},
+    staging::remove_file_if_present,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -689,8 +691,8 @@ pub(crate) fn remove_quarantined_collector_state(directory: &Path) -> Result<()>
 mod tests {
     use super::*;
     use crate::{
-        KEY_FILE,
         fixtures::{event_batch, window_event},
+        keys::KEY_FILE,
     };
     use std::fs;
     use timelens_ipc::{

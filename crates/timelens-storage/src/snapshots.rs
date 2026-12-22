@@ -1,13 +1,12 @@
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::crypto::sha256;
-use super::{Result, Snapshots, Storage, StorageError, row_u64, to_sql_u64};
+use super::{
+    Result, Snapshots, Storage, StorageError,
+    crypto::sha256,
+    database::{row_u64, to_sql_u64},
+};
 
 const SNAPSHOT_DIRECTORY: &str = "snapshots";
 const VALID_INTERVALS: &[u32] = &[1, 3, 5, 10, 15, 30, 60];
@@ -319,13 +318,6 @@ pub(crate) fn snapshot_pixel_hash(webp: &[u8], width: u32, height: u32) -> Resul
         ));
     }
     sha256(pixels.as_raw())
-}
-
-pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 impl Snapshots<'_> {

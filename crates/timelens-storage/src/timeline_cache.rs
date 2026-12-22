@@ -1,8 +1,16 @@
 //! Bounded, memory-only view cache. Durable storage and its encryption are unchanged.
-use super::collection::merge_group;
-use super::*;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+
+use rusqlite::params;
+use timelens_ipc::{EventBatch, collector_event};
+
+use super::{
+    Result, Storage, StorageError, Timeline, TimelineApplication, TimelineSnapshot,
+    collection::merge_group,
+};
 
 #[derive(Default)]
 pub(crate) struct TimelineCache {
@@ -378,8 +386,16 @@ impl Timeline<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-    use timelens_ipc::{IdentitySource, WindowObservation, WindowTransition, WindowTransitionKind};
+    use crate::{
+        RetentionPolicy,
+        database::{DATABASE_FILE, cipher_version, open_encrypted},
+        keys::{KEY_FILE, load_key},
+        unix_time_ms,
+    };
+    use std::{fs, path::PathBuf, time::Instant};
+    use timelens_ipc::{
+        CollectorEvent, IdentitySource, WindowObservation, WindowTransition, WindowTransitionKind,
+    };
     const BASE: i64 = 1_700_000_000_000;
 
     #[test]
@@ -458,7 +474,7 @@ mod tests {
                 },
                 "CollectionPaused":collection.paused,
                 "CollectionRevision":collection.revision,
-                "CollectionPolicySha256":hex::encode(crypto::sha256(&serde_json::to_vec(&collection).unwrap()).unwrap()),
+                "CollectionPolicySha256":hex::encode(crate::crypto::sha256(&serde_json::to_vec(&collection).unwrap()).unwrap()),
                 "CollectorBatches":s.connection.query_row("SELECT COUNT(*) FROM collector_batches",[],|r|r.get::<_,i64>(0)).unwrap(),
                 "SnapshotSlots":s.connection.query_row("SELECT COUNT(*) FROM snapshot_slots WHERE result='success'",[],|r|r.get::<_,i64>(0)).unwrap(),
                 "LastScheduledSlotUtcMs":s.connection.query_row("SELECT MAX(slot_started_utc_ms) FROM snapshot_slots WHERE trigger='scheduled'",[],|r|r.get::<_,Option<i64>>(0)).unwrap(),

@@ -1,6 +1,15 @@
-use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use timelens_ipc::{SystemInterval, privacy::Policy};
+
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use timelens_ipc::{CollectorEvent, SystemInterval, privacy::Policy};
+
+use super::{
+    Applications, Collection, Input, Refusal, Result, Storage, StorageError, Timeline,
+    snapshot_container,
+    timeline::{WorkingApplication, union_duration_ms},
+    unix_time_ms,
+};
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct MergeRules {
     members: BTreeSet<String>,
@@ -594,8 +603,10 @@ impl Timeline<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures;
     use timelens_ipc::{
-        IdentitySource, InputMinute, WindowObservation, WindowTransition, WindowTransitionKind,
+        EventBatch, IdentitySource, InputMinute, WindowObservation, WindowTransition,
+        WindowTransitionKind, collector_event,
     };
     #[test]
     fn anonymous_input_is_only_daily_and_idempotent() {

@@ -5,8 +5,9 @@ use std::path::Path;
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::{
-    Result, StorageError, check_integrity, copy_atomically, open_encrypted, partial_path,
-    remove_file_if_present, schema_version, shm_path, wal_path,
+    Result, StorageError,
+    database::{check_integrity, open_encrypted, schema_version, shm_path, wal_path},
+    staging::{copy_atomically, partial_path, remove_file_if_present},
 };
 
 pub(crate) const BACKUP_FILE: &str = "timelens.sqlite3.migration-backup";
@@ -630,11 +631,14 @@ fn restore_backup(database_path: &Path, backup_path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::{fs, io};
 
-    use super::*;
-    use crate::{DATABASE_FILE, KEY_FILE, Storage, load_key, load_or_create_key};
-
+    use crate::{
+        Storage,
+        database::DATABASE_FILE,
+        keys::{KEY_FILE, load_key, load_or_create_key},
+    };
     #[test]
     fn a_torn_migration_backup_does_not_block_an_intact_database() {
         let directory = tempfile::tempdir().unwrap();

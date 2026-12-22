@@ -1,5 +1,25 @@
-use super::*;
-use std::os::windows::fs::MetadataExt;
+use std::{
+    fs::{self, File},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use timelens_ipc::{
+    COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, COLLECTOR_SPOOL_FILE,
+    COLLECTOR_SPOOL_KEY_FILE, COLLECTOR_TRAY_STATE_FILE,
+};
+
+use super::{
+    Refusal, Result, Storage, StorageError, SwitchFailure,
+    database::{DATABASE_FILE, shm_path, wal_path},
+    keys::KEY_FILE,
+    maintenance::remove_quarantined_collector_state,
+    migrations::BACKUP_FILE,
+    snapshot_container,
+    staging::{adopt_stage, copy_counted, remove_file_if_present},
+    wide,
+};
+
 pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute()
         || path
@@ -66,22 +86,6 @@ pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
             .map_err(|_| StorageError::Refused(Refusal::DestinationUnresolvable))?,
     ))
 }
-/// Move the verified copy out of its staging folder into the destination. A
-/// failed move puts back what had moved so the stage cleans up as one piece.
-fn adopt_stage(stage: &Path, destination: &Path) -> Result<()> {
-    let names = fs::read_dir(stage)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for (index, name) in names.iter().enumerate() {
-        if let Err(error) = fs::rename(stage.join(name), destination.join(name)) {
-            for moved in names[..index].iter().rev() {
-                let _ = fs::rename(destination.join(moved), stage.join(moved));
-            }
-            return Err(error.into());
-        }
-    }
-    Ok(())
-}
 /// What a relocation is doing, for a progress display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelocationStep {
@@ -93,27 +97,6 @@ pub enum RelocationStep {
     Verifying,
     /// Pointing Timelens at the copy and removing the original.
     Switching,
-}
-/// Copy in chunks so a large database still reports progress as it goes.
-fn copy_counted(source: &Path, destination: &Path, copied: &mut dyn FnMut(u64)) -> Result<()> {
-    use std::io::{Read, Write};
-    let mut source = File::open(source)?;
-    let mut target = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(destination)?;
-    let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        target.write_all(&buffer[..read])?;
-        copied(read as u64);
-    }
-    target.sync_all()?;
-    Ok(())
 }
 pub(crate) fn owned_snapshot_name(name: &str) -> bool {
     name.strip_suffix(".tlsnap")
@@ -348,6 +331,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{database::open_encrypted, fixtures, keys::load_key};
     #[test]
     fn failed_pointer_publish_preserves_source_and_verified_destination() {
         let (source, mut storage) = fixtures::storage();
