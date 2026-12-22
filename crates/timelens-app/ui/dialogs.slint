@@ -1,0 +1,134 @@
+import { Theme, ConfirmationDialog } from "theme.slint";
+import { DataState, MoveDialog } from "data-panel.slint";
+import { CollectionState } from "collection-panel.slint";
+import { SnapshotState, SettingsState, ModalState } from "state.slint";
+
+// The confirmations over the window, each up while its state asks for it. A
+// dialog that closes hands the keyboard to the page or settings beneath.
+export component Dialogs inherits Rectangle {
+    callback focus-settings;
+    callback focus-snapshots;
+
+    if CollectionState.confirm != 0 : ConfirmationDialog {
+        title: CollectionState.confirm == 1 ? @tr("删除「{}」的全部历史？", CollectionState.app-name)
+            : CollectionState.confirm == 3 ? @tr("删除「{}」的本次记录？", CollectionState.app-name)
+            : @tr("合并「{}」与「{}」？", CollectionState.app-name, CollectionState.apps[CollectionState.merge-index]);
+        explanation: CollectionState.confirm == 1 ? CollectionState.impact
+            : CollectionState.confirm == 3 ? @tr("{} 之间它的活动和输入明细会删除，无法恢复。", CollectionState.stretch)
+            : CollectionState.merge-preview;
+        detail: CollectionState.confirm == 1 ? @tr("匿名累计总数会保留，快照图片与外部文件也会保留。此操作无法撤销。")
+            : CollectionState.confirm == 3 ? @tr("贯穿整段的窗口与正在进行的部分保留；匿名累计总数、键位热度和快照不受影响。")
+            : @tr("两者合并成一项显示，原始记录不改写，之后可以在「已有合并」里解除。");
+        accept-text: CollectionState.confirm == 1 ? @tr("删除历史") : CollectionState.confirm == 3 ? @tr("删除记录") : @tr("合并");
+        dismissed => { CollectionState.confirm = 0; Theme.modal-open = false; root.focus-settings(); }
+        accepted => {
+            if CollectionState.confirm == 1 {
+                CollectionState.delete-confirmed = true;
+                CollectionState.confirm = 0;
+                CollectionState.action(5);
+            } else if CollectionState.confirm == 3 {
+                CollectionState.confirm = 0;
+                CollectionState.action(6);
+            } else {
+                CollectionState.merge-confirmed = true;
+                CollectionState.confirm = 0;
+                CollectionState.action(3);
+            }
+            Theme.modal-open = false;
+            root.focus-settings();
+        }
+    }
+
+    if DataState.restore-confirm != 0 : ConfirmationDialog {
+        title: DataState.restore-confirm == 1 ? @tr("用这份备份替换当前全部记录？") : @tr("退出并打开修复工具？");
+        explanation: DataState.restore-confirm == 1
+            ? @tr("当前的活动、输入和快照会被备份里的内容整体替换，不会合并，无法撤销。")
+            : @tr("Timelens 会退出并打开修复工具，修复完成前不会记录活动和输入。");
+        detail: DataState.restore-confirm == 1 ? @tr("想留一份现在的数据，先取消，在上方「创建便携备份」导出一份。") : @tr("修复工具只在你确认后才会替换数据。");
+        accept-text: DataState.restore-confirm == 1 ? @tr("替换数据") : @tr("退出并打开");
+        dismissed => { DataState.restore-confirm = 0; Theme.modal-open = false; root.focus-settings(); }
+        accepted => {
+            if DataState.restore-confirm == 1 {
+                DataState.replace-confirmed = true;
+                DataState.action(4);
+            } else {
+                DataState.action(10);
+            }
+            DataState.restore-confirm = 0;
+            Theme.modal-open = false;
+            root.focus-settings();
+        }
+    }
+
+    if SettingsState.clear-confirm-open : ConfirmationDialog {
+        title: @tr("清空全部本地记录？");
+        explanation: @tr("活动、输入和快照将被删除，数据密钥也会轮换。此操作无法撤销。");
+        detail: @tr("普通设置与排除规则保留。外部备份和导出文件不会删除。");
+        accept-text: @tr("确认清空");
+        dismissed => { SettingsState.clear-confirm-open = false; Theme.modal-open = false; root.focus-settings(); }
+        accepted => { SettingsState.clear-confirm-open = false; Theme.modal-open = false; SettingsState.clear-all(); root.focus-settings(); }
+    }
+    if SnapshotState.delete-confirm : ConfirmationDialog {
+        title: SnapshotState.selected-time != "" ? @tr("删除 {} 的快照？", SnapshotState.selected-time) : @tr("删除这张快照图片？");
+        explanation: @tr("删除后图片无法恢复。");
+        accept-text: @tr("删除图片");
+        // The viewer may still be open behind the dialog, so the page stays
+        // disabled until it closes too.
+        dismissed => { SnapshotState.delete-confirm = false; Theme.modal-open = ModalState.any-open; if !SnapshotState.viewer-open { root.focus-snapshots(); } }
+        accepted => {
+            SnapshotState.delete-confirm = false;
+            // The next image, or else the previous, takes the deleted one's
+            // place, so the viewer goes on like Photos.
+            SnapshotState.delete-selected();
+            if SnapshotState.preview.width == 0 { SnapshotState.viewer-open = false; }
+            Theme.modal-open = ModalState.any-open;
+            if !SnapshotState.viewer-open { root.focus-snapshots(); }
+        }
+    }
+    if SnapshotState.delete-checked-confirm : ConfirmationDialog {
+        title: @tr("删除所选的 {n} 张快照图片？" | "删除所选的 {n} 张快照图片？" % SnapshotState.checked-count);
+        explanation: @tr("删除后图片无法恢复，时间线中保留对应的删除记录。");
+        accept-text: @tr("删除图片");
+        dismissed => { SnapshotState.delete-checked-confirm = false; Theme.modal-open = false; root.focus-snapshots(); }
+        accepted => { SnapshotState.delete-checked-confirm = false; Theme.modal-open = false; SnapshotState.delete-checked(); root.focus-snapshots(); }
+    }
+    if SettingsState.pending-space-mib >= 0 : ConfirmationDialog {
+        title: @tr("把空间上限降到 {}？", SettingsState.pending-space-mib >= 1024 ? (SettingsState.pending-space-mib / 1024) + " GiB" : SettingsState.pending-space-mib + " MiB");
+        explanation: @tr("记录已用约 {} MiB，超过新的上限。最早的活动和输入明细会按天立即删除，直到低于上限，无法恢复。", SettingsState.retention-used-mib);
+        detail: @tr("永久累计的输入总数保留。快照使用自己的上限。外部备份和导出文件不会删除。");
+        accept-text: @tr("删除并降低上限");
+        dismissed => { SettingsState.pending-space-mib = -1; Theme.modal-open = false; root.focus-settings(); }
+        accepted => {
+            SettingsState.retention-space-selected(SettingsState.pending-space-mib);
+            SettingsState.pending-space-mib = -1;
+            Theme.modal-open = false;
+            root.focus-settings();
+        }
+    }
+
+    if SettingsState.retention-confirm-open : ConfirmationDialog {
+        title: SettingsState.pending-retention-snapshots ? @tr("缩短快照图片保留期？") : @tr("缩短活动数据保留期？");
+        explanation: SettingsState.pending-retention-snapshots
+            ? @tr("早于 {} 天的快照图片会立即删除，无法恢复。时间线中保留对应的清理记录。", SettingsState.pending-retention-days)
+            : @tr("{} 之前的应用活动和输入明细会立即删除，无法恢复。", SettingsState.retention-cutoff(SettingsState.pending-retention-days));
+        detail: SettingsState.pending-retention-snapshots
+            ? @tr("活动记录使用自己的保留策略，不受影响。外部备份和导出文件不会删除。")
+            : @tr("永久累计的输入总数保留。快照使用自己的保留策略。外部备份和导出文件不会删除。");
+        accept-text: @tr("删除并缩短");
+        dismissed => {
+            SettingsState.pending-retention-days = -1;
+            Theme.modal-open = false;
+            root.focus-settings();
+        }
+        accepted => {
+            if SettingsState.pending-retention-snapshots { SnapshotState.retention-selected(SettingsState.pending-retention-days); } else { SettingsState.retention-selected(SettingsState.pending-retention-days); }
+            SettingsState.pending-retention-days = -1;
+            Theme.modal-open = false;
+            root.focus-settings();
+        }
+    }
+
+    if DataState.move-phase != 0 : MoveDialog {
+        closed => { DataState.move-phase = 0; root.focus-settings(); }
+    }
+}

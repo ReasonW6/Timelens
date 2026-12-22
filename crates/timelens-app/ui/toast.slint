@@ -1,0 +1,68 @@
+import { Theme } from "theme.slint";
+import { ShellState } from "state.slint";
+
+// The result of the last action, above the pages and settings.
+export component Toast inherits Rectangle {
+    private property <bool> hovered;
+    timer := Timer {
+        interval: 4s;
+        running: false;
+        triggered => { self.running = false; ShellState.action-status = ""; }
+    }
+    private property <string> status: ShellState.action-status;
+    // A result fades after a while unless the pointer rests on it; progress and
+    // failures stay until something replaces or dismisses them.
+    function arm() {
+        if ShellState.action-status != "" && ShellState.status-kind(ShellState.action-status) == 0 && !root.hovered {
+            timer.restart();
+        } else {
+            timer.stop();
+        }
+    }
+    changed status => { root.hovered = false; root.arm(); }
+    if ShellState.action-status != "" : box := Rectangle {
+        private property <int> kind: ShellState.status-kind(ShellState.action-status);
+        private property <string> path: ShellState.status-path(ShellState.action-status);
+        x: parent.width - self.width - 24px;
+        y: parent.height - self.height - 24px;
+        width: min(parent.width - 48px, toast.preferred-width);
+        height: toast.preferred-height;
+        border-radius: 12px;
+        background: Theme.toast;
+        drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: Theme.shadow-strong;
+        // Clicks on the toast stay on it.
+        toast-touch := TouchArea {
+            changed has-hover => { root.hovered = self.has-hover; root.arm(); }
+        }
+        toast := HorizontalLayout {
+            padding-left: 14px; padding-right: 6px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    width: 16px; height: 16px;
+                    source: box.kind == 2 ? @image-url("icons/alert-triangle.svg") : box.kind == 1 ? @image-url("icons/clock.svg") : @image-url("icons/check.svg");
+                    colorize: box.kind == 2 ? #ffb4a8 : #ffffffb3;
+                }
+            }
+            Text { text: ShellState.action-status; color: Theme.on-tooltip; font-size: 13px; vertical-alignment: center; wrap: word-wrap; max-width: 520px; }
+            if box.path != "" : Rectangle {
+                width: open-label.preferred-width + 20px; height: 30px; border-radius: 8px;
+                background: open-touch.has-hover ? #ffffff2e : #ffffff1a;
+                accessible-role: button;
+                accessible-label: @tr("打开文件夹");
+                accessible-action-default => { ShellState.open-folder(box.path); }
+                open-label := Text { text: @tr("打开文件夹"); color: Theme.on-tooltip; font-size: 13px; vertical-alignment: center; }
+                open-touch := TouchArea { mouse-cursor: pointer; clicked => { ShellState.open-folder(box.path); } }
+            }
+            Rectangle {
+                width: 30px; height: 30px; border-radius: 8px;
+                background: dismiss.has-hover ? #ffffff1f : transparent;
+                accessible-role: button;
+                accessible-label: @tr("关闭提示");
+                accessible-action-default => { ShellState.action-status = ""; }
+                Image { width: 14px; height: 14px; source: @image-url("icons/x.svg"); colorize: #ffffffb3; }
+                dismiss := TouchArea { mouse-cursor: pointer; clicked => { ShellState.action-status = ""; } }
+            }
+        }
+    }
+}

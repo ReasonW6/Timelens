@@ -1,15 +1,19 @@
 import { LineEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
-import { Theme, Action, NavItem, Note, Eyebrow, Figure, Rule, DetailRow, ConfirmationDialog, Card, Dot, AppIcon, Segmented, Segment, SettingsHeader } from "theme.slint";
-import { AppRow, WindowRow, SnapshotRow } from "models.slint";
+import { Theme, Action, Note, Eyebrow, Figure, Rule, DetailRow, Card, Dot, AppIcon, Segmented, Segment, SettingsHeader } from "theme.slint";
+import { WindowRow, SnapshotRow } from "models.slint";
 import { HistoryRow, StickyDay, ParticipantItem, AppTimes } from "timeline.slint";
-import { DataState, MoveDialog } from "data-panel.slint";
+import { DataState } from "data-panel.slint";
 import { CollectionPanel, CollectionState } from "collection-panel.slint";
 import { TrendPanel } from "trend-panel.slint";
 import { ShellState, RangeState, TimelineState, StatsState, SnapshotState, SettingsState, ModalState } from "state.slint";
-import { ShareBar, Metric, DetailPane, DetailDrawer, MenuAction, PageHeader } from "parts.slint";
-import { QuickRange, RangePicker, JumpPicker, OriginTag } from "range-picker.slint";
+import { ShareBar, Metric, DetailPane, DetailDrawer, PageHeader } from "parts.slint";
+import { RangePicker, JumpPicker, OriginTag } from "range-picker.slint";
 import { PhotoViewer } from "photo-viewer.slint";
 import { SettingsSheet } from "settings-sheet.slint";
+import { Sidebar } from "sidebar.slint";
+import { ItemMenu } from "item-menu.slint";
+import { Dialogs } from "dialogs.slint";
+import { Toast } from "toast.slint";
 
 component WindowItem inherits Rectangle {
     in property <WindowRow> item;
@@ -137,7 +141,6 @@ export component AppWindow inherits Window {
     }
     // Bumped to repaint the whole window, see the layer at the end.
     in-out property <int> repaint-epoch: 0;
-    private property <bool> toast-hover;
 
     // The viewer shows only while there is an image; without one it closes
     // rather than leaving an invisible modal behind.
@@ -146,10 +149,9 @@ export component AppWindow inherits Window {
         if SnapshotState.viewer-open && root.preview.width == 0 {
             SnapshotState.viewer-open = false;
             Theme.modal-open = ModalState.any-open;
-            if !Theme.modal-open { snapshots-nav.focus(); }
+            if !Theme.modal-open { sidebar.focus-snapshots(); }
         }
     }
-    private property <bool> recording-unavailable: !CollectionState.paused && ShellState.collector-state == 2;
     private property <bool> activity-detail: TimelineState.detail-open && ShellState.page == 0;
     private property <bool> app-detail: ShellState.page == 3 && StatsState.tab == 0 && StatsState.detail-open && StatsState.selected-index >= 0;
     // The detail docks beside the content when both fit (sidebar 236px and the
@@ -170,164 +172,13 @@ export component AppWindow inherits Window {
     }
     function delay-search() { search-delay.start(); search-delay.restart(); }
     function stop-search-delay() { search-delay.stop(); }
-    function sidebar-navigate(page: int) {
-        StatsState.detail-open = false;
-        RangeState.origin-restore();
-        ShellState.navigate(page);
-    }
-    // Resuming is one click; pausing asks for how long.
-    function toggle-recording() {
-        if CollectionState.paused {
-            CollectionState.paused = false;
-            CollectionState.action(0);
-        } else {
-            pause-menu.show();
-        }
-    }
-    pause-menu := PopupWindow {
-        x: ShellState.rail ? 76px : 240px;
-        y: root.height - 260px;
-        width: 220px;
-        height: pause-sheet.preferred-height;
-        close-policy: PopupClosePolicy.close-on-click-outside;
-        Rectangle {
-            background: Theme.surface;
-            border-radius: 12px;
-            border-width: 1px; border-color: Theme.line-strong;
-            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: Theme.shadow-strong;
-            pause-sheet := VerticalLayout {
-                padding: 8px; spacing: 2px;
-                Text { x: 12px; height: 30px; text: @tr("暂停记录多久？"); color: Theme.ink-3; font-size: 12px; vertical-alignment: center; }
-                QuickRange { text: @tr("15 分钟"); clicked => { pause-menu.close(); CollectionState.pause-for(15); } }
-                QuickRange { text: @tr("1 小时"); clicked => { pause-menu.close(); CollectionState.pause-for(60); } }
-                QuickRange { text: @tr("直到明天"); clicked => { pause-menu.close(); CollectionState.pause-for(-2); } }
-                QuickRange { text: @tr("直到手动继续"); clicked => { pause-menu.close(); CollectionState.pause-for(-1); } }
-            }
-        }
-    }
-    // The right-click menu of an application in the statistics (kind 0) or of
-    // an activity on the timeline (kind 1), opened where it was asked for.
-    private property <int> menu-kind;
-    private property <AppRow> menu-app;
-    private property <string> menu-key;
-    private property <string> menu-name;
-    private property <Point> menu-at;
-    // An activity no application is known for offers its snapshots alone.
-    private property <bool> menu-has-app;
-    // The menu's entries as the actions below, in order, and the one the
-    // arrow keys are on, or -1.
-    private property <[float]> menu-actions: !root.menu-has-app ? [0] : root.menu-kind == 1 || !StatsState.all ? [0, 3, 2, 5, 4] : [0, 3, 2, 4];
-    private property <int> menu-focus: -1;
-    pure function menu-on(action: int) -> bool {
-        return root.menu-focus >= 0 && root.menu-actions[root.menu-focus] == action;
-    }
-    function open-app-menu(app: AppRow, at: Point) {
-        root.menu-kind = 0;
-        root.menu-app = app;
-        root.menu-name = app.name;
-        root.menu-has-app = true;
-        root.menu-at = at;
-        root.menu-focus = -1;
-        item-menu.show();
-    }
-    function open-activity-menu(key: string, name: string, has-app: bool, at: Point) {
-        root.menu-kind = 1;
-        root.menu-key = key;
-        root.menu-name = name;
-        root.menu-has-app = has-app;
-        root.menu-at = at;
-        root.menu-focus = -1;
-        item-menu.show();
-    }
-    // As on an activity: 0 its details or snapshots, 2 the rules, 3 stop
-    // recording, 4 delete all its history, 5 delete this stretch of it.
-    function menu-act(action: int) {
-        item-menu.close();
-        if root.menu-kind == 1 {
-            root.act-on-activity(root.menu-key, action);
-        } else if action == 0 {
-            // The list may have been sorted again since the menu opened.
-            if StatsState.app-identity-selected(root.menu-app.identity) {
-                StatsState.windows-expanded = false;
-                StatsState.detail-open = true;
-            }
-        } else if action == 2 {
-            CollectionState.app-menu(root.menu-app.identity, 2);
-            SettingsState.show(2);
-        } else {
-            CollectionState.app-menu(root.menu-app.identity, action == 3 ? 0 : action == 4 ? 1 : 3);
-        }
-    }
-    item-menu := PopupWindow {
-        x: min(root.menu-at.x, root.width - 244px);
-        y: root.menu-at.y + menu-sheet.preferred-height + 8px > root.height ? max(8px, root.menu-at.y - menu-sheet.preferred-height) : root.menu-at.y;
-        width: 236px;
-        height: menu-sheet.preferred-height;
-        close-policy: PopupClosePolicy.close-on-click-outside;
-        // The menu takes the keyboard as it opens: arrows move, Enter or
-        // Space chooses, Escape closes.
-        FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    item-menu.close();
-                    return accept;
-                }
-                if event.text == Key.DownArrow {
-                    root.menu-focus = Math.mod(root.menu-focus + 1, root.menu-actions.length);
-                    return accept;
-                }
-                if event.text == Key.UpArrow {
-                    root.menu-focus = root.menu-focus <= 0 ? root.menu-actions.length - 1 : root.menu-focus - 1;
-                    return accept;
-                }
-                if (event.text == "\n" || event.text == " ") && root.menu-focus >= 0 {
-                    root.menu-act(root.menu-actions[root.menu-focus]);
-                    return accept;
-                }
-                return reject;
-            }
-            Rectangle {
-                background: Theme.surface;
-                border-radius: 12px;
-                border-width: 1px; border-color: Theme.line-strong;
-                drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: Theme.shadow-strong;
-                menu-sheet := VerticalLayout {
-                    padding: 6px; spacing: 1px;
-                    Text { x: 10px; height: 28px; text: root.menu-name; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                    if root.menu-kind == 0 : MenuAction { text: @tr("查看详情"); icon: @image-url("icons/app-window.svg"); active: root.menu-on(0); clicked => { root.menu-act(0); } }
-                    if root.menu-kind == 1 : MenuAction { text: @tr("查看这段的快照"); icon: @image-url("icons/photo.svg"); active: root.menu-on(0); clicked => { root.menu-act(0); } }
-                    if root.menu-has-app : MenuAction { text: @tr("不再记录这个应用"); icon: @image-url("icons/ban.svg"); active: root.menu-on(3); clicked => { root.menu-act(3); } }
-                    if root.menu-has-app : MenuAction { text: @tr("这个应用的规则"); icon: @image-url("icons/adjustments-horizontal.svg"); active: root.menu-on(2); clicked => { root.menu-act(2); } }
-                    if root.menu-has-app : Rectangle { height: 9px; Rectangle { x: 6px; width: parent.width - 12px; height: 1px; background: Theme.line; } }
-                    // All records leave no stretch narrower than the whole.
-                    if root.menu-has-app && (root.menu-kind == 1 || !StatsState.all) : MenuAction { text: @tr("删除本次记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.menu-on(5); clicked => { root.menu-act(5); } }
-                    if root.menu-has-app : MenuAction { text: @tr("删除这个应用的全部记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.menu-on(4); clicked => { root.menu-act(4); } }
-                }
-            }
-        }
+    menu := ItemMenu {
+        act-on-activity(key, action) => { root.act-on-activity(key, action); }
     }
     function close-detail() {
         if root.activity-detail { TimelineState.close(); }
         StatsState.detail-open = false;
     }
-
-    toast-timer := Timer {
-        interval: 4s;
-        running: false;
-        triggered => { self.running = false; ShellState.action-status = ""; }
-    }
-    private property <string> status: ShellState.action-status;
-    // A result fades after a while unless the pointer rests on it; progress and
-    // failures stay until something replaces or dismisses them.
-    function arm-toast() {
-        if ShellState.action-status != "" && ShellState.status-kind(ShellState.action-status) == 0 && !root.toast-hover {
-            toast-timer.restart();
-        } else {
-            toast-timer.stop();
-        }
-    }
-    changed status => { root.toast-hover = false; root.arm-toast(); }
 
     search-delay := Timer {
         interval: 250ms;
@@ -356,74 +207,7 @@ export component AppWindow inherits Window {
             return reject;
         }
         HorizontalLayout {
-            // Sidebar on the window canvas.
-            VerticalLayout {
-                width: ShellState.rail ? 72px : 236px;
-                padding-left: ShellState.rail ? 10px : 14px; padding-right: ShellState.rail ? 6px : 10px; padding-top: 18px; padding-bottom: 14px;
-                spacing: 3px;
-                HorizontalLayout {
-                    height: 46px; padding-left: ShellState.rail ? 13px : 8px; spacing: 11px;
-                    Rectangle { width: 30px; Image { width: 30px; height: 30px; source: @image-url("icons/logo.svg"); } }
-                    if !ShellState.rail : VerticalLayout {
-                        alignment: center; spacing: 1px;
-                        Text { text: "Timelens"; color: Theme.ink; font-family: Theme.font-display; font-size: 17px; font-weight: 700; }
-                        Text { text: @tr("本机时间回看"); color: Theme.ink-3; font-size: 11px; }
-                    }
-                }
-                Rectangle { height: 14px; }
-                NavItem { compact: ShellState.rail; text: @tr("时间线"); icon: @image-url("icons/clock.svg"); selected: ShellState.page == 0; clicked => { root.sidebar-navigate(0); } }
-                NavItem { compact: ShellState.rail; text: @tr("统计"); icon: @image-url("icons/chart-bar.svg"); selected: ShellState.page == 3; clicked => { root.sidebar-navigate(3); } }
-                snapshots-nav := NavItem { compact: ShellState.rail; text: @tr("快照"); icon: @image-url("icons/photo.svg"); selected: ShellState.page == 2; clicked => { root.sidebar-navigate(2); } }
-                Rectangle { vertical-stretch: 1; }
-                // A narrow sidebar keeps only the state dot and the switch.
-                if ShellState.rail : VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout { alignment: center; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == 0; } }
-                    Action {
-                        height: 34px;
-                        icon: CollectionState.paused ? @image-url("icons/player-play.svg") : @image-url("icons/player-pause.svg");
-                        accessible-label: CollectionState.paused ? @tr("继续记录") : @tr("暂停记录");
-                        accent: CollectionState.paused;
-                        enabled: !CollectionState.busy && !ShellState.action-busy;
-                        clicked => { root.toggle-recording(); }
-                    }
-                }
-                if !ShellState.rail : Rectangle {
-                    height: recording.preferred-height;
-                    border-radius: 12px;
-                    background: Theme.canvas-card;
-                    border-width: 1px; border-color: Theme.line;
-                    recording := VerticalLayout {
-                        padding: 12px; spacing: 10px;
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Rectangle { width: 16px; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == 0; } }
-                            VerticalLayout {
-                                spacing: 2px;
-                                Text {
-                                    text: CollectionState.paused ? @tr("已暂停记录") : ShellState.collector-state == 2 ? @tr("采集器未连接") : ShellState.collector-state == 1 ? @tr("正在连接采集器") : @tr("正在记录");
-                                    color: root.recording-unavailable ? Theme.danger : Theme.ink;
-                                    font-size: 13px; font-weight: 600;
-                                }
-                                Text {
-                                    text: CollectionState.paused ? (CollectionState.resume-label != "" ? CollectionState.resume-label : @tr("直到手动继续")) : ShellState.collector-state == 2 ? @tr("会自动尝试重启采集器") : ShellState.collector-state == 1 ? @tr("等待首次上报…") : @tr("数据只保存在这台电脑");
-                                    color: Theme.ink-3; font-size: 11px; wrap: word-wrap;
-                                }
-                            }
-                        }
-                        Action {
-                            height: 30px;
-                            text: CollectionState.paused ? @tr("继续记录") : @tr("暂停记录");
-                            icon: CollectionState.paused ? @image-url("icons/player-play.svg") : @image-url("icons/player-pause.svg");
-                            accent: CollectionState.paused;
-                            enabled: !CollectionState.busy && !ShellState.action-busy;
-                            clicked => { root.toggle-recording(); }
-                        }
-                    }
-                }
-                Rectangle { height: 8px; }
-                settings-nav := NavItem { compact: ShellState.rail; text: @tr("设置"); icon: @image-url("icons/settings.svg"); selected: SettingsState.open; clicked => { SettingsState.show(SettingsState.tab); } }
-            }
+            sidebar := Sidebar { width: ShellState.rail ? 72px : 236px; }
 
             // The content sheet.
             Rectangle {
@@ -523,7 +307,7 @@ export component AppWindow inherits Window {
                                                         recording: CollectionState.paused ? 3 : ShellState.collector-state == 2 ? 2 : ShellState.collector-state == 1 ? 1 : 0;
                                                         select => { if item.kind == 5 { TimelineState.load-more(); } else { TimelineState.select(item.key); } }
                                                         act(action) => { root.act-on-activity(item.key, action); }
-                                                        menu(position) => { root.open-activity-menu(item.key, item.title, item.has-app, position); }
+                                                        menu(position) => { menu.open-for-activity(item.key, item.title, item.has-app, position); }
                                                         resume => { CollectionState.paused = false; CollectionState.action(0); }
                                                         open-settings => { SettingsState.show(0); }
                                                     }
@@ -879,7 +663,7 @@ export component AppWindow inherits Window {
                                                     // Right-click acts on the application.
                                                     pointer-event(event) => {
                                                         if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                                                            root.open-app-menu(app, { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y });
+                                                            menu.open-for-app(app, { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y });
                                                         }
                                                     }
                                                 }
@@ -888,7 +672,7 @@ export component AppWindow inherits Window {
                                                     key-pressed(event) => {
                                                         if event.text == " " || event.text == "\n" { StatsState.windows-expanded = false; StatsState.detail-open = true; StatsState.app-selected(app.original-index); return accept; }
                                                         if event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift) {
-                                                            root.open-app-menu(app, { x: app-touch.absolute-position.x + 60px, y: app-touch.absolute-position.y + 30px });
+                                                            menu.open-for-app(app, { x: app-touch.absolute-position.x + 60px, y: app-touch.absolute-position.y + 30px });
                                                             return accept;
                                                         }
                                                         return reject;
@@ -1070,93 +854,10 @@ export component AppWindow inherits Window {
 
     if SettingsState.open : SettingsSheet { }
 
-    if CollectionState.confirm != 0 : ConfirmationDialog {
+    Dialogs {
         z: 100;
-        title: CollectionState.confirm == 1 ? @tr("删除「{}」的全部历史？", CollectionState.app-name)
-            : CollectionState.confirm == 3 ? @tr("删除「{}」的本次记录？", CollectionState.app-name)
-            : @tr("合并「{}」与「{}」？", CollectionState.app-name, CollectionState.apps[CollectionState.merge-index]);
-        explanation: CollectionState.confirm == 1 ? CollectionState.impact
-            : CollectionState.confirm == 3 ? @tr("{} 之间它的活动和输入明细会删除，无法恢复。", CollectionState.stretch)
-            : CollectionState.merge-preview;
-        detail: CollectionState.confirm == 1 ? @tr("匿名累计总数会保留，快照图片与外部文件也会保留。此操作无法撤销。")
-            : CollectionState.confirm == 3 ? @tr("贯穿整段的窗口与正在进行的部分保留；匿名累计总数、键位热度和快照不受影响。")
-            : @tr("两者合并成一项显示，原始记录不改写，之后可以在「已有合并」里解除。");
-        accept-text: CollectionState.confirm == 1 ? @tr("删除历史") : CollectionState.confirm == 3 ? @tr("删除记录") : @tr("合并");
-        dismissed => { CollectionState.confirm = 0; Theme.modal-open = false; settings-nav.focus(); }
-        accepted => {
-            if CollectionState.confirm == 1 {
-                CollectionState.delete-confirmed = true;
-                CollectionState.confirm = 0;
-                CollectionState.action(5);
-            } else if CollectionState.confirm == 3 {
-                CollectionState.confirm = 0;
-                CollectionState.action(6);
-            } else {
-                CollectionState.merge-confirmed = true;
-                CollectionState.confirm = 0;
-                CollectionState.action(3);
-            }
-            Theme.modal-open = false;
-            settings-nav.focus();
-        }
-    }
-
-    if DataState.restore-confirm != 0 : ConfirmationDialog {
-        z: 100;
-        title: DataState.restore-confirm == 1 ? @tr("用这份备份替换当前全部记录？") : @tr("退出并打开修复工具？");
-        explanation: DataState.restore-confirm == 1
-            ? @tr("当前的活动、输入和快照会被备份里的内容整体替换，不会合并，无法撤销。")
-            : @tr("Timelens 会退出并打开修复工具，修复完成前不会记录活动和输入。");
-        detail: DataState.restore-confirm == 1 ? @tr("想留一份现在的数据，先取消，在上方「创建便携备份」导出一份。") : @tr("修复工具只在你确认后才会替换数据。");
-        accept-text: DataState.restore-confirm == 1 ? @tr("替换数据") : @tr("退出并打开");
-        dismissed => { DataState.restore-confirm = 0; Theme.modal-open = false; settings-nav.focus(); }
-        accepted => {
-            if DataState.restore-confirm == 1 {
-                DataState.replace-confirmed = true;
-                DataState.action(4);
-            } else {
-                DataState.action(10);
-            }
-            DataState.restore-confirm = 0;
-            Theme.modal-open = false;
-            settings-nav.focus();
-        }
-    }
-
-    if SettingsState.clear-confirm-open : ConfirmationDialog {
-        z: 100;
-        title: @tr("清空全部本地记录？");
-        explanation: @tr("活动、输入和快照将被删除，数据密钥也会轮换。此操作无法撤销。");
-        detail: @tr("普通设置与排除规则保留。外部备份和导出文件不会删除。");
-        accept-text: @tr("确认清空");
-        dismissed => { SettingsState.clear-confirm-open = false; Theme.modal-open = false; settings-nav.focus(); }
-        accepted => { SettingsState.clear-confirm-open = false; Theme.modal-open = false; SettingsState.clear-all(); settings-nav.focus(); }
-    }
-    if SnapshotState.delete-confirm : ConfirmationDialog {
-        z: 100;
-        title: SnapshotState.selected-time != "" ? @tr("删除 {} 的快照？", SnapshotState.selected-time) : @tr("删除这张快照图片？");
-        explanation: @tr("删除后图片无法恢复。");
-        accept-text: @tr("删除图片");
-        // The viewer may still be open behind the dialog, so the page stays
-        // disabled until it closes too.
-        dismissed => { SnapshotState.delete-confirm = false; Theme.modal-open = ModalState.any-open; if !SnapshotState.viewer-open { snapshots-nav.focus(); } }
-        accepted => {
-            SnapshotState.delete-confirm = false;
-            // The next image, or else the previous, takes the deleted one's
-            // place, so the viewer goes on like Photos.
-            SnapshotState.delete-selected();
-            if SnapshotState.preview.width == 0 { SnapshotState.viewer-open = false; }
-            Theme.modal-open = ModalState.any-open;
-            if !SnapshotState.viewer-open { snapshots-nav.focus(); }
-        }
-    }
-    if SnapshotState.delete-checked-confirm : ConfirmationDialog {
-        z: 100;
-        title: @tr("删除所选的 {n} 张快照图片？" | "删除所选的 {n} 张快照图片？" % SnapshotState.checked-count);
-        explanation: @tr("删除后图片无法恢复，时间线中保留对应的删除记录。");
-        accept-text: @tr("删除图片");
-        dismissed => { SnapshotState.delete-checked-confirm = false; Theme.modal-open = false; snapshots-nav.focus(); }
-        accepted => { SnapshotState.delete-checked-confirm = false; Theme.modal-open = false; SnapshotState.delete-checked(); snapshots-nav.focus(); }
+        focus-settings => { sidebar.focus-settings(); }
+        focus-snapshots => { sidebar.focus-snapshots(); }
     }
     if SnapshotState.viewer-open && SnapshotState.preview.width > 0 : PhotoViewer {
         z: 90;
@@ -1168,100 +869,12 @@ export component AppWindow inherits Window {
         can-export: SnapshotState.deletable && !DataState.busy;
         can-delete: SnapshotState.deletable;
         active: !SnapshotState.delete-confirm;
-        close => { SnapshotState.viewer-open = false; Theme.modal-open = ModalState.any-open; snapshots-nav.focus(); }
+        close => { SnapshotState.viewer-open = false; Theme.modal-open = ModalState.any-open; sidebar.focus-snapshots(); }
         step(offset) => { SnapshotState.step(SnapshotState.selected-index, offset); }
         export => { DataState.action(7); }
         delete => { SnapshotState.delete-confirm = true; }
     }
-    if SettingsState.pending-space-mib >= 0 : ConfirmationDialog {
-        z: 100;
-        title: @tr("把空间上限降到 {}？", SettingsState.pending-space-mib >= 1024 ? (SettingsState.pending-space-mib / 1024) + " GiB" : SettingsState.pending-space-mib + " MiB");
-        explanation: @tr("记录已用约 {} MiB，超过新的上限。最早的活动和输入明细会按天立即删除，直到低于上限，无法恢复。", SettingsState.retention-used-mib);
-        detail: @tr("永久累计的输入总数保留。快照使用自己的上限。外部备份和导出文件不会删除。");
-        accept-text: @tr("删除并降低上限");
-        dismissed => { SettingsState.pending-space-mib = -1; Theme.modal-open = false; settings-nav.focus(); }
-        accepted => {
-            SettingsState.retention-space-selected(SettingsState.pending-space-mib);
-            SettingsState.pending-space-mib = -1;
-            Theme.modal-open = false;
-            settings-nav.focus();
-        }
-    }
-
-    if SettingsState.retention-confirm-open : ConfirmationDialog {
-        z: 100;
-        title: SettingsState.pending-retention-snapshots ? @tr("缩短快照图片保留期？") : @tr("缩短活动数据保留期？");
-        explanation: SettingsState.pending-retention-snapshots
-            ? @tr("早于 {} 天的快照图片会立即删除，无法恢复。时间线中保留对应的清理记录。", SettingsState.pending-retention-days)
-            : @tr("{} 之前的应用活动和输入明细会立即删除，无法恢复。", SettingsState.retention-cutoff(SettingsState.pending-retention-days));
-        detail: SettingsState.pending-retention-snapshots
-            ? @tr("活动记录使用自己的保留策略，不受影响。外部备份和导出文件不会删除。")
-            : @tr("永久累计的输入总数保留。快照使用自己的保留策略。外部备份和导出文件不会删除。");
-        accept-text: @tr("删除并缩短");
-        dismissed => {
-            SettingsState.pending-retention-days = -1;
-            Theme.modal-open = false;
-            settings-nav.focus();
-        }
-        accepted => {
-            if SettingsState.pending-retention-snapshots { SnapshotState.retention-selected(SettingsState.pending-retention-days); } else { SettingsState.retention-selected(SettingsState.pending-retention-days); }
-            SettingsState.pending-retention-days = -1;
-            Theme.modal-open = false;
-            settings-nav.focus();
-        }
-    }
-
-    if DataState.move-phase != 0 : MoveDialog {
-        z: 100;
-        closed => { DataState.move-phase = 0; settings-nav.focus(); }
-    }
-
-    // The result of the last action, above pages, settings and dialogs.
-    if ShellState.action-status != "" : toast-box := Rectangle {
-        private property <int> kind: ShellState.status-kind(ShellState.action-status);
-        private property <string> path: ShellState.status-path(ShellState.action-status);
-        x: parent.width - self.width - 24px;
-        y: parent.height - self.height - 24px;
-        width: min(parent.width - 48px, toast.preferred-width);
-        height: toast.preferred-height;
-        border-radius: 12px;
-        background: Theme.toast;
-        drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: Theme.shadow-strong;
-        // Clicks on the toast stay on it.
-        toast-touch := TouchArea {
-            changed has-hover => { root.toast-hover = self.has-hover; root.arm-toast(); }
-        }
-        toast := HorizontalLayout {
-            padding-left: 14px; padding-right: 6px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
-            VerticalLayout {
-                alignment: center;
-                Image {
-                    width: 16px; height: 16px;
-                    source: toast-box.kind == 2 ? @image-url("icons/alert-triangle.svg") : toast-box.kind == 1 ? @image-url("icons/clock.svg") : @image-url("icons/check.svg");
-                    colorize: toast-box.kind == 2 ? #ffb4a8 : #ffffffb3;
-                }
-            }
-            Text { text: ShellState.action-status; color: Theme.on-tooltip; font-size: 13px; vertical-alignment: center; wrap: word-wrap; max-width: 520px; }
-            if toast-box.path != "" : Rectangle {
-                width: open-label.preferred-width + 20px; height: 30px; border-radius: 8px;
-                background: open-touch.has-hover ? #ffffff2e : #ffffff1a;
-                accessible-role: button;
-                accessible-label: @tr("打开文件夹");
-                accessible-action-default => { ShellState.open-folder(toast-box.path); }
-                open-label := Text { text: @tr("打开文件夹"); color: Theme.on-tooltip; font-size: 13px; vertical-alignment: center; }
-                open-touch := TouchArea { mouse-cursor: pointer; clicked => { ShellState.open-folder(toast-box.path); } }
-            }
-            Rectangle {
-                width: 30px; height: 30px; border-radius: 8px;
-                background: dismiss.has-hover ? #ffffff1f : transparent;
-                accessible-role: button;
-                accessible-label: @tr("关闭提示");
-                accessible-action-default => { ShellState.action-status = ""; }
-                Image { width: 14px; height: 14px; source: @image-url("icons/x.svg"); colorize: #ffffffb3; }
-                dismiss := TouchArea { mouse-cursor: pointer; clicked => { ShellState.action-status = ""; } }
-            }
-        }
-    }
+    Toast { }
 
     // An invisible layer over the whole window. Changing it marks every pixel
     // dirty, so the software renderer repaints all of the window after a restore
