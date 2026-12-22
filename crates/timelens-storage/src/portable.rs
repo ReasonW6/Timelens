@@ -654,7 +654,11 @@ impl Backup<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SnapshotDisplay, SnapshotStoreRequest, SnapshotTrigger, fixtures};
+    use crate::{
+        SnapshotDisplay, SnapshotStoreRequest, SnapshotTrigger,
+        faults::{fail_at, failed},
+        fixtures,
+    };
 
     #[test]
     fn a_database_a_restore_could_not_read_is_not_exported() {
@@ -821,5 +825,36 @@ mod tests {
             source.snapshots().load_image(id).unwrap().webp,
             target.snapshots().load_image(id).unwrap().webp
         );
+    }
+
+    #[test]
+    fn a_restore_that_cannot_be_prepared_leaves_no_stage() {
+        let (_source, mut source) = fixtures::storage();
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let stages = tempfile::tempdir().unwrap();
+        fail_at("replace_file");
+        assert!(Storage::prepare_restore(&archive, None, stages.path()).is_err());
+        assert!(failed());
+        assert_eq!(fs::read_dir(stages.path()).unwrap().count(), 0);
+
+        let prepared = Storage::prepare_restore(&archive, None, stages.path()).unwrap();
+        let names = fs::read_dir(stages.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(&names[..], [name] if name.starts_with(RESTORE_STAGE_PREFIX)));
+        drop(prepared);
+        assert_eq!(fs::read_dir(stages.path()).unwrap().count(), 0);
     }
 }

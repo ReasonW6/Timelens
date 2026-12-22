@@ -185,7 +185,10 @@ fn copy_local_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::contains_bytes;
+    use crate::{
+        faults::{fail_at, failed},
+        fixtures::contains_bytes,
+    };
 
     #[test]
     fn dpapi_round_trip_does_not_embed_the_plain_key() {
@@ -193,5 +196,40 @@ mod tests {
         let protected = protect_data(&key).unwrap();
         assert!(!contains_bytes(&protected, &key));
         assert_eq!(unprotect_data(&protected).unwrap(), key);
+    }
+
+    #[test]
+    fn an_interrupted_first_key_leaves_nothing_and_the_next_try_works() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(KEY_FILE);
+        for point in ["side_file_written", "replace_file"] {
+            fail_at(point);
+            assert!(load_or_create_key(&path).is_err(), "{point}");
+            assert!(failed(), "{point}");
+            assert_eq!(
+                fs::read_dir(directory.path()).unwrap().count(),
+                0,
+                "{point}"
+            );
+        }
+        let key = load_or_create_key(&path).unwrap();
+        assert_eq!(*load_key(&path).unwrap(), *key);
+    }
+
+    #[test]
+    fn an_interrupted_key_change_keeps_the_old_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(KEY_FILE);
+        let old = load_or_create_key(&path).unwrap();
+        let new = random_key().unwrap();
+        for point in ["side_file_written", "replace_file"] {
+            fail_at(point);
+            assert!(replace_key_file(&path, &new).is_err(), "{point}");
+            assert!(failed(), "{point}");
+            assert_eq!(*load_key(&path).unwrap(), *old, "{point}");
+            assert!(!new_key_path(&path).exists(), "{point}");
+        }
+        replace_key_file(&path, &new).unwrap();
+        assert_eq!(*load_key(&path).unwrap(), *new);
     }
 }

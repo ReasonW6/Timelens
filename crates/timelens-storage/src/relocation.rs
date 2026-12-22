@@ -329,7 +329,12 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{database::open_encrypted, fixtures, keys::load_key};
+    use crate::{
+        database::open_encrypted,
+        faults::{fail_after, failed},
+        fixtures,
+        keys::load_key,
+    };
     #[test]
     fn failed_pointer_publish_preserves_source_and_verified_destination() {
         let (source, mut storage) = fixtures::storage();
@@ -489,5 +494,40 @@ mod tests {
         storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap();
         assert!(!source.path().join("snapshots").exists());
         assert_eq!(fs::read_dir(target.join("snapshots")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_relocation_keeps_the_source_and_leaves_no_copy() {
+        let (source, mut storage) = fixtures::storage();
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("new-dataset");
+        // Half way through the database, and with one of its files already moved.
+        for (point, passes) in [("chunk_copied", 0), ("move_stage_entry", 1)] {
+            fail_after(point, passes);
+            let published = std::cell::Cell::new(false);
+            assert!(
+                storage
+                    .relocate(
+                        &target,
+                        |_| {
+                            published.set(true);
+                            Ok(())
+                        },
+                        |_, _, _| {}
+                    )
+                    .is_err(),
+                "{point}"
+            );
+            assert!(failed(), "{point}");
+            assert!(!published.get(), "{point}");
+            assert!(!target.exists(), "{point}");
+            assert_eq!(storage.data_directory(), source.path());
+            storage.maintenance().verify_integrity().unwrap();
+        }
+        assert_eq!(
+            storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap(),
+            0
+        );
+        storage.maintenance().verify_integrity().unwrap();
     }
 }

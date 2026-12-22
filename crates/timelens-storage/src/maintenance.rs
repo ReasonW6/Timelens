@@ -691,6 +691,7 @@ pub(crate) fn remove_quarantined_collector_state(directory: &Path) -> Result<()>
 mod tests {
     use super::*;
     use crate::{
+        faults::{fail_at, failed},
         fixtures::{event_batch, window_event},
         keys::KEY_FILE,
     };
@@ -1149,5 +1150,26 @@ mod tests {
                 .all(|artifact| !artifact.exists())
         );
         assert!(!directory.path().join(COLLECTOR_RESET_REQUEST_FILE).exists());
+    }
+
+    #[test]
+    fn clearing_that_cannot_store_its_new_key_keeps_the_dataset_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let key_path = directory.path().join(KEY_FILE);
+        let old_protected_key = fs::read(&key_path).unwrap();
+        fail_at("replace_file");
+        assert!(matches!(
+            storage.maintenance().clear_all(),
+            Err(StorageError::DataProtection(_))
+        ));
+        assert!(failed());
+        assert_eq!(fs::read(&key_path).unwrap(), old_protected_key);
+        drop(storage);
+
+        let reopened = Storage::open(directory.path()).unwrap();
+        reopened.maintenance().verify_integrity().unwrap();
+        reopened.maintenance().clear_all().unwrap();
+        assert_ne!(fs::read(&key_path).unwrap(), old_protected_key);
     }
 }

@@ -633,10 +633,12 @@ fn restore_backup(database_path: &Path, backup_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::{fs, io};
+    use zeroize::Zeroizing;
 
     use crate::{
         Storage,
         database::DATABASE_FILE,
+        faults::{fail_after, fail_at, failed},
         keys::{KEY_FILE, load_key, load_or_create_key},
     };
     #[test]
@@ -816,5 +818,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rollback_table, 0);
+    }
+
+    /// A dataset still at schema version 2, as an older Timelens left it.
+    fn old_dataset(directory: &Path) -> Zeroizing<Vec<u8>> {
+        let key = load_or_create_key(&directory.join(KEY_FILE)).unwrap();
+        let connection = migrate_database(
+            &directory.join(DATABASE_FILE),
+            &directory.join(BACKUP_FILE),
+            &key,
+            &MIGRATIONS[..2],
+        )
+        .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO runtime_health VALUES ('core', 4242, 1, NULL);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        key
+    }
+
+    #[test]
+    fn an_upgrade_interrupted_while_backing_up_starts_over_next_time() {
+        for point in ["chunk_copied", "side_file_written", "replace_file"] {
+            let directory = tempfile::tempdir().unwrap();
+            let key = old_dataset(directory.path());
+            let database_path = directory.path().join(DATABASE_FILE);
+            let backup_path = directory.path().join(BACKUP_FILE);
+            fail_at(point);
+            assert!(Storage::open(directory.path()).is_err(), "{point}");
+            assert!(failed(), "{point}");
+            assert_eq!(inspect_database(&database_path, &key).unwrap(), 2);
+            assert!(!backup_path.exists(), "{point}");
+            assert!(!partial_path(&backup_path).exists(), "{point}");
+
+            let upgraded = Storage::open(directory.path()).unwrap();
+            assert_eq!(upgraded.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
+    fn a_rollback_interrupted_while_restoring_finishes_next_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = old_dataset(directory.path());
+        let database_path = directory.path().join(DATABASE_FILE);
+        let backup_path = directory.path().join(BACKUP_FILE);
+        let mut migrations = MIGRATIONS[..2].to_vec();
+        migrations.push(Migration {
+            version: 3,
+            sql: "INVALID SQL;",
+        });
+        // The first replacement makes the backup, the second puts it back.
+        fail_after("replace_file", 1);
+        assert!(migrate_database(&database_path, &backup_path, &key, &migrations).is_err());
+        assert!(failed());
+        assert!(backup_path.exists());
+        assert!(!partial_path(&database_path).exists());
+
+        let upgraded = Storage::open(directory.path()).unwrap();
+        assert!(!backup_path.exists());
+        let kept: i64 = upgraded
+            .connection
+            .query_row(
+                "SELECT last_healthy_utc_ms FROM runtime_health WHERE component = 'core'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 4242);
     }
 }

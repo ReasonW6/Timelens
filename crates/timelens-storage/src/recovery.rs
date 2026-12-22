@@ -333,7 +333,10 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures;
+    use crate::{
+        faults::{fail_at, failed},
+        fixtures,
+    };
     #[test]
     fn any_sqlite_corruption_error_latches_read_only_before_next_operation() {
         let (source, s) = fixtures::storage();
@@ -454,5 +457,29 @@ mod tests {
             .maintenance()
             .verify_integrity()
             .unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_recovery_leaves_neither_a_dataset_nor_its_stages() {
+        let (source, s) = fixtures::storage();
+        s.maintenance().checkpoint().unwrap();
+        drop(s);
+        let before = fs::read(source.path().join(DATABASE_FILE)).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("recovered");
+        // While reading the original, storing the new key, and at the very end.
+        for point in ["chunk_copied", "replace_file", "rename_stage"] {
+            fail_at(point);
+            assert!(
+                Storage::recover_to_new_directory(source.path(), &dest).is_err(),
+                "{point}"
+            );
+            assert!(failed(), "{point}");
+            assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0, "{point}");
+            assert_eq!(fs::read(source.path().join(DATABASE_FILE)).unwrap(), before);
+        }
+        let (repaired, _) = Storage::recover_to_new_directory(source.path(), &dest).unwrap();
+        repaired.maintenance().verify_integrity().unwrap();
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 }
