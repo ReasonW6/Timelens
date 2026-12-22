@@ -23,14 +23,11 @@ use super::{
     migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS},
     snapshot_container,
     snapshots::snapshot_pixel_hash,
-    staging::write_new_file,
+    staging::{RESTORE_STAGE_PREFIX, StageDir, write_new_file},
     unix_time_ms,
 };
 
 const FORMAT: u32 = 1;
-/// The name a restore's unpacked backup goes under, beside the data directory or
-/// in the control directory, until it is checked and installed.
-pub const RESTORE_STAGE_PREFIX: &str = "timelens-restore-";
 const MAX_DB: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE: u64 = 4 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
@@ -58,7 +55,7 @@ pub struct BackupEntry {
 }
 pub struct PreparedRestore {
     storage: Storage,
-    _directory: tempfile::TempDir,
+    _directory: StageDir,
     pub info: BackupInfo,
 }
 pub enum ExportFormat {
@@ -228,9 +225,7 @@ impl Storage {
         plain.execute_batch(
             "DELETE FROM snapshot_container_records; DELETE FROM snapshot_containers;",
         )?;
-        let directory = tempfile::Builder::new()
-            .prefix(RESTORE_STAGE_PREFIX)
-            .tempdir_in(stage_parent)?;
+        let directory = StageDir::new(stage_parent, RESTORE_STAGE_PREFIX)?;
         let key = load_or_create_key(&directory.path().join(KEY_FILE))?;
         let database = directory.path().join(DATABASE_FILE);
         plain.execute(
@@ -652,13 +647,7 @@ impl Backup<'_> {
                 out.into_bytes()
             }
         };
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
+        write_new_file(destination, &bytes)
     }
 }
 

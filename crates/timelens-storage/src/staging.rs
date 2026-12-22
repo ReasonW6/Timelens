@@ -1,27 +1,102 @@
 //! Files and folders that take effect whole or not at all: they are written
 //! beside the place they belong and move there only once complete and synced.
+//! What a failure leaves unfinished is removed again.
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
+use tempfile::TempDir;
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
-use super::{Result, wide};
+use super::{Result, faults::fault, wide};
 
-pub(crate) fn copy_and_sync(source: &Path, destination: &Path) -> Result<()> {
-    let mut source = File::open(source)?;
-    let mut destination = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(destination)?;
-    io::copy(&mut source, &mut destination)?;
-    destination.sync_all()?;
-    Ok(())
+// The names of the folders a dataset is put together in, in front of a random
+// part. A process that ends midway leaves such a folder behind.
+
+/// A restore's unpacked backup, beside the data directory or in the control
+/// directory, until it is checked and installed.
+pub const RESTORE_STAGE_PREFIX: &str = "timelens-restore-";
+/// The copy a relocation checks, inside its destination.
+pub(crate) const MOVE_STAGE_PREFIX: &str = "timelens-move-";
+/// The working copy a recovery reads the damaged dataset from.
+pub(crate) const RECOVERY_READ_PREFIX: &str = "timelens-recovery-read-";
+/// The dataset a recovery rebuilds, beside its destination.
+pub(crate) const RECOVERED_STAGE_PREFIX: &str = "timelens-recovered-";
+
+/// A file being written beside the one it will replace.
+pub(crate) struct SideFile {
+    // Closes before `path` removes it, as fields drop in order.
+    file: File,
+    path: SyncedFile,
+}
+
+/// A side file that is complete and on disk. Dropped before it replaces its
+/// destination, it is removed.
+pub(crate) struct SyncedFile(PathBuf);
+
+impl SideFile {
+    /// Start a side file at `path`, over one an interrupted run left there.
+    pub(crate) fn create(path: PathBuf) -> io::Result<Self> {
+        Self::open(path, OpenOptions::new().create(true).truncate(true))
+    }
+
+    /// Start a side file at `path`, where no file may be yet.
+    pub(crate) fn create_new(path: PathBuf) -> io::Result<Self> {
+        Self::open(path, OpenOptions::new().create_new(true))
+    }
+
+    fn open(path: PathBuf, options: &mut OpenOptions) -> io::Result<Self> {
+        let file = options.write(true).open(&path)?;
+        Ok(Self {
+            file,
+            path: SyncedFile(path),
+        })
+    }
+
+    /// Write `bytes` as the file's whole content.
+    pub(crate) fn write(mut self, bytes: &[u8]) -> io::Result<SyncedFile> {
+        self.file.write_all(bytes)?;
+        self.sync()
+    }
+
+    fn sync(self) -> io::Result<SyncedFile> {
+        fault("side_file_written")?;
+        self.file.sync_all()?;
+        Ok(self.path)
+    }
+}
+
+impl SyncedFile {
+    /// Move the file over `destination`, flushed to disk before returning. A
+    /// failure leaves `destination` as it was.
+    pub(crate) fn replace(self, destination: &Path) -> io::Result<()> {
+        fault("replace_file")?;
+        let source = wide(&self.0);
+        let target = wide(destination);
+        // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SyncedFile {
+    fn drop(&mut self) {
+        // Once it replaced its destination, nothing is left under this name.
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Where a copy is written before it replaces `destination`.
@@ -32,32 +107,52 @@ pub(crate) fn partial_path(destination: &Path) -> PathBuf {
 }
 
 /// Copy `source` over `destination` so that `destination` is either untouched or
-/// the whole, synced copy: the copy goes to a side file that replaces it only
-/// once complete. A copy cut short leaves only the side file, which is removed.
+/// the whole, synced copy.
 pub(crate) fn copy_atomically(source: &Path, destination: &Path) -> Result<()> {
-    let partial = partial_path(destination);
-    let copied = copy_and_sync(source, &partial).and_then(|()| replace_file(&partial, destination));
-    if copied.is_err() {
-        let _ = fs::remove_file(&partial);
-    }
-    copied
+    let mut side = SideFile::create(partial_path(destination))?;
+    copy_into(source, &mut side.file, &mut |_| {})?;
+    side.sync()?.replace(destination)?;
+    Ok(())
 }
 
-/// Move `from` over `to`, flushed to disk before returning.
-pub(crate) fn replace_file(from: &Path, to: &Path) -> Result<()> {
-    let source = wide(from);
-    let destination = wide(to);
-    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
+/// Copy `source` to `destination` directly, as into a folder that is itself a
+/// stage. `copied` hears of the bytes as they are written.
+pub(crate) fn copy_and_sync(
+    source: &Path,
+    destination: &Path,
+    copied: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(destination)?;
+    copy_into(source, &mut target, copied)?;
+    target.sync_all()?;
+    Ok(())
+}
+
+/// Copy in chunks so a large database still reports progress as it goes.
+fn copy_into(source: &Path, target: &mut File, copied: &mut dyn FnMut(u64)) -> Result<()> {
+    let mut source = File::open(source)?;
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        target.write_all(&buffer[..read])?;
+        copied(read as u64);
+        fault("chunk_copied")?;
     }
+    Ok(())
+}
+
+/// Write a file that must not exist yet, synced to disk.
+pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -69,59 +164,65 @@ pub(crate) fn remove_file_if_present(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
+/// A folder a dataset is put together in before it moves to its place. It is
+/// removed when dropped, with whatever it still holds.
+pub(crate) struct StageDir(TempDir);
 
-/// Copy in chunks so a large database still reports progress as it goes.
-pub(crate) fn copy_counted(
-    source: &Path,
-    destination: &Path,
-    copied: &mut dyn FnMut(u64),
-) -> Result<()> {
-    use std::io::{Read, Write};
-    let mut source = File::open(source)?;
-    let mut target = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(destination)?;
-    let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        target.write_all(&buffer[..read])?;
-        copied(read as u64);
+impl StageDir {
+    pub(crate) fn new(parent: &Path, prefix: &str) -> Result<Self> {
+        Ok(Self(
+            tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?,
+        ))
     }
-    target.sync_all()?;
-    Ok(())
-}
 
-/// Move the verified copy out of its staging folder into the destination. A
-/// failed move puts back what had moved so the stage cleans up as one piece.
-pub(crate) fn adopt_stage(stage: &Path, destination: &Path) -> Result<()> {
-    let names = fs::read_dir(stage)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for (index, name) in names.iter().enumerate() {
-        if let Err(error) = fs::rename(stage.join(name), destination.join(name)) {
-            for moved in names[..index].iter().rev() {
-                let _ = fs::rename(destination.join(moved), stage.join(moved));
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// Move everything the stage holds into the existing folder `destination`. A
+    /// failed move puts back what had moved so the stage cleans up as one piece.
+    pub(crate) fn move_contents_into(&self, destination: &Path) -> Result<()> {
+        let stage = self.path();
+        let names = fs::read_dir(stage)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        for (index, name) in names.iter().enumerate() {
+            let moved = fault("move_stage_entry")
+                .and_then(|()| fs::rename(stage.join(name), destination.join(name)));
+            if let Err(error) = moved {
+                for moved in names[..index].iter().rev() {
+                    let _ = fs::rename(destination.join(moved), stage.join(moved));
+                }
+                return Err(error.into());
             }
-            return Err(error.into());
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Turn the stage itself into the folder `destination`, which must not exist.
+    pub(crate) fn become_directory(self, destination: &Path) -> Result<()> {
+        fault("rename_stage")?;
+        fs::rename(self.path(), destination)?;
+        // Nothing is left under the stage's own name to remove.
+        let _ = self.0.keep();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::faults::{fail_after, fail_at, failed};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
 
     #[test]
     fn copies_replace_their_destination_only_when_complete() {
@@ -136,5 +237,92 @@ mod tests {
         copy_atomically(&source, &destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         assert!(!partial_path(&destination).exists());
+    }
+
+    #[test]
+    fn an_interrupted_replacement_keeps_the_old_file_and_no_side_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        // More than one chunk, so the first interruption is half way through.
+        let content = vec![7_u8; (1 << 20) + 1];
+        fs::write(&source, &content).unwrap();
+        fs::write(&destination, b"old").unwrap();
+        for point in ["chunk_copied", "side_file_written", "replace_file"] {
+            fail_at(point);
+            assert!(copy_atomically(&source, &destination).is_err(), "{point}");
+            assert!(failed(), "{point}");
+            assert_eq!(fs::read(&destination).unwrap(), b"old", "{point}");
+            assert_eq!(names(directory.path()), ["destination", "source"]);
+        }
+        // Windows itself refuses while another program holds the destination.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&destination)
+            .unwrap();
+        assert!(copy_atomically(&source, &destination).is_err());
+        drop(held);
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert_eq!(names(directory.path()), ["destination", "source"]);
+
+        copy_atomically(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), content);
+        assert_eq!(names(directory.path()), ["destination", "source"]);
+    }
+
+    #[test]
+    fn a_side_file_replaces_a_leftover_unless_it_must_be_new() {
+        let directory = tempfile::tempdir().unwrap();
+        let side = directory.path().join("side");
+        let destination = directory.path().join("destination");
+        fs::write(&side, b"left over and longer").unwrap();
+        // Refused, the file that was already there is not this one's to remove.
+        assert!(SideFile::create_new(side.clone()).is_err());
+        assert_eq!(fs::read(&side).unwrap(), b"left over and longer");
+        SideFile::create(side)
+            .unwrap()
+            .write(b"new")
+            .unwrap()
+            .replace(&destination)
+            .unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert_eq!(names(directory.path()), ["destination"]);
+    }
+
+    #[test]
+    fn a_stage_that_cannot_move_whole_is_put_back_and_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+        let stage = StageDir::new(directory.path(), "stage-").unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(stage.path().join(name), name).unwrap();
+        }
+        fail_after("move_stage_entry", 2);
+        assert!(stage.move_contents_into(&destination).is_err());
+        assert!(failed());
+        assert_eq!(names(&destination), [""; 0]);
+        assert_eq!(names(stage.path()), ["a", "b", "c"]);
+        drop(stage);
+        assert_eq!(names(directory.path()), ["destination"]);
+    }
+
+    #[test]
+    fn a_stage_becomes_its_destination_or_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination");
+        let staged = || {
+            let stage = StageDir::new(directory.path(), "stage-").unwrap();
+            fs::write(stage.path().join("a"), b"a").unwrap();
+            stage
+        };
+        fail_at("rename_stage");
+        assert!(staged().become_directory(&destination).is_err());
+        assert!(failed());
+        assert_eq!(names(directory.path()), [""; 0]);
+        staged().become_directory(&destination).unwrap();
+        assert_eq!(names(directory.path()), ["destination"]);
+        assert_eq!(names(&destination), ["a"]);
     }
 }

@@ -27,12 +27,11 @@ pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
     FocusSpans, normalize_folder,
 };
-pub use portable::{
-    BackupInfo, BackupOptions, ExportFormat, PreparedRestore, RESTORE_STAGE_PREFIX,
-};
+pub use portable::{BackupInfo, BackupOptions, ExportFormat, PreparedRestore};
 pub use recovery::RecoveryReport;
 pub use refusal::{Refusal, SwitchFailure, set_refusal_text};
 pub use relocation::RelocationStep;
+pub use staging::RESTORE_STAGE_PREFIX;
 pub use timeline::{
     ApplicationIconSource, TimelineApplication, TimelineGap, TimelineSegment, TimelineSnapshot,
     TimelineWindow,

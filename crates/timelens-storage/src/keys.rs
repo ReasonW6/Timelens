@@ -1,9 +1,8 @@
 //! The dataset's data key: made at random and kept on disk only under Windows
 //! data protection, so only the same Windows user can read it.
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 
@@ -13,11 +12,10 @@ use windows_sys::Win32::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
         CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
-    Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
 };
 use zeroize::Zeroizing;
 
-use super::{Result, StorageError, wide};
+use super::{Result, StorageError, staging::SideFile, wide};
 
 pub(crate) const KEY_FILE: &str = "data-key.dpapi";
 
@@ -33,21 +31,10 @@ pub(crate) fn load_or_create_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     }
 
     let key = random_key()?;
-    let protected = protect_data(&key)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    file.write_all(KEY_MAGIC)?;
-    file.write_all(&(protected.len() as u32).to_le_bytes())?;
-    file.write_all(&protected)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
-    }
+    let content = key_file_content(&key)?;
+    SideFile::create_new(new_key_path(path))?
+        .write(&content)?
+        .replace(path)?;
     Ok(key)
 }
 
@@ -91,35 +78,24 @@ pub(crate) fn random_key() -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub(crate) fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
-    let protected = protect_data(key)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)?;
-    file.write_all(KEY_MAGIC)?;
-    file.write_all(&(protected.len() as u32).to_le_bytes())?;
-    file.write_all(&protected)?;
-    file.sync_all()?;
-    drop(file);
+    let content = key_file_content(key)?;
+    SideFile::create(new_key_path(path))?
+        .write(&content)?
+        .replace(path)
+        .map_err(|error| StorageError::DataProtection(error.raw_os_error().unwrap_or_default()))
+}
 
-    let source = wide(&temporary);
-    let destination = wide(path);
-    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        let status = last_os_error_code();
-        let _ = fs::remove_file(&temporary);
-        return Err(StorageError::DataProtection(status));
-    }
-    Ok(())
+/// Where a key file is written before it takes effect.
+fn new_key_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("dpapi.new.{}", std::process::id()))
+}
+
+fn key_file_content(key: &[u8]) -> Result<Vec<u8>> {
+    let protected = protect_data(key)?;
+    let mut content = KEY_MAGIC.to_vec();
+    content.extend_from_slice(&(protected.len() as u32).to_le_bytes());
+    content.extend_from_slice(&protected);
+    Ok(content)
 }
 
 fn protect_data(plain: &[u8]) -> Result<Vec<u8>> {

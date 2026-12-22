@@ -15,7 +15,9 @@ use super::{
     portable::{quoted, sanitize, table_names},
     relocation, snapshot_container,
     snapshots::snapshot_pixel_hash,
-    staging::{copy_and_sync, write_new_file},
+    staging::{
+        RECOVERED_STAGE_PREFIX, RECOVERY_READ_PREFIX, StageDir, copy_and_sync, write_new_file,
+    },
     unix_time_ms,
 };
 
@@ -76,13 +78,11 @@ impl Storage {
             .parent()
             .ok_or_else(|| StorageError::Refused(Refusal::RecoveryDirectoryInvalid))?;
         fs::create_dir_all(parent)?;
-        let working = tempfile::Builder::new()
-            .prefix("timelens-recovery-read-")
-            .tempdir_in(parent)?;
+        let working = StageDir::new(parent, RECOVERY_READ_PREFIX)?;
         for name in [DATABASE_FILE, KEY_FILE, "timelens.sqlite3-wal"] {
             let original = source.join(name);
             if original.exists() {
-                copy_and_sync(&original, &working.path().join(name))?;
+                copy_and_sync(&original, &working.path().join(name), &mut |_| {})?;
             }
         }
         let original_key = load_key(&working.path().join(KEY_FILE))?;
@@ -98,9 +98,7 @@ impl Storage {
                 supported: LATEST_SCHEMA_VERSION,
             });
         }
-        let stage = tempfile::Builder::new()
-            .prefix("timelens-recovered-")
-            .tempdir_in(parent)?;
+        let stage = StageDir::new(parent, RECOVERED_STAGE_PREFIX)?;
         let key_path = stage.path().join(KEY_FILE);
         let key = load_or_create_key(&key_path)?;
         let database = stage.path().join(DATABASE_FILE);
@@ -327,7 +325,7 @@ impl Storage {
         if destination.exists() {
             fs::remove_dir(&destination)?;
         }
-        fs::rename(stage.path(), &destination)?;
+        stage.become_directory(&destination)?;
         Ok((Storage::open(&destination)?, report))
     }
 }

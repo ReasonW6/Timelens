@@ -36,3 +36,10 @@ pub(crate) fn fail_at(point: &'static str) {
 pub(crate) fn fail_after(point: &'static str, passes: usize) {
     FAILURE.set(Some((point, passes)));
 }
+
+/// Whether the interruption set last has happened, so a test that never
+/// reached its point does not pass for the wrong reason.
+#[cfg(test)]
+pub(crate) fn failed() -> bool {
+    FAILURE.get().is_none()
+}

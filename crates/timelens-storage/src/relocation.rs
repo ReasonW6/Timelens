@@ -16,7 +16,7 @@ use super::{
     maintenance::remove_quarantined_collector_state,
     migrations::BACKUP_FILE,
     snapshot_container,
-    staging::{adopt_stage, copy_counted, remove_file_if_present},
+    staging::{MOVE_STAGE_PREFIX, StageDir, copy_and_sync, remove_file_if_present},
     wide,
 };
 
@@ -172,9 +172,7 @@ impl Storage {
         // file a postponed deletion cleanup still holds would stay behind for good.
         self.settle_snapshot_files()?;
         self.maintenance().verify_integrity()?;
-        let stage = tempfile::Builder::new()
-            .prefix("timelens-move-")
-            .tempdir_in(destination)?;
+        let stage = StageDir::new(destination, MOVE_STAGE_PREFIX)?;
         let mut names = self.snapshot_container_files()?;
         if !names
             .iter()
@@ -208,7 +206,7 @@ impl Storage {
         let mut copied = 0_u64;
         progress(RelocationStep::Copying, 0, total);
         for (source, target) in &files {
-            copy_counted(source, target, &mut |bytes| {
+            copy_and_sync(source, target, &mut |bytes| {
                 copied += bytes;
                 progress(RelocationStep::Copying, copied.min(total), total);
             })?;
@@ -226,7 +224,7 @@ impl Storage {
             staged.maintenance().checkpoint()?;
         }
         progress(RelocationStep::Switching, 0, 1);
-        adopt_stage(stage.path(), destination)?;
+        stage.move_contents_into(destination)?;
         let mut replacement = Storage::open(destination)?;
         replacement.set_control_directory(&self.control_directory)?;
         replacement.maintenance().checkpoint()?;
