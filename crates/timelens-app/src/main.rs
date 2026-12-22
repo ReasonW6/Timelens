@@ -81,6 +81,10 @@ slint::include_modules!();
 /// so history past its retention lingers at most this long.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How long after the start its first run waits. Opening the dataset has just
+/// checked it, and an hour's worth of history more or less is nothing urgent.
+const MAINTENANCE_DELAY: Duration = Duration::from_secs(3 * 60);
+
 /// Timelens runs as the signed-in user; only the collector is elevated.
 fn require_ordinary_privilege() -> Result<()> {
     use windows_sys::Win32::{
@@ -149,9 +153,14 @@ fn run() -> Result<()> {
             SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
         let data = options.data_directory()?;
         let control = options.control_directory()?;
-        // The diagnostic logs live only in the control directory; a moved dataset
-        // may hold unrelated files of the same names.
-        for name in [diagnostics::CORE_LOG_FILE, diagnostics::COLLECTOR_LOG_FILE] {
+        data_ui::remove_unfinished_work(&control, &data);
+        // These live only in the control directory; a moved dataset may hold
+        // unrelated files of the same names.
+        for name in [
+            diagnostics::CORE_LOG_FILE,
+            diagnostics::COLLECTOR_LOG_FILE,
+            data_ui::WORK_DIRECTORIES_FILE,
+        ] {
             match std::fs::remove_file(control.join(name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -219,21 +228,8 @@ fn run() -> Result<()> {
         options.recover,
     )?;
     storage.set_control_directory(&control_directory)?;
-    data_ui::remove_stale_restore_stages(&storage);
     let data_directory = storage.data_directory().to_path_buf();
-    let retention = storage
-        .maintenance()
-        .apply_retention(unix_time_ms())
-        .context("failed to apply the configured retention policy")?;
-    if retention.activity_items > 0 || retention.input_items > 0 || retention.snapshot_items > 0 {
-        println!(
-            "retention cleanup complete: snapshot_items={} activity_items={} input_items={} released_bytes={}",
-            retention.snapshot_items,
-            retention.activity_items,
-            retention.input_items,
-            retention.released_bytes
-        );
-    }
+    data_ui::remove_unfinished_work(&control_directory, &data_directory);
     storage.record_component_health("core", PROTOCOL_VERSION, None)?;
     let collector_task = options.collector_task();
     if let Some(task) = &collector_task {
@@ -289,6 +285,9 @@ fn run() -> Result<()> {
     }
     let maintenance_storage = Arc::clone(&storage);
     thread::spawn(move || {
+        // Both steps hold the storage, and on a day's first start the check reads
+        // all of it. The window and the tray come first.
+        thread::sleep(MAINTENANCE_DELAY);
         loop {
             // Each step runs on its own, so one that fails (as the integrity check
             // does on a quarantined dataset) does not skip the other; failures are

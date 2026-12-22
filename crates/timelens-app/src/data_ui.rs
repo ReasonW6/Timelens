@@ -284,63 +284,54 @@ fn stage_parent(storage: &Storage) -> PathBuf {
             || storage.control_directory().to_path_buf(),
             Path::to_path_buf,
         );
-    remember_stage_parent(storage.control_directory(), &parent);
+    remember_work_directory(storage.control_directory(), &parent);
     parent
 }
 
-/// The control directory's list of other directories a restore unpacked into,
-/// so a restore cut short there is cleaned up too.
-const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
+/// The control directory's list of other directories where a restore, a move or a
+/// recovery puts a dataset together, so one cut short there is cleaned up too. The
+/// name is from when only restores were noted.
+pub const WORK_DIRECTORIES_FILE: &str = "restore-stage-parents.txt";
 
-/// Notes that a restore unpacks into `parent`, before it starts.
-pub fn remember_stage_parent(control: &Path, parent: &Path) {
-    if parent == control {
+/// Notes that a dataset is about to be put together in `directory`.
+pub fn remember_work_directory(control: &Path, directory: &Path) {
+    if directory == control {
         return;
     }
-    let list = control.join(STAGE_PARENTS_FILE);
-    let mut parents = fs::read_to_string(&list).unwrap_or_default();
-    let line = parent.display().to_string();
-    if !parents.lines().any(|known| known == line) {
-        parents.push_str(&line);
-        parents.push('\n');
-        let _ = fs::create_dir_all(control).and_then(|()| fs::write(&list, parents));
+    let list = control.join(WORK_DIRECTORIES_FILE);
+    let mut noted = fs::read_to_string(&list).unwrap_or_default();
+    let line = directory.display().to_string();
+    if !noted.lines().any(|known| known == line) {
+        noted.push_str(&line);
+        noted.push('\n');
+        let _ = fs::create_dir_all(control).and_then(|()| fs::write(&list, noted));
     }
 }
 
-/// What a restore cut short by the process ending left unpacked: a whole
-/// dataset with its key. Nothing restores at startup, so every one is stale,
-/// in the control directory, beside the data directory, or wherever a restore
-/// noted it unpacked.
-pub fn remove_stale_restore_stages(storage: &Storage) {
-    let list = storage.control_directory().join(STAGE_PARENTS_FILE);
+/// Removes what a restore, a move or a recovery cut short by the process ending
+/// left behind: a whole dataset with its key. For startup and uninstalling, when
+/// none is running, so every one found is stale: in the control directory, in or
+/// beside the data directory, or wherever one was noted. A noted directory that
+/// cannot be cleaned now, as on a disk that is not connected, stays noted.
+pub fn remove_unfinished_work(control: &Path, data: &Path) {
+    let list = control.join(WORK_DIRECTORIES_FILE);
     let noted = fs::read_to_string(&list).unwrap_or_default();
-    let parents = [
-        Some(storage.control_directory().to_path_buf()),
-        storage.data_directory().parent().map(Path::to_path_buf),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        noted
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from),
-    );
-    let _ = fs::remove_file(&list);
-    for parent in parents {
-        let Ok(entries) = fs::read_dir(&parent) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let stale = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(timelens_storage::RESTORE_STAGE_PREFIX));
-            if stale && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+    for directory in [Some(control), Some(data), data.parent()]
+        .into_iter()
+        .flatten()
+    {
+        Storage::remove_unfinished_work(directory);
     }
+    let left = noted
+        .lines()
+        .filter(|line| !line.is_empty() && !Storage::remove_unfinished_work(Path::new(line)))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    let _ = if left.is_empty() {
+        fs::remove_file(&list)
+    } else {
+        fs::write(&list, left)
+    };
 }
 pub fn install(
     w: &AppWindow,
@@ -541,6 +532,7 @@ pub fn install(
                             crate::snapshot::run_heavy_task(|| {
                                 let control =
                                     lock_storage(&storage)?.control_directory().to_path_buf();
+                                remember_work_directory(&control, &target);
                                 let _collector = pause_collector(&control)?;
                                 let mut shown = (-1.0_f32, Instant::now());
                                 let mut guard = lock_storage(&storage)?;
@@ -659,21 +651,70 @@ fn updates_ready(window: &slint::Weak<AppWindow>) {
 }
 
 #[cfg(test)]
-mod stage_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn stage_parents_are_noted_once_and_the_control_directory_never() {
+    fn work_directories_are_noted_once_and_the_control_directory_never() {
         let control = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        remember_stage_parent(control.path(), control.path());
-        assert!(!control.path().join(STAGE_PARENTS_FILE).exists());
-        remember_stage_parent(control.path(), elsewhere.path());
-        remember_stage_parent(control.path(), elsewhere.path());
-        let noted = fs::read_to_string(control.path().join(STAGE_PARENTS_FILE)).unwrap();
+        remember_work_directory(control.path(), control.path());
+        assert!(!control.path().join(WORK_DIRECTORIES_FILE).exists());
+        remember_work_directory(control.path(), elsewhere.path());
+        remember_work_directory(control.path(), elsewhere.path());
+        let noted = fs::read_to_string(control.path().join(WORK_DIRECTORIES_FILE)).unwrap();
         assert_eq!(
             noted.lines().collect::<Vec<_>>(),
             [elsewhere.path().display().to_string()]
         );
+    }
+
+    #[test]
+    fn unfinished_work_is_removed_wherever_it_was_noted_and_the_users_files_are_not() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let data = root.path().join("data");
+        let elsewhere = root.path().join("elsewhere");
+        let copies = [
+            control.join("timelens-restore-a1B2c3"),
+            data.join("timelens-move-a1B2c3"),
+            root.path().join("timelens-recovered-a1B2c3"),
+            elsewhere.join("timelens-recovery-read-a1B2c3"),
+        ];
+        for copy in &copies {
+            fs::create_dir_all(copy).unwrap();
+            fs::write(copy.join("data-key.dpapi"), b"key").unwrap();
+        }
+        fs::write(elsewhere.join("notes.txt"), b"mine").unwrap();
+        remember_work_directory(&control, &elsewhere);
+        remove_unfinished_work(&control, &data);
+        assert!(copies.iter().all(|copy| !copy.exists()));
+        assert!(elsewhere.join("notes.txt").exists());
+        assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_cleaned_yet_stays_noted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let copy = elsewhere.path().join("timelens-move-a1B2c3");
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join("timelens.sqlite3"), b"data").unwrap();
+        remember_work_directory(&control, elsewhere.path());
+        // Another program, such as a virus scanner, still has it open.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(copy.join("timelens.sqlite3"))
+            .unwrap();
+        remove_unfinished_work(&control, &control);
+        assert!(copy.exists());
+        assert!(control.join(WORK_DIRECTORIES_FILE).exists());
+        drop(held);
+        remove_unfinished_work(&control, &control);
+        assert!(!copy.exists());
+        assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
     }
 }

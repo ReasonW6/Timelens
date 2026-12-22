@@ -613,11 +613,17 @@ pub fn install(
                                 thread::sleep(std::time::Duration::from_millis(50));
                             }
                             let _ = std::fs::remove_file(stop);
-                            storage
+                            // Everything is committed; folding the log in only tidies up
+                            // and also happens at the next start, so it never keeps
+                            // Timelens from quitting.
+                            if let Err(error) = storage
                                 .lock()
                                 .map_err(|_| anyhow!("storage lock poisoned"))?
                                 .maintenance()
-                                .checkpoint()?;
+                                .checkpoint()
+                            {
+                                eprintln!("the database log is left for the next start: {error}");
+                            }
                             Ok(())
                         });
                         match result {

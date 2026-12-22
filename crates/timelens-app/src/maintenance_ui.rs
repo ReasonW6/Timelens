@@ -122,11 +122,16 @@ fn install_clear_callback(window: &AppWindow, actions: &Actions) {
                     .clear_all_coordinated(Duration::from_secs(12))?;
                 data_ui::dataset_changed();
                 storage.record_component_health("core", PROTOCOL_VERSION, None)?;
-                Ok(trn!(
+                let cleared = trn!(
                     report.deleted_rows,
                     "已清空 {} 行本地数据并轮换数据密钥",
                     report.deleted_rows
-                ))
+                );
+                Ok(if report.collector_resumed {
+                    cleared
+                } else {
+                    tr!("{}，但采集器未能恢复记录，请重新启动 Timelens", cleared)
+                })
             },
             |result| result.unwrap_or_else(|error| tr!("清空失败：{}", error)),
         );
