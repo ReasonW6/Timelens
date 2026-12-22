@@ -17,6 +17,7 @@ use super::{
     Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError,
     crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256},
     database::{row_u64, to_sql_u64},
+    faults::fault,
     keys::{load_key, random_key},
     snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash},
 };
@@ -934,7 +935,7 @@ impl Storage {
         deletion.released_bytes = old_bytes.saturating_sub(new_bytes);
         deletion.cleanup_pending = self
             .finish_snapshot_key_cleanup()
-            .and_then(|()| fault("after_delete_commit"))
+            .and_then(|()| Ok(fault("after_delete_commit")?))
             .and_then(|()| {
                 Ok(fs::remove_file(image_path(
                     &self.snapshot_directory(),
@@ -1068,27 +1069,10 @@ fn read_blob(
     Ok(plain)
 }
 
-#[cfg(not(test))]
-fn fault(_: &'static str) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(test)]
-thread_local! { static FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) }; }
-
-#[cfg(test)]
-fn fault(point: &'static str) -> Result<()> {
-    if FAILURE.with(|f| f.get() == Some(point)) {
-        FAILURE.with(|f| f.set(None));
-        return Err(std::io::Error::other("injected snapshot storage interruption").into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{BackupOptions, SnapshotDisplay, SnapshotTrigger};
+    use crate::{BackupOptions, SnapshotDisplay, SnapshotTrigger, faults::fail_at};
     use chrono::{FixedOffset, Utc};
     use image::ImageEncoder;
 
@@ -1610,7 +1594,7 @@ pub(crate) mod tests {
         let id = storage.snapshots().store(&a).unwrap();
         let path = files(&storage)[0].clone();
         let before = fs::read(&path).unwrap();
-        FAILURE.with(|f| f.set(Some("after_append")));
+        fail_at("after_append");
         assert!(
             storage
                 .snapshots()
@@ -1665,11 +1649,11 @@ pub(crate) mod tests {
         let last = storage.snapshots().store(&b).unwrap();
         let old = files(&storage)[0].clone();
         let before = fs::read(&old).unwrap();
-        FAILURE.with(|f| f.set(Some("after_compaction_file")));
+        fail_at("after_compaction_file");
         assert!(storage.snapshots().delete(first).is_err());
         assert_eq!(fs::read(&old).unwrap(), before);
         assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
-        FAILURE.with(|f| f.set(Some("after_delete_commit")));
+        fail_at("after_delete_commit");
         assert!(matches!(
             storage.snapshots().delete(first),
             Err(StorageError::SnapshotCleanupPending(_))
@@ -1738,7 +1722,7 @@ pub(crate) mod tests {
         ];
         let originals = make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         drop(Storage::open(directory.path()).unwrap());
         for (path, bytes) in &originals {
             assert_eq!(fs::read(path).unwrap(), *bytes);
@@ -1858,7 +1842,7 @@ pub(crate) mod tests {
         let second = store_on_day(&storage, &later, "2023-11-15");
         make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         let opened = Storage::open(directory.path()).unwrap();
         let containers = opened.snapshot_container_files().unwrap();
         assert_eq!(containers.len(), 1);
@@ -1882,7 +1866,7 @@ pub(crate) mod tests {
         let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         let mut opened = Storage::open(directory.path()).unwrap();
         assert_eq!(opened.snapshot_container_files().unwrap().len(), 1);
         let moved = tempfile::tempdir().unwrap();
@@ -1905,7 +1889,7 @@ pub(crate) mod tests {
         let second = storage.snapshots().store(&b).unwrap();
         make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         let opened = Storage::open(directory.path()).unwrap();
         let containers = opened.snapshot_container_files().unwrap();
         assert_eq!(containers.len(), 1);
@@ -2103,7 +2087,7 @@ pub(crate) mod tests {
         let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_dates")));
+        fail_at("after_migration_dates");
         drop(Storage::open(directory.path()).unwrap());
         for (path, bytes) in &originals {
             assert_eq!(fs::read(path).unwrap(), *bytes);

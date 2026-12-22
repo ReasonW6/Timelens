@@ -5,6 +5,7 @@ mod collection;
 mod coverage;
 mod crypto;
 mod database;
+mod faults;
 #[cfg(test)]
 mod fixtures;
 mod ingest;
