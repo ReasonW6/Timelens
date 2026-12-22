@@ -1,0 +1,71 @@
+import { ScrollView } from "std-widgets.slint";
+import { Action, Note, Rule, Segmented, Segment, Switch, SettingRow, SettingsHeader, SettingsGroup } from "theme.slint";
+import { SnapshotState, SettingsState } from "state.slint";
+
+// When and what to capture, and how long images are kept.
+export component SnapshotSettings inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        alignment: start; spacing: 10px; padding-right: 18px; padding-bottom: 20px;
+        SettingsGroup {
+            SettingRow {
+                title: @tr("定时快照");
+                description: SnapshotState.enabled ? (SnapshotState.interval-minutes == 60 ? @tr("每 1 小时拍一张，只保存在本机。") : @tr("每 {} 分钟拍一张，只保存在本机。", SnapshotState.interval-minutes)) : @tr("已关闭，仍可在快照页手动拍一张。");
+                icon: @image-url("icons/camera.svg");
+                Switch { label: @tr("定时快照"); checked: SnapshotState.enabled; toggled(on) => { SnapshotState.toggle-enabled(); } }
+            }
+        }
+        Rectangle { height: 8px; }
+        SettingsHeader { text: @tr("拍摄"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("拍摄间隔");
+                description: SnapshotState.enabled ? @tr("每隔多久拍一张。") : @tr("开启定时快照后生效。");
+                icon: @image-url("icons/clock.svg");
+                Segmented {
+                    for minutes in [1, 3, 5, 10, 15, 30, 60] : Segment {
+                        text: minutes == 60 ? @tr("1 小时") : @tr("{} 分", minutes);
+                        accessible-label: minutes == 60 ? @tr("1 小时") : @tr("{} 分钟", minutes);
+                        enabled: SnapshotState.enabled;
+                        selected: SnapshotState.interval-minutes == minutes;
+                        clicked => { SnapshotState.interval-selected(minutes); }
+                    }
+                }
+            }
+            Rule { }
+            SettingRow {
+                title: @tr("拍摄的屏幕");
+                description: @tr("单屏时优先拍聚焦窗口所在的显示器。");
+                icon: @image-url("icons/layout-grid.svg");
+                Segmented {
+                    Segment { text: @tr("当前显示器"); selected: !SnapshotState.all-displays; clicked => { if SnapshotState.all-displays { SnapshotState.toggle-target(); } } }
+                    Segment { text: @tr("全部显示器"); selected: SnapshotState.all-displays; clicked => { if !SnapshotState.all-displays { SnapshotState.toggle-target(); } } }
+                }
+            }
+            Rule { }
+            SettingRow {
+                title: @tr("不拍摄某些应用");
+                description: @tr("在应用规则中为应用开启“不拍摄快照”。");
+                icon: @image-url("icons/ban.svg");
+                Action { text: @tr("应用规则"); clicked => { SettingsState.open-tab(2); } }
+            }
+        }
+        Rectangle { height: 8px; }
+        SettingsHeader { text: @tr("保留"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("图片保留时长");
+                description: @tr("空间上限 {}，超出时先清理最早的图片。", SnapshotState.capacity);
+                icon: @image-url("icons/history.svg");
+                Segmented {
+                    Segment { text: @tr("7 天"); selected: SnapshotState.retention-days == 7; clicked => { SettingsState.choose-snapshot-retention(7); } }
+                    Segment { text: @tr("30 天"); selected: SnapshotState.retention-days == 30; clicked => { SettingsState.choose-snapshot-retention(30); } }
+                    Segment { text: @tr("90 天"); selected: SnapshotState.retention-days == 90; clicked => { SettingsState.choose-snapshot-retention(90); } }
+                    Segment { text: @tr("1 年"); selected: SnapshotState.retention-days == 365; clicked => { SettingsState.choose-snapshot-retention(365); } }
+                    Segment { text: @tr("永久"); selected: SnapshotState.retention-days == 0; clicked => { SnapshotState.retention-selected(0); } }
+                }
+            }
+        }
+        Note { text: @tr("快照只保存在本机，不会发送到任何地方。"); font-size: 12px; }
+    }
+}

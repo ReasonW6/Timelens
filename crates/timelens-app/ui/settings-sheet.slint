@@ -1,0 +1,110 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Action, NavItem, Note, Rule } from "theme.slint";
+import { CollectionPanel } from "collection-panel.slint";
+import { AboutPage } from "about.slint";
+import { CategoryPanel } from "category-panel.slint";
+import { ShellState, SettingsState, ModalState } from "state.slint";
+import { GeneralSettings } from "settings-general.slint";
+import { RecordingSettings } from "settings-recording.slint";
+import { SnapshotSettings } from "settings-snapshots.slint";
+import { DataSettings } from "settings-data.slint";
+
+// The settings, floating above the window instead of replacing the page
+// underneath.
+export component SettingsSheet inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea { clicked => { SettingsState.close(); } }
+    settings-keys := FocusScope {
+        // Not in `init`; see ConfirmationDialog.
+        Timer { interval: 1ms; triggered => { settings-keys.focus(); self.running = false; } }
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape && !ModalState.any-open { SettingsState.close(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            width: min(1100px, parent.width - 64px);
+            height: min(800px, parent.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.layer;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 48px;
+            drop-shadow-offset-y: 18px;
+            drop-shadow-color: Theme.shadow-strong;
+            clip: true;
+            // Clicks inside the sheet must not reach the backdrop.
+            TouchArea { }
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 56px;
+                    padding-left: 24px; padding-right: 12px;
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; Image { width: 18px; height: 18px; source: @image-url("icons/settings.svg"); colorize: Theme.ink-2; } }
+                    Text { text: @tr("设置"); color: Theme.ink; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center; Action { quiet: true; icon: @image-url("icons/x.svg"); accessible-label: @tr("关闭设置"); clicked => { SettingsState.close(); } } }
+                }
+                Rule { }
+            HorizontalLayout {
+                padding: 24px; padding-top: 18px;
+                spacing: 28px;
+                VerticalLayout {
+                    width: 200px; spacing: 3px; alignment: start;
+                    NavItem { text: @tr("常规"); icon: @image-url("icons/settings.svg"); selected: SettingsState.tab == 6; clicked => { SettingsState.pick(6); } }
+                    NavItem { text: @tr("记录与隐私"); icon: @image-url("icons/shield.svg"); selected: SettingsState.tab == 0; clicked => { SettingsState.pick(0); } }
+                    NavItem { text: @tr("快照"); icon: @image-url("icons/camera.svg"); selected: SettingsState.tab == 1; clicked => { SettingsState.pick(1); } }
+                    NavItem { text: @tr("应用规则"); icon: @image-url("icons/ban.svg"); selected: SettingsState.tab == 2; clicked => { SettingsState.pick(2); } }
+                    NavItem { text: @tr("分类"); icon: @image-url("icons/tag.svg"); selected: SettingsState.tab == 4; clicked => { SettingsState.pick(4); } }
+                    NavItem { text: @tr("数据与存储"); icon: @image-url("icons/database.svg"); selected: SettingsState.tab == 3; clicked => { SettingsState.pick(3); } }
+                    NavItem { text: @tr("关于"); icon: @image-url("icons/info-circle.svg"); selected: SettingsState.tab == 5; clicked => { SettingsState.pick(5); } }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    max-width: 820px;
+                    spacing: 16px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: SettingsState.tab == 6 ? @tr("常规") : SettingsState.tab == 0 ? @tr("记录与隐私") : SettingsState.tab == 1 ? @tr("快照") : SettingsState.tab == 2 ? @tr("应用规则") : SettingsState.tab == 4 ? @tr("分类") : SettingsState.tab == 3 ? @tr("数据与存储") : @tr("关于");
+                            color: Theme.ink; font-size: 20px; font-weight: 600;
+                        }
+                        Note {
+                            text: SettingsState.tab == 6 ? @tr("设置 Timelens 的外观、统计显示与启动方式。")
+                                : SettingsState.tab == 0 ? @tr("Timelens 记录什么、不记录什么。")
+                                : SettingsState.tab == 1 ? @tr("定时拍摄屏幕快照，帮你回忆当时在做什么。")
+                                : SettingsState.tab == 2 ? @tr("为单个应用设置分类、排除、合并显示或删除历史。")
+                                : SettingsState.tab == 4 ? @tr("给应用分组，在统计的「趋势」里按分类查看。")
+                                : SettingsState.tab == 3 ? @tr("保留时长、备份与存储位置。")
+                                : @tr("版本、更新与项目信息。");
+                        }
+                    }
+
+                    if SettingsState.tab == 6 : GeneralSettings { }
+
+                    if SettingsState.tab == 0 : RecordingSettings { }
+
+                    if SettingsState.tab == 1 : SnapshotSettings { }
+
+                    if SettingsState.tab == 2 : CollectionPanel { vertical-stretch: 1; }
+                    if SettingsState.tab == 4 : CategoryPanel { vertical-stretch: 1; }
+
+                    if SettingsState.tab == 3 : DataSettings { }
+
+                    if SettingsState.tab == 5 : ScrollView {
+                        horizontal-scrollbar-policy: always-off;
+                        AboutPage {
+                            version: SettingsState.build-version;
+                            live: ShellState.window-shown;
+                            check-updates => { SettingsState.check-updates(); }
+                            open-project => { SettingsState.open-project(); }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 0; }
+            }
+            }
+        }
+    }
+}
