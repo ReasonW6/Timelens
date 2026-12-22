@@ -4,7 +4,9 @@ mod categories;
 mod collection;
 mod coverage;
 mod crypto;
+mod database;
 mod ingest;
+mod keys;
 mod migrations;
 mod portable;
 mod recovery;
@@ -42,43 +44,33 @@ use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    mem::size_of,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use database::{
+    DATABASE_FILE, GuardedConnection, check_integrity, cipher_version, database_files_bytes,
+    full_check, nonnegative_u64, open_encrypted, rekey, row_u64, schema_version, shm_path,
+    to_sql_u64, wal_path,
+};
+use keys::{KEY_FILE, load_key, load_or_create_key, random_key, replace_key_file};
 use migrations::{
     BACKUP_FILE, LATEST_SCHEMA_VERSION, MIGRATIONS, inspect_database, migrate_database,
     recover_interrupted_migration,
 };
 use prost::Message;
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use timelens_ipc::{
     COLLECTOR_QUARANTINE_SUFFIX, COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE,
     COLLECTOR_SPOOL_FILE, COLLECTOR_SPOOL_KEY_FILE, COLLECTOR_TRAY_STATE_FILE, CollectorEvent,
     EventBatch, IdentitySource, InputMinute, MonitoringGap, MonitoringGapReason, TrayTransition,
     TrayTransitionKind, WindowObservation, WindowTransitionKind, collector_event,
 };
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
-        CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    },
-    Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use zeroize::Zeroizing;
-
-const DATABASE_FILE: &str = "timelens.sqlite3";
-const KEY_FILE: &str = "data-key.dpapi";
-const KEY_MAGIC: &[u8; 8] = b"TLKEY\0\0\x01";
-const KEY_BYTES: usize = 32;
-const DPAPI_ENTROPY: &[u8] = b"Timelens local data key v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -124,52 +116,6 @@ impl StorageError {
             }
             _ => false,
         }
-    }
-}
-
-/// Before the next database access, latch corruption reported by any statement.
-/// All storage entrypoints use this connection, including UI operations.
-struct GuardedConnection {
-    raw: Connection,
-    quarantined: std::cell::Cell<bool>,
-}
-impl From<Connection> for GuardedConnection {
-    fn from(raw: Connection) -> Self {
-        Self {
-            raw,
-            quarantined: std::cell::Cell::new(false),
-        }
-    }
-}
-impl GuardedConnection {
-    fn quarantine(&self) {
-        if !self.quarantined.replace(true) {
-            let _ = self.raw.execute_batch("PRAGMA query_only=ON;");
-        }
-    }
-    fn is_quarantined(&self) -> bool {
-        // SAFETY: `self.raw` owns an open connection, so its handle is valid for this read-only query.
-        let code = unsafe { rusqlite::ffi::sqlite3_errcode(self.raw.handle()) };
-        if matches!(
-            code,
-            rusqlite::ffi::SQLITE_CORRUPT | rusqlite::ffi::SQLITE_NOTADB
-        ) {
-            self.quarantine();
-        }
-        self.quarantined.get()
-    }
-}
-impl std::ops::Deref for GuardedConnection {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        self.is_quarantined();
-        &self.raw
-    }
-}
-impl std::ops::DerefMut for GuardedConnection {
-    fn deref_mut(&mut self) -> &mut Connection {
-        self.is_quarantined();
-        &mut self.raw
     }
 }
 
@@ -745,37 +691,6 @@ fn union_duration_ms(intervals: &[(i64, i64)]) -> u64 {
     total
 }
 
-fn nonnegative_u64(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or_default()
-}
-
-pub(crate) fn row_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
-    let value = row.get::<_, i64>(index)?;
-    u64::try_from(value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Integer,
-            Box::new(error),
-        )
-    })
-}
-
-fn to_sql_u64(value: u64, label: &str) -> Result<i64> {
-    i64::try_from(value)
-        .map_err(|_| StorageError::Integrity(format!("{label} exceeds SQLite range")))
-}
-
-fn database_files_bytes(database_path: &Path) -> u64 {
-    [
-        database_path.to_owned(),
-        wal_path(database_path),
-        shm_path(database_path),
-    ]
-    .iter()
-    .filter_map(|path| path.metadata().ok().map(|metadata| metadata.len()))
-    .sum()
-}
-
 fn oldest_detail_timestamp(connection: &Connection) -> Result<Option<i64>> {
     connection
         .query_row(
@@ -821,43 +736,6 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
     year += if month <= 2 { 1 } else { 0 };
     (year as i32, month as u32, day as u32)
-}
-
-fn rekey(connection: &Connection, key: &[u8]) -> Result<()> {
-    connection.execute_batch(&format!("PRAGMA rekey = \"x'{}'\";", hex::encode(key)))?;
-    Ok(())
-}
-
-fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
-    let protected = protect_data(key)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)?;
-    file.write_all(KEY_MAGIC)?;
-    file.write_all(&(protected.len() as u32).to_le_bytes())?;
-    file.write_all(&protected)?;
-    file.sync_all()?;
-    drop(file);
-
-    let source = wide(&temporary);
-    let destination = wide(path);
-    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        let status = last_os_error_code();
-        let _ = fs::remove_file(&temporary);
-        return Err(StorageError::DataProtection(status));
-    }
-    Ok(())
 }
 
 fn validate_event_order(events: &[CollectorEvent]) -> Result<()> {
@@ -1675,210 +1553,6 @@ fn to_i64(value: u64, label: &str) -> Result<i64> {
         .map_err(|_| StorageError::InvalidBatch(format!("{label} exceeds SQLite range")))
 }
 
-fn open_encrypted(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
-    let flags = if read_only {
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-    };
-    let connection = Connection::open_with_flags(path, flags)?;
-    let key_hex = hex::encode(key);
-    connection.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
-    if cipher_version(&connection)?.is_empty() {
-        return Err(StorageError::CipherUnavailable);
-    }
-    connection.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA busy_timeout = 5000;",
-    )?;
-    if !read_only {
-        connection.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;",
-        )?;
-    }
-    Ok(connection)
-}
-
-fn cipher_version(connection: &Connection) -> Result<String> {
-    connection
-        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
-        .map_err(Into::into)
-}
-
-fn schema_version(connection: &Connection) -> Result<i64> {
-    connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(Into::into)
-}
-
-fn check_integrity(connection: &Connection) -> Result<()> {
-    let result: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-    if result == "ok" {
-        if connection
-            .prepare("PRAGMA foreign_key_check")?
-            .query([])?
-            .next()?
-            .is_some()
-        {
-            return Err(StorageError::Integrity("foreign key violation".into()));
-        }
-        Ok(())
-    } else {
-        Err(StorageError::Integrity(result))
-    }
-}
-
-fn load_or_create_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    if path.exists() {
-        return load_key(path);
-    }
-
-    let key = random_key()?;
-    let protected = protect_data(&key)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    file.write_all(KEY_MAGIC)?;
-    file.write_all(&(protected.len() as u32).to_le_bytes())?;
-    file.write_all(&protected)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
-    }
-    Ok(key)
-}
-
-fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let bytes = fs::read(path)?;
-    if bytes.len() < KEY_MAGIC.len() + size_of::<u32>() || &bytes[..KEY_MAGIC.len()] != KEY_MAGIC {
-        return Err(StorageError::InvalidKeyFile);
-    }
-    let length_offset = KEY_MAGIC.len();
-    let protected_length = u32::from_le_bytes(
-        bytes[length_offset..length_offset + 4]
-            .try_into()
-            .map_err(|_| StorageError::InvalidKeyFile)?,
-    ) as usize;
-    let protected = &bytes[length_offset + 4..];
-    if protected.len() != protected_length {
-        return Err(StorageError::InvalidKeyFile);
-    }
-    let key = unprotect_data(protected)?;
-    if key.len() != KEY_BYTES {
-        return Err(StorageError::InvalidKeyFile);
-    }
-    Ok(Zeroizing::new(key))
-}
-
-fn random_key() -> Result<Zeroizing<Vec<u8>>> {
-    let mut key = Zeroizing::new(vec![0_u8; KEY_BYTES]);
-    // SAFETY: `key` is a live buffer and the length passed is exactly its size.
-    let status = unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            key.as_mut_ptr(),
-            key.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    if status < 0 {
-        return Err(StorageError::DataProtection(status));
-    }
-    Ok(key)
-}
-
-fn protect_data(plain: &[u8]) -> Result<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
-        pbData: plain.as_ptr().cast_mut(),
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
-    };
-    let description = wide("Timelens local data key");
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input`, `entropy` and `description` point at buffers that outlive the call, the optional arguments are null, and `output` receives a LocalAlloc blob that `copy_local_blob` frees.
-    if unsafe {
-        CryptProtectData(
-            &input,
-            description.as_ptr(),
-            &entropy,
-            null(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    } == 0
-    {
-        return Err(StorageError::DataProtection(last_os_error_code()));
-    }
-    copy_local_blob(output)
-}
-
-/// The calling thread's last Windows error code, read right after a failed call.
-fn last_os_error_code() -> i32 {
-    io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or_default()
-}
-
-fn unprotect_data(protected: &[u8]) -> Result<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: protected.len() as u32,
-        pbData: protected.as_ptr().cast_mut(),
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
-    };
-    let mut description = null_mut();
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` and `entropy` point at buffers that outlive the call, the optional arguments are null, and the description and `output` LocalAlloc buffers are freed below.
-    if unsafe {
-        CryptUnprotectData(
-            &input,
-            &mut description,
-            &entropy,
-            null(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    } == 0
-    {
-        return Err(StorageError::DataProtection(last_os_error_code()));
-    }
-    if !description.is_null() {
-        // SAFETY: DPAPI allocated `description` with LocalAlloc; it is freed once and not used afterwards.
-        unsafe {
-            LocalFree(description.cast());
-        }
-    }
-    copy_local_blob(output)
-}
-
-fn copy_local_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>> {
-    if blob.pbData.is_null() || blob.cbData == 0 {
-        return Err(StorageError::InvalidKeyFile);
-    }
-    // SAFETY: DPAPI returned `cbData` bytes at the non-null `pbData`, which stay valid until the LocalFree below.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec();
-    // SAFETY: DPAPI allocated `pbData` with LocalAlloc; the bytes were copied out above and the pointer is not used again.
-    unsafe {
-        LocalFree(blob.pbData.cast());
-    }
-    Ok(bytes)
-}
-
 fn copy_and_sync(source: &Path, destination: &Path) -> Result<()> {
     let mut source = File::open(source)?;
     let mut destination = OpenOptions::new()
@@ -1946,14 +1620,6 @@ fn remove_quarantined_collector_state(directory: &Path) -> Result<()> {
         remove_file_if_present(&directory.join(format!("{name}{COLLECTOR_QUARANTINE_SUFFIX}")))?;
     }
     Ok(())
-}
-
-fn wal_path(database_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}-wal", database_path.display()))
-}
-
-fn shm_path(database_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}-shm", database_path.display()))
 }
 
 fn unix_time_ms() -> i64 {
@@ -2242,6 +1908,7 @@ impl Maintenance<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::contains_bytes;
     use super::*;
     use timelens_ipc::{PhysicalKeyCount, WindowTransition, collector_event};
 
@@ -2390,14 +2057,6 @@ mod tests {
         copy_atomically(&source, &destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         assert!(!partial_path(&destination).exists());
-    }
-
-    #[test]
-    fn dpapi_round_trip_does_not_embed_the_plain_key() {
-        let key = [0x5a_u8; KEY_BYTES];
-        let protected = protect_data(&key).unwrap();
-        assert!(!contains_bytes(&protected, &key));
-        assert_eq!(unprotect_data(&protected).unwrap(), key);
     }
 
     #[test]
@@ -3604,12 +3263,6 @@ mod tests {
         assert_eq!(timeline.applications[0].background_ms, 1_000);
         assert!(timeline.applications[0].segments[0].inferred_tray);
     }
-
-    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-    }
 }
 
 #[cfg(test)]
@@ -3653,5 +3306,11 @@ pub(crate) mod fixtures {
             })
             .unwrap();
         (dir, storage)
+    }
+
+    pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
     }
 }

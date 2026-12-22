@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Seek},
 };
+use zeroize::Zeroizing;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const FORMAT: u32 = 1;
@@ -68,19 +69,6 @@ pub(crate) fn table_names(c: &Connection) -> Result<Vec<String>> {
 }
 pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-fn full_check(c: &Connection) -> Result<()> {
-    let errors = c
-        .prepare("PRAGMA integrity_check")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if errors != ["ok"] {
-        return Err(StorageError::Refused(Refusal::DatabaseIntegrityFailed));
-    }
-    if c.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(StorageError::Refused(Refusal::DatabaseReferencesFailed));
-    }
-    Ok(())
 }
 
 fn validate_schema(c: &Connection, version: i64) -> Result<()> {
