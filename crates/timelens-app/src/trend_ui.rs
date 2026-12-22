@@ -4,8 +4,8 @@
 use crate::i18n::{tr, trn};
 use crate::timeline_view::{local_datetime_at, resolve_local_boundary};
 use crate::{
-    AppWindow, AppsScope, ShellState, StatsState, TrendBar, TrendCategory, TrendPart, TrendState,
-    UiState, status_ui::show_status,
+    AppWindow, AppsScope, Page, ShellState, StatsState, StatsTab, TrendBar, TrendCategory,
+    TrendPart, TrendState, UiState, status_ui::show_status,
 };
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Timelike};
 use slint::{Color, ComponentHandle, ModelRc, VecModel};
@@ -157,7 +157,8 @@ pub fn invalidate() {
 /// Read the trend of the statistics range in the background when its tab is
 /// on screen and due, and show it once read.
 pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiState) {
-    if window.global::<ShellState>().get_page() != 3 || window.global::<StatsState>().get_tab() != 2
+    if window.global::<ShellState>().get_page() != Page::Stats
+        || window.global::<StatsState>().get_tab() != StatsTab::Trend
     {
         return;
     }

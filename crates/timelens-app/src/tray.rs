@@ -1,5 +1,7 @@
 use crate::i18n::tr;
-use crate::{AppWindow, CollectionState, ShellState, SnapshotState, status_ui::show_status};
+use crate::{
+    AppWindow, CollectionAction, CollectionState, ShellState, SnapshotState, status_ui::show_status,
+};
 use anyhow::{Result, anyhow};
 use slint::ComponentHandle;
 use std::{
@@ -567,7 +569,7 @@ pub fn install(
                     let state = w.global::<CollectionState>();
                     if !quitting.get() && !state.get_busy() {
                         state.set_paused(paused);
-                        state.invoke_action(0);
+                        state.invoke_action(CollectionAction::SetPaused);
                     }
                 }
                 Event::PauseFor(minutes) => {

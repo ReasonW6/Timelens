@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Action, Note, Rule, Segmented, Segment, Switch, SettingRow, SettingsHeader, SettingsGroup } from "theme.slint";
+import { Note, Rule, Action, Segmented, Segment, Switch, SettingsHeader, SettingsGroup, SettingRow } from "theme.slint";
+import { SettingsTab } from "actions.slint";
 import { SnapshotState, SettingsState } from "state.slint";
 
 // When and what to capture, and how long images are kept.
@@ -47,7 +48,7 @@ export component SnapshotSettings inherits ScrollView {
                 title: @tr("不拍摄某些应用");
                 description: @tr("在应用规则中为应用开启“不拍摄快照”。");
                 icon: @image-url("icons/ban.svg");
-                Action { text: @tr("应用规则"); clicked => { SettingsState.open-tab(2); } }
+                Action { text: @tr("应用规则"); clicked => { SettingsState.open-tab(SettingsTab.rules); } }
             }
         }
         Rectangle { height: 8px; }

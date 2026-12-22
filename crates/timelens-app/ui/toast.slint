@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { StatusKind } from "actions.slint";
 import { ShellState } from "state.slint";
 
 // The result of the last action, above the pages and settings.
@@ -13,7 +14,7 @@ export component Toast inherits Rectangle {
     // A result fades after a while unless the pointer rests on it; progress and
     // failures stay until something replaces or dismisses them.
     function arm() {
-        if ShellState.action-status != "" && ShellState.status-kind(ShellState.action-status) == 0 && !root.hovered {
+        if ShellState.action-status != "" && ShellState.status-kind(ShellState.action-status) == StatusKind.result && !root.hovered {
             timer.restart();
         } else {
             timer.stop();
@@ -21,7 +22,7 @@ export component Toast inherits Rectangle {
     }
     changed status => { root.hovered = false; root.arm(); }
     if ShellState.action-status != "" : box := Rectangle {
-        private property <int> kind: ShellState.status-kind(ShellState.action-status);
+        private property <StatusKind> kind: ShellState.status-kind(ShellState.action-status);
         private property <string> path: ShellState.status-path(ShellState.action-status);
         x: parent.width - self.width - 24px;
         y: parent.height - self.height - 24px;
@@ -40,8 +41,8 @@ export component Toast inherits Rectangle {
                 alignment: center;
                 Image {
                     width: 16px; height: 16px;
-                    source: box.kind == 2 ? @image-url("icons/alert-triangle.svg") : box.kind == 1 ? @image-url("icons/clock.svg") : @image-url("icons/check.svg");
-                    colorize: box.kind == 2 ? #ffb4a8 : #ffffffb3;
+                    source: box.kind == StatusKind.failure ? @image-url("icons/alert-triangle.svg") : box.kind == StatusKind.progress ? @image-url("icons/clock.svg") : @image-url("icons/check.svg");
+                    colorize: box.kind == StatusKind.failure ? #ffb4a8 : #ffffffb3;
                 }
             }
             Text { text: ShellState.action-status; color: Theme.on-tooltip; font-size: 13px; vertical-alignment: center; wrap: word-wrap; max-width: 520px; }

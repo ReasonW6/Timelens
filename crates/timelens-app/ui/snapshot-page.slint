@@ -1,10 +1,13 @@
 import { ListView } from "std-widgets.slint";
-import { Theme, Action, Note } from "theme.slint";
+import { Theme, Note, Action } from "theme.slint";
 import { SnapshotRow } from "models.slint";
+import { SettingsTab, DataAction } from "actions.slint";
 import { DataState } from "data-panel.slint";
 import { ShellState, RangeState, SnapshotState, SettingsState } from "state.slint";
 import { PageHeader } from "parts.slint";
 import { RangePicker, OriginTag } from "range-picker.slint";
+
+enum TileKey { left, right, up, down, delete }
 
 // A snapshot in the grid: its thumbnail above its time. While selecting, a
 // click ticks it and Shift extends the ticks over the span from the last one.
@@ -13,9 +16,8 @@ component SnapshotTile inherits Rectangle {
     in property <bool> current;
     in property <bool> selecting;
     callback activate(bool);
-    // Arrow keys and Delete, handed to the grid: 0 left, 1 right, 2 up,
-    // 3 down, 4 delete.
-    callback key(int);
+    // Arrow keys and Delete, handed to the grid.
+    callback key(TileKey);
     private property <bool> shift;
     private property <bool> clicked-focus;
     private property <bool> marked: root.selecting ? root.item.checked : root.current;
@@ -79,11 +81,11 @@ component SnapshotTile inherits Rectangle {
         focus-lost(reason) => { if reason != FocusReason.window-activation { root.clicked-focus = false; } }
         key-pressed(event) => {
             if event.text == " " || event.text == "\n" { if !root.inert { root.activate(event.modifiers.shift); } return accept; }
-            if event.text == Key.LeftArrow { root.key(0); return accept; }
-            if event.text == Key.RightArrow { root.key(1); return accept; }
-            if event.text == Key.UpArrow { root.key(2); return accept; }
-            if event.text == Key.DownArrow { root.key(3); return accept; }
-            if event.text == Key.Delete { root.key(4); return accept; }
+            if event.text == Key.LeftArrow { root.key(TileKey.left); return accept; }
+            if event.text == Key.RightArrow { root.key(TileKey.right); return accept; }
+            if event.text == Key.UpArrow { root.key(TileKey.up); return accept; }
+            if event.text == Key.DownArrow { root.key(TileKey.down); return accept; }
+            if event.text == Key.Delete { root.key(TileKey.delete); return accept; }
             return reject;
         }
     }
@@ -117,7 +119,7 @@ export component SnapshotPage inherits VerticalLayout {
             span(a, b) => { RangeState.time-range-selected(a, b); }
         }
         Rectangle { width: 6px; }
-        VerticalLayout { alignment: center; Action { quiet: true; icon: @image-url("icons/settings.svg"); accessible-label: @tr("快照设置"); clicked => { SettingsState.show(1); } } }
+        VerticalLayout { alignment: center; Action { quiet: true; icon: @image-url("icons/settings.svg"); accessible-label: @tr("快照设置"); clicked => { SettingsState.show(SettingsTab.snapshots); } } }
         if SnapshotState.snapshots.length > 0 : VerticalLayout {
             alignment: center;
             Action { text: @tr("选择"); icon: @image-url("icons/checkbox.svg"); clicked => { SnapshotState.selecting = true; } }
@@ -184,12 +186,12 @@ export component SnapshotPage inherits VerticalLayout {
                                 if SnapshotState.selecting { SnapshotState.check(cell.index, shift); } else { SnapshotState.row-selected(cell.index); }
                             }
                             key(code) => {
-                                if code == 4 {
+                                if code == TileKey.delete {
                                     if SnapshotState.selecting { if SnapshotState.checked-count > 0 { SnapshotState.delete-checked-confirm = true; } }
                                     else if SnapshotState.deletable && cell.index == SnapshotState.selected-index { SnapshotState.delete-confirm = true; }
                                 } else if !SnapshotState.selecting {
                                     snapshot-grid.move-by(SnapshotState.selected-index < 0 ? cell.index : SnapshotState.selected-index,
-                                        code == 0 ? -1 : code == 1 ? 1 : code == 2 ? -snapshot-grid.columns : snapshot-grid.columns);
+                                        code == TileKey.left ? -1 : code == TileKey.right ? 1 : code == TileKey.up ? -snapshot-grid.columns : snapshot-grid.columns);
                                 }
                             }
                         }
@@ -245,7 +247,7 @@ export component SnapshotPage inherits VerticalLayout {
                     Text { text: SnapshotState.selecting ? @tr("已选 {} 张，可在上方删除", SnapshotState.checked-count) : SnapshotState.detail; color: #ffffffd9; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                     // Icons only while the preview is narrow, so the size still shows.
                     if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("放大"); accessible-label: @tr("放大"); icon: @image-url("icons/search.svg"); enabled: SnapshotState.preview.width > 0; clicked => { SnapshotState.viewer-open = true; } } }
-                    if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("导出"); accessible-label: @tr("导出"); icon: @image-url("icons/download.svg"); enabled: SnapshotState.deletable && !DataState.busy; clicked => { DataState.action(7); } } }
+                    if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("导出"); accessible-label: @tr("导出"); icon: @image-url("icons/download.svg"); enabled: SnapshotState.deletable && !DataState.busy; clicked => { DataState.action(DataAction.export-snapshot); } } }
                     if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("删除…"); accessible-label: @tr("删除…"); icon: @image-url("icons/trash.svg"); danger: true; enabled: SnapshotState.deletable; clicked => { SnapshotState.delete-confirm = true; } } }
                 }
             }
@@ -271,7 +273,7 @@ export component SnapshotPage inherits VerticalLayout {
             }
             HorizontalLayout {
                 alignment: center; spacing: 8px;
-                Action { text: @tr("快照设置"); clicked => { SettingsState.show(1); } }
+                Action { text: @tr("快照设置"); clicked => { SettingsState.show(SettingsTab.snapshots); } }
                 Action { text: @tr("立即拍摄"); icon: @image-url("icons/camera.svg"); enabled: !ShellState.action-busy; clicked => { SnapshotState.capture-now(); } }
             }
         }

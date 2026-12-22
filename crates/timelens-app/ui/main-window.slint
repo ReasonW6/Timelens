@@ -1,15 +1,16 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { Page, SettingsTab, StatsTab, ItemAction, DataAction } from "actions.slint";
 import { DataState } from "data-panel.slint";
 import { ShellState, TimelineState, StatsState, SnapshotState, SettingsState, ModalState } from "state.slint";
+import { Dialogs } from "dialogs.slint";
+import { ItemMenu } from "item-menu.slint";
+import { PhotoViewer } from "photo-viewer.slint";
+import { SettingsSheet } from "settings-sheet.slint";
 import { Sidebar } from "sidebar.slint";
-import { TimelinePage, ActivityDetail } from "timeline-page.slint";
 import { SnapshotPage } from "snapshot-page.slint";
 import { StatsPage, AppDetail } from "stats-page.slint";
-import { SettingsSheet } from "settings-sheet.slint";
-import { PhotoViewer } from "photo-viewer.slint";
-import { ItemMenu } from "item-menu.slint";
-import { Dialogs } from "dialogs.slint";
+import { TimelinePage, ActivityDetail } from "timeline-page.slint";
 import { Toast } from "toast.slint";
 
 // The window: the sidebar, the page on the content sheet with its detail pane,
@@ -46,8 +47,8 @@ export component AppWindow inherits Window {
             if !Theme.modal-open { sidebar.focus-snapshots(); }
         }
     }
-    private property <bool> activity-detail: TimelineState.detail-open && ShellState.page == 0;
-    private property <bool> app-detail: ShellState.page == 3 && StatsState.tab == 0 && StatsState.detail-open && StatsState.selected-index >= 0;
+    private property <bool> activity-detail: TimelineState.detail-open && ShellState.page == Page.timeline;
+    private property <bool> app-detail: ShellState.page == Page.stats && StatsState.tab == StatsTab.apps && StatsState.detail-open && StatsState.selected-index >= 0;
     // The detail docks beside the content when both fit (sidebar 236px and the
     // sheet's 10px margin aside), otherwise it floats over the content's right edge.
     private property <length> detail-width: root.activity-detail ? 380px : root.app-detail ? 360px : 0px;
@@ -57,12 +58,10 @@ export component AppWindow inherits Window {
     private property <bool> detail-docked;
     changed detail-fits => { root.detail-docked = root.detail-fits; }
 
-    // 0 show its snapshots, 2 open its application's rules, 3 stop recording
-    // the application, 4 ask to delete its history.
-    function act-on-activity(key: string, action: int) {
+    function act-on-activity(key: string, action: ItemAction) {
         TimelineState.act(key, action);
         // The rules page opens on the application the activity selected.
-        if action == 2 { SettingsState.show(2); }
+        if action == ItemAction.rules { SettingsState.show(SettingsTab.rules); }
     }
     function delay-search() { search-delay.start(); search-delay.restart(); }
     function stop-search-delay() { search-delay.stop(); }
@@ -90,7 +89,7 @@ export component AppWindow inherits Window {
                 root.close-detail();
                 return accept;
             }
-            if event.text == Key.Escape && ShellState.page == 2 && SnapshotState.selecting {
+            if event.text == Key.Escape && ShellState.page == Page.snapshots && SnapshotState.selecting {
                 SnapshotState.stop-selecting();
                 return accept;
             }
@@ -124,15 +123,15 @@ export component AppWindow inherits Window {
                                     padding-top: 24px; padding-left: 32px; padding-right: 32px; padding-bottom: 16px;
                                     spacing: 14px;
 
-                                    if ShellState.page == 0 : TimelinePage {
+                                    if ShellState.page == Page.timeline : TimelinePage {
                                         vertical-stretch: 1;
                                         delay-search => { root.delay-search(); }
                                         stop-search-delay => { root.stop-search-delay(); }
                                         act-on-activity(key, action) => { root.act-on-activity(key, action); }
                                         open-activity-menu(key, name, has-app, at) => { menu.open-for-activity(key, name, has-app, at); }
                                     }
-                                    if ShellState.page == 2 : SnapshotPage { vertical-stretch: 1; }
-                                    if ShellState.page == 3 : StatsPage {
+                                    if ShellState.page == Page.snapshots : SnapshotPage { vertical-stretch: 1; }
+                                    if ShellState.page == Page.stats : StatsPage {
                                         vertical-stretch: 1;
                                         detail-shown: root.app-detail;
                                         open-app-menu(app, at) => { menu.open-for-app(app, at); }
@@ -147,7 +146,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if ShellState.page == 0 : ActivityDetail {
+                        if ShellState.page == Page.timeline : ActivityDetail {
                             x: parent.width - self.width; y: 0px; height: parent.height;
                             floating: !root.detail-docked;
                             close => { root.close-detail(); }
@@ -182,7 +181,7 @@ export component AppWindow inherits Window {
         active: !SnapshotState.delete-confirm;
         close => { SnapshotState.viewer-open = false; Theme.modal-open = ModalState.any-open; sidebar.focus-snapshots(); }
         step(offset) => { SnapshotState.step(SnapshotState.selected-index, offset); }
-        export => { DataState.action(7); }
+        export => { DataState.action(DataAction.export-snapshot); }
         delete => { SnapshotState.delete-confirm = true; }
     }
     Toast { }

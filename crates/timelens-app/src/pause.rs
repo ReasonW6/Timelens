@@ -12,7 +12,7 @@ use std::{
 use chrono::{Local, TimeZone};
 use slint::{ComponentHandle, Timer, TimerMode};
 
-use crate::{AppWindow, CollectionState};
+use crate::{AppWindow, CollectionAction, CollectionState};
 
 pub const FILE: &str = "pause-until.txt";
 
@@ -102,7 +102,7 @@ pub fn install(window: &AppWindow, control: PathBuf) -> Rc<Timer> {
             chosen.set(end);
             save(&chosen_control, end);
             state.set_paused(true);
-            state.invoke_action(0);
+            state.invoke_action(CollectionAction::SetPaused);
             if end.is_some() {
                 countdown.restart();
             }
@@ -129,7 +129,7 @@ pub fn install(window: &AppWindow, control: PathBuf) -> Rc<Timer> {
             Some(end) if end <= now && state.get_paused() && !state.get_busy() => {
                 until.set(Some(now + RETRY_MS));
                 state.set_paused(false);
-                state.invoke_action(0);
+                state.invoke_action(CollectionAction::SetPaused);
                 String::new()
             }
             Some(end) => resume_label(end, now),

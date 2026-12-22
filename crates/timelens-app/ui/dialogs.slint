@@ -1,4 +1,5 @@
 import { Theme, ConfirmationDialog } from "theme.slint";
+import { CollectionAction, CollectionConfirm, DataAction, RestoreConfirm, MovePhase } from "actions.slint";
 import { DataState, MoveDialog } from "data-panel.slint";
 import { CollectionState } from "collection-panel.slint";
 import { SnapshotState, SettingsState, ModalState } from "state.slint";
@@ -9,52 +10,52 @@ export component Dialogs inherits Rectangle {
     callback focus-settings;
     callback focus-snapshots;
 
-    if CollectionState.confirm != 0 : ConfirmationDialog {
-        title: CollectionState.confirm == 1 ? @tr("删除「{}」的全部历史？", CollectionState.app-name)
-            : CollectionState.confirm == 3 ? @tr("删除「{}」的本次记录？", CollectionState.app-name)
+    if CollectionState.confirm != CollectionConfirm.none : ConfirmationDialog {
+        title: CollectionState.confirm == CollectionConfirm.delete-history ? @tr("删除「{}」的全部历史？", CollectionState.app-name)
+            : CollectionState.confirm == CollectionConfirm.delete-stretch ? @tr("删除「{}」的本次记录？", CollectionState.app-name)
             : @tr("合并「{}」与「{}」？", CollectionState.app-name, CollectionState.apps[CollectionState.merge-index]);
-        explanation: CollectionState.confirm == 1 ? CollectionState.impact
-            : CollectionState.confirm == 3 ? @tr("{} 之间它的活动和输入明细会删除，无法恢复。", CollectionState.stretch)
+        explanation: CollectionState.confirm == CollectionConfirm.delete-history ? CollectionState.impact
+            : CollectionState.confirm == CollectionConfirm.delete-stretch ? @tr("{} 之间它的活动和输入明细会删除，无法恢复。", CollectionState.stretch)
             : CollectionState.merge-preview;
-        detail: CollectionState.confirm == 1 ? @tr("匿名累计总数会保留，快照图片与外部文件也会保留。此操作无法撤销。")
-            : CollectionState.confirm == 3 ? @tr("贯穿整段的窗口与正在进行的部分保留；匿名累计总数、键位热度和快照不受影响。")
+        detail: CollectionState.confirm == CollectionConfirm.delete-history ? @tr("匿名累计总数会保留，快照图片与外部文件也会保留。此操作无法撤销。")
+            : CollectionState.confirm == CollectionConfirm.delete-stretch ? @tr("贯穿整段的窗口与正在进行的部分保留；匿名累计总数、键位热度和快照不受影响。")
             : @tr("两者合并成一项显示，原始记录不改写，之后可以在「已有合并」里解除。");
-        accept-text: CollectionState.confirm == 1 ? @tr("删除历史") : CollectionState.confirm == 3 ? @tr("删除记录") : @tr("合并");
-        dismissed => { CollectionState.confirm = 0; Theme.modal-open = false; root.focus-settings(); }
+        accept-text: CollectionState.confirm == CollectionConfirm.delete-history ? @tr("删除历史") : CollectionState.confirm == CollectionConfirm.delete-stretch ? @tr("删除记录") : @tr("合并");
+        dismissed => { CollectionState.confirm = CollectionConfirm.none; Theme.modal-open = false; root.focus-settings(); }
         accepted => {
-            if CollectionState.confirm == 1 {
+            if CollectionState.confirm == CollectionConfirm.delete-history {
                 CollectionState.delete-confirmed = true;
-                CollectionState.confirm = 0;
-                CollectionState.action(5);
-            } else if CollectionState.confirm == 3 {
-                CollectionState.confirm = 0;
-                CollectionState.action(6);
+                CollectionState.confirm = CollectionConfirm.none;
+                CollectionState.action(CollectionAction.delete-history);
+            } else if CollectionState.confirm == CollectionConfirm.delete-stretch {
+                CollectionState.confirm = CollectionConfirm.none;
+                CollectionState.action(CollectionAction.delete-stretch);
             } else {
                 CollectionState.merge-confirmed = true;
-                CollectionState.confirm = 0;
-                CollectionState.action(3);
+                CollectionState.confirm = CollectionConfirm.none;
+                CollectionState.action(CollectionAction.merge);
             }
             Theme.modal-open = false;
             root.focus-settings();
         }
     }
 
-    if DataState.restore-confirm != 0 : ConfirmationDialog {
-        title: DataState.restore-confirm == 1 ? @tr("用这份备份替换当前全部记录？") : @tr("退出并打开修复工具？");
-        explanation: DataState.restore-confirm == 1
+    if DataState.restore-confirm != RestoreConfirm.none : ConfirmationDialog {
+        title: DataState.restore-confirm == RestoreConfirm.replace ? @tr("用这份备份替换当前全部记录？") : @tr("退出并打开修复工具？");
+        explanation: DataState.restore-confirm == RestoreConfirm.replace
             ? @tr("当前的活动、输入和快照会被备份里的内容整体替换，不会合并，无法撤销。")
             : @tr("Timelens 会退出并打开修复工具，修复完成前不会记录活动和输入。");
-        detail: DataState.restore-confirm == 1 ? @tr("想留一份现在的数据，先取消，在上方「创建便携备份」导出一份。") : @tr("修复工具只在你确认后才会替换数据。");
-        accept-text: DataState.restore-confirm == 1 ? @tr("替换数据") : @tr("退出并打开");
-        dismissed => { DataState.restore-confirm = 0; Theme.modal-open = false; root.focus-settings(); }
+        detail: DataState.restore-confirm == RestoreConfirm.replace ? @tr("想留一份现在的数据，先取消，在上方「创建便携备份」导出一份。") : @tr("修复工具只在你确认后才会替换数据。");
+        accept-text: DataState.restore-confirm == RestoreConfirm.replace ? @tr("替换数据") : @tr("退出并打开");
+        dismissed => { DataState.restore-confirm = RestoreConfirm.none; Theme.modal-open = false; root.focus-settings(); }
         accepted => {
-            if DataState.restore-confirm == 1 {
+            if DataState.restore-confirm == RestoreConfirm.replace {
                 DataState.replace-confirmed = true;
-                DataState.action(4);
+                DataState.action(DataAction.restore);
             } else {
-                DataState.action(10);
+                DataState.action(DataAction.open-recovery-tool);
             }
-            DataState.restore-confirm = 0;
+            DataState.restore-confirm = RestoreConfirm.none;
             Theme.modal-open = false;
             root.focus-settings();
         }
@@ -128,7 +129,7 @@ export component Dialogs inherits Rectangle {
         }
     }
 
-    if DataState.move-phase != 0 : MoveDialog {
-        closed => { DataState.move-phase = 0; root.focus-settings(); }
+    if DataState.move-phase != MovePhase.idle : MoveDialog {
+        closed => { DataState.move-phase = MovePhase.idle; root.focus-settings(); }
     }
 }

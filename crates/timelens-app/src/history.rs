@@ -20,9 +20,9 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use timelens_storage::{Storage, TimelineSnapshot};
 
 use crate::{
-    AppWindow, DayAnchor, HistoryItem, Participant, RangeOrigin, SegmentRow, ShareSlice,
-    ShellState, StackApp, TimelineState, UiState, app_icon, format_duration, grouped_count,
-    refresh_timeline,
+    AppWindow, DayAnchor, HistoryItem, ItemAction, Page, Participant, RangeOrigin, SegmentRow,
+    ShareSlice, ShellState, StackApp, TimelineState, UiState, app_icon, format_duration,
+    grouped_count, refresh_timeline,
     status_ui::show_status,
     timeline_view::{self, ActivityEntry, ParticipantRole, Unrecorded},
     unix_time_ms,
@@ -1255,14 +1255,24 @@ pub fn install(
             let Some(entry) = find(&state.borrow(), &key) else {
                 return;
             };
-            if action == 2 {
-                // The rules page follows the selected application.
-                ui_state.borrow_mut().selected_identity = entry.entry.identity.clone();
-                return;
-            }
-            if (3..=5).contains(&action) {
-                if let Some(identity) = &entry.entry.identity {
-                    if action == 5 {
+            match action {
+                ItemAction::View => {
+                    focus_range(&window, &storage, &ui_state, &entry);
+                    window
+                        .global::<ShellState>()
+                        .invoke_navigate(Page::Snapshots);
+                }
+                ItemAction::Rules => {
+                    // The rules page follows the selected application.
+                    ui_state.borrow_mut().selected_identity = entry.entry.identity.clone();
+                }
+                ItemAction::StopRecording
+                | ItemAction::DeleteHistory
+                | ItemAction::DeleteStretch => {
+                    let Some(identity) = &entry.entry.identity else {
+                        return;
+                    };
+                    if action == ItemAction::DeleteStretch {
                         crate::collection_ui::offer_stretch(
                             entry.entry.started_utc_ms,
                             entry.entry.ended_utc_ms,
@@ -1270,13 +1280,8 @@ pub fn install(
                     }
                     window
                         .global::<crate::CollectionState>()
-                        .invoke_app_menu(identity.into(), [0, 1, 3][action as usize - 3]);
+                        .invoke_app_menu(identity.into(), action);
                 }
-                return;
-            }
-            focus_range(&window, &storage, &ui_state, &entry);
-            if action == 0 {
-                window.global::<ShellState>().invoke_navigate(2);
             }
         });
     }

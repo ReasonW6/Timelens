@@ -1,7 +1,8 @@
 // The home history: rows of a continuous, chat-history-like timeline, the card
 // stack of applications used together, and the detail pane's accordion items.
-import { Theme, AppIcon, Action, Note } from "theme.slint";
-import { HistoryItem, ShareSlice, StackApp, Participant, SegmentRow } from "models.slint";
+import { Theme, Note, AppIcon, Action } from "theme.slint";
+import { SegmentRow, ShareSlice, StackApp, HistoryItem, Participant } from "models.slint";
+import { RecordingState, ItemAction } from "actions.slint";
 
 // Shared horizontal grid of history rows.
 global HistoryGrid {
@@ -153,7 +154,7 @@ component AppStack inherits Rectangle {
 // Today without any activity yet: what recording is doing, and what to do.
 component EmptyToday inherits Rectangle {
     // 0 recording, 1 connecting, 2 collector offline, 3 paused.
-    in property <int> recording;
+    in property <RecordingState> recording;
     callback resume;
     callback open-settings;
     border-radius: 12px;
@@ -164,25 +165,25 @@ component EmptyToday inherits Rectangle {
             alignment: center; spacing: 8px;
             Image {
                 width: 18px; height: 18px;
-                source: root.recording == 3 ? @image-url("icons/player-pause.svg") : root.recording == 2 ? @image-url("icons/alert-triangle.svg") : @image-url("icons/clock.svg");
-                colorize: root.recording == 2 ? Theme.danger : root.recording == 3 ? Theme.warn : Theme.ink-3;
+                source: root.recording == RecordingState.paused ? @image-url("icons/player-pause.svg") : root.recording == RecordingState.offline ? @image-url("icons/alert-triangle.svg") : @image-url("icons/clock.svg");
+                colorize: root.recording == RecordingState.offline ? Theme.danger : root.recording == RecordingState.paused ? Theme.warn : Theme.ink-3;
             }
             Text {
-                text: root.recording == 3 ? @tr("记录已暂停") : root.recording == 2 ? @tr("采集器未连接，正在自动重试") : root.recording == 1 ? @tr("正在连接采集器…") : @tr("今天还没有记录");
+                text: root.recording == RecordingState.paused ? @tr("记录已暂停") : root.recording == RecordingState.offline ? @tr("采集器未连接，正在自动重试") : root.recording == RecordingState.connecting ? @tr("正在连接采集器…") : @tr("今天还没有记录");
                 color: Theme.ink; font-size: 14px; font-weight: 600; vertical-alignment: center;
             }
         }
         Note {
             horizontal-alignment: center; font-size: 12px;
-            text: root.recording == 3 ? @tr("暂停期间不记录活动与输入，继续后从现在开始记录。")
-                : root.recording == 2 ? @tr("Timelens 会自动重新启动采集器；也可以在设置中查看记录状态。")
-                : root.recording == 1 ? @tr("连接后，切换到任意窗口几秒内就会出现在这里。")
+            text: root.recording == RecordingState.paused ? @tr("暂停期间不记录活动与输入，继续后从现在开始记录。")
+                : root.recording == RecordingState.offline ? @tr("Timelens 会自动重新启动采集器；也可以在设置中查看记录状态。")
+                : root.recording == RecordingState.connecting ? @tr("连接后，切换到任意窗口几秒内就会出现在这里。")
                 : @tr("切换到任意窗口后，几秒内就会按时间出现在这里。");
         }
-        if root.recording == 3 || root.recording == 2 : HorizontalLayout {
+        if root.recording == RecordingState.paused || root.recording == RecordingState.offline : HorizontalLayout {
             alignment: center;
-            if root.recording == 3 : Action { text: @tr("继续记录"); icon: @image-url("icons/player-play.svg"); accent: true; clicked => { root.resume(); } }
-            if root.recording == 2 : Action { text: @tr("查看记录设置"); clicked => { root.open-settings(); } }
+            if root.recording == RecordingState.paused : Action { text: @tr("继续记录"); icon: @image-url("icons/player-play.svg"); accent: true; clicked => { root.resume(); } }
+            if root.recording == RecordingState.offline : Action { text: @tr("查看记录设置"); clicked => { root.open-settings(); } }
         }
     }
 }
@@ -191,13 +192,13 @@ export component HistoryRow inherits Rectangle {
     in property <HistoryItem> item;
     in property <bool> selected;
     // For today's empty row; see EmptyToday.
-    in property <int> recording;
+    in property <RecordingState> recording;
     callback select;
     // On this row's activity: 0 show its snapshots, 1 summarize it, 2 open its
     // application's rules, 3 stop recording the application, 4 ask to delete
     // its history, 5 ask to delete this stretch of it. The row need not be
     // selected.
-    callback act(int);
+    callback act(ItemAction);
     // Right-click, or the menu key, asks for the activity's menu here, in
     // window coordinates.
     callback menu(Point);

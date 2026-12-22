@@ -1146,10 +1146,6 @@ msgstr "原因不明"
 msgid "未知恢复操作"
 msgstr "不明な復元操作"
 
-#: collection_ui.rs data_ui.rs
-msgid "未知操作"
-msgstr "不明な操作"
-
 #: apps_ui.rs
 msgid "未观察 {}"
 msgstr "未観測 {}"

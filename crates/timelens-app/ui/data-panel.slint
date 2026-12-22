@@ -1,5 +1,6 @@
 import { LineEdit } from "std-widgets.slint";
-import { Theme, Action, Note, SectionTitle, CheckBox, Segmented, Segment, Switch, SettingRow, SettingsHeader, SettingsGroup, SettingExpander, Rule } from "theme.slint";
+import { Theme, Note, SectionTitle, Rule, Action, CheckBox, SettingsHeader, SettingsGroup, SettingExpander, SettingRow } from "theme.slint";
+import { DataAction, RestoreConfirm, MovePhase } from "actions.slint";
 
 export global DataState {
     in-out property <bool> open: false;
@@ -13,7 +14,7 @@ export global DataState {
     // The last integrity check's result, in words.
     in-out property <string> integrity;
     // The confirmation open over the window: 1 replace from backup, 2 repair tool.
-    in-out property <int> restore-confirm;
+    in-out property <RestoreConfirm> restore-confirm;
     in-out property <bool> snapshots: false;
     in-out property <bool> sensitive-confirmed: false;
     in-out property <bool> restore-ready: false;
@@ -23,11 +24,11 @@ export global DataState {
     in-out property <string> destination;
     in-out property <bool> recovery-needed: false;
     // Moving the data: 0 idle, 1 moving, 2 moved, 3 failed.
-    in-out property <int> move-phase: 0;
+    in-out property <MovePhase> move-phase;
     in-out property <float> move-progress: 0;
     in-out property <string> move-step;
     in-out property <string> move-message;
-    callback action(int);
+    callback action(DataAction);
     // A running action's progress or result is waiting to be applied.
     callback updates-ready;
 }
@@ -57,8 +58,8 @@ export component DataPanel inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 LineEdit { height: 34px; horizontal-stretch: 1; text <=> DataState.destination; placeholder-text: @tr("例如 D:\\TimelensData"); enabled: !DataState.busy; }
-                Action { text: @tr("选择文件夹"); icon: @image-url("icons/folder.svg"); enabled: !DataState.busy; clicked => { DataState.action(11); } }
-                Action { text: @tr("开始迁移"); accent: true; enabled: !DataState.busy && DataState.destination != ""; clicked => { DataState.action(9); } }
+                Action { text: @tr("选择文件夹"); icon: @image-url("icons/folder.svg"); enabled: !DataState.busy; clicked => { DataState.action(DataAction.choose-folder); } }
+                Action { text: @tr("开始迁移"); accent: true; enabled: !DataState.busy && DataState.destination != ""; clicked => { DataState.action(DataAction.move); } }
             }
             Note { text: @tr("所选文件夹里已有其他文件时，数据会放进其中新建的 Timelens 文件夹。外部备份与导出文件会留在原处。"); font-size: 12px; }
         }
@@ -101,7 +102,7 @@ export component DataPanel inherits VerticalLayout {
                     icon: @image-url("icons/download.svg");
                     accent: true;
                     enabled: !DataState.busy && (DataState.password != "" ? DataState.password == DataState.password-again : DataState.sensitive-confirmed);
-                    clicked => { DataState.action(2); }
+                    clicked => { DataState.action(DataAction.create-backup); }
                 }
                 Rectangle { horizontal-stretch: 1; }
             }
@@ -127,15 +128,15 @@ export component DataPanel inherits VerticalLayout {
                     text: DataState.archive == "" ? @tr("选择备份…") : @tr("换一个备份…");
                     icon: @image-url("icons/folder.svg");
                     enabled: !DataState.busy;
-                    clicked => { DataState.action(1); }
+                    clicked => { DataState.action(DataAction.choose-backup); }
                 }
-                if DataState.archive != "" && !DataState.restore-ready : Action { text: @tr("重新校验"); enabled: !DataState.busy; clicked => { DataState.action(3); } }
+                if DataState.archive != "" && !DataState.restore-ready : Action { text: @tr("重新校验"); enabled: !DataState.busy; clicked => { DataState.action(DataAction.check-backup); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             if DataState.restore-info != "" : Note { text: DataState.restore-info; color: DataState.restore-ready ? Theme.ink-2 : Theme.danger; }
             Note { text: @tr("恢复会整体替换现有记录，不会合并。"); font-size: 12px; }
             HorizontalLayout {
-                Action { text: @tr("用此备份替换当前数据…"); danger: true; enabled: !DataState.busy && DataState.restore-ready; clicked => { DataState.restore-confirm = 1; } }
+                Action { text: @tr("用此备份替换当前数据…"); danger: true; enabled: !DataState.busy && DataState.restore-ready; clicked => { DataState.restore-confirm = RestoreConfirm.replace; } }
                 Rectangle { horizontal-stretch: 1; }
             }
         }
@@ -148,14 +149,14 @@ export component DataPanel inherits VerticalLayout {
             title: @tr("完整性检查");
             description: DataState.integrity != "" ? DataState.integrity : @tr("检查数据库的完整性与外键。");
             icon: @image-url("icons/shield.svg");
-            Action { text: @tr("运行检查"); enabled: !DataState.busy; clicked => { DataState.action(8); } }
+            Action { text: @tr("运行检查"); enabled: !DataState.busy; clicked => { DataState.action(DataAction.verify-integrity); } }
         }
         Rule { }
         SettingRow {
             title: @tr("修复工具");
             description: @tr("数据损坏时使用：Timelens 会退出并打开修复工具，从备份或可读取的记录重建数据。");
             icon: @image-url("icons/refresh.svg");
-            Action { text: @tr("打开修复工具…"); enabled: !DataState.busy; clicked => { DataState.restore-confirm = 2; } }
+            Action { text: @tr("打开修复工具…"); enabled: !DataState.busy; clicked => { DataState.restore-confirm = RestoreConfirm.recovery-tool; } }
         }
     }
 }
@@ -164,8 +165,8 @@ export component DataPanel inherits VerticalLayout {
 // then the outcome, with the reason when it failed.
 export component MoveDialog inherits Rectangle {
     callback closed;
-    private property <bool> moving: DataState.move-phase == 1;
-    private property <bool> failed: DataState.move-phase == 3;
+    private property <bool> moving: DataState.move-phase == MovePhase.moving;
+    private property <bool> failed: DataState.move-phase == MovePhase.failed;
     background: Theme.scrim;
     TouchArea { }
     move-keys := FocusScope {

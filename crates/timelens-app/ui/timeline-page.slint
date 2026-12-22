@@ -1,6 +1,7 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Theme, Action, Note, Eyebrow, Figure, Card, AppIcon, SettingsHeader } from "theme.slint";
-import { HistoryRow, StickyDay, ParticipantItem, AppTimes } from "timeline.slint";
+import { Theme, Note, Eyebrow, Figure, Card, AppIcon, Action, SettingsHeader } from "theme.slint";
+import { SettingsTab, CollectorState, RecordingState, ItemAction, CollectionAction } from "actions.slint";
+import { StickyDay, HistoryRow, AppTimes, ParticipantItem } from "timeline.slint";
 import { CollectionState } from "collection-panel.slint";
 import { ShellState, RangeState, TimelineState, SettingsState } from "state.slint";
 import { Metric, DetailPane, DetailDrawer } from "parts.slint";
@@ -9,7 +10,7 @@ import { JumpPicker } from "range-picker.slint";
 // The activities themselves, earlier ones above and now at the bottom, with the
 // header of the day in view pinned on top.
 component HistoryList inherits Rectangle {
-    callback act-on-activity(string, int);
+    callback act-on-activity(string, ItemAction);
     callback open-activity-menu(string, string, bool, Point);
     // Set once the page is up. The window may have a new size since the list was
     // last shown, so it takes its place again.
@@ -64,12 +65,14 @@ component HistoryList inherits Rectangle {
                     width: parent.width;
                     item: item;
                     selected: item.key != "" && item.key == TimelineState.selected;
-                    recording: CollectionState.paused ? 3 : ShellState.collector-state == 2 ? 2 : ShellState.collector-state == 1 ? 1 : 0;
+                    recording: CollectionState.paused ? RecordingState.paused
+                        : ShellState.collector-state == CollectorState.silent ? RecordingState.offline
+                        : ShellState.collector-state == CollectorState.waiting ? RecordingState.connecting : RecordingState.recording;
                     select => { if item.kind == 5 { TimelineState.load-more(); } else { TimelineState.select(item.key); } }
                     act(action) => { root.act-on-activity(item.key, action); }
                     menu(position) => { root.open-activity-menu(item.key, item.title, item.has-app, position); }
-                    resume => { CollectionState.paused = false; CollectionState.action(0); }
-                    open-settings => { SettingsState.show(0); }
+                    resume => { CollectionState.paused = false; CollectionState.action(CollectionAction.set-paused); }
+                    open-settings => { SettingsState.show(SettingsTab.recording); }
                 }
             }
         }
@@ -95,7 +98,7 @@ export component TimelinePage inherits VerticalLayout {
     callback delay-search;
     callback stop-search-delay;
     // What to do with the activity of this key; see TimelineState.act.
-    callback act-on-activity(string, int);
+    callback act-on-activity(string, ItemAction);
     // Asks for an activity's menu: its key, name, whether it belongs to a known
     // application, and where, in window coordinates.
     callback open-activity-menu(string, string, bool, Point);
@@ -163,7 +166,7 @@ export component TimelinePage inherits VerticalLayout {
 // The activity picked on the timeline. Slides in when one is, out when closed.
 export component ActivityDetail inherits DetailDrawer {
     callback close;
-    callback act(string, int);
+    callback act(string, ItemAction);
     width: TimelineState.detail-open ? 380px : 0px;
     animate width { duration: 220ms; easing: ease-out; }
     DetailPane {
@@ -180,8 +183,8 @@ export component ActivityDetail inherits DetailDrawer {
         // What to do with this stretch, before the details.
         HorizontalLayout {
             spacing: 6px;
-            Action { text: @tr("快照"); icon: @image-url("icons/photo.svg"); accessible-label: @tr("查看这段的快照"); clicked => { root.act(TimelineState.selected, 0); } }
-            Action { text: @tr("规则"); icon: @image-url("icons/adjustments-horizontal.svg"); accessible-label: @tr("这个应用的规则"); clicked => { root.act(TimelineState.selected, 2); } }
+            Action { text: @tr("快照"); icon: @image-url("icons/photo.svg"); accessible-label: @tr("查看这段的快照"); clicked => { root.act(TimelineState.selected, ItemAction.view); } }
+            Action { text: @tr("规则"); icon: @image-url("icons/adjustments-horizontal.svg"); accessible-label: @tr("这个应用的规则"); clicked => { root.act(TimelineState.selected, ItemAction.rules); } }
             Rectangle { horizontal-stretch: 1; }
         }
         Card {

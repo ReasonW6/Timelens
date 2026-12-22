@@ -1,15 +1,17 @@
 import { Theme } from "theme.slint";
 import { AppRow } from "models.slint";
+import { SettingsTab, ItemAction } from "actions.slint";
 import { CollectionState } from "collection-panel.slint";
 import { StatsState, SettingsState } from "state.slint";
 import { MenuAction } from "parts.slint";
 
-// The right-click menu of an application in the statistics (kind 0) or of an
-// activity on the timeline (kind 1), opened where it was asked for. It covers
+// The right-click menu of an application in the statistics or of an
+// activity on the timeline, opened where it was asked for. It covers
 // the window it stands in, so the popup keeps within it.
 export component ItemMenu inherits Rectangle {
-    callback act-on-activity(string, int);
-    private property <int> kind;
+    callback act-on-activity(string, ItemAction);
+    // On an activity, or else on an application.
+    private property <bool> on-activity;
     private property <AppRow> app;
     private property <string> key;
     private property <string> name;
@@ -18,13 +20,15 @@ export component ItemMenu inherits Rectangle {
     private property <bool> has-app;
     // The menu's entries as the actions below, in order, and the one the
     // arrow keys are on, or -1.
-    private property <[float]> actions: !root.has-app ? [0] : root.kind == 1 || !StatsState.all ? [0, 3, 2, 5, 4] : [0, 3, 2, 4];
+    private property <[ItemAction]> actions: !root.has-app ? [ItemAction.view]
+        : root.on-activity || !StatsState.all ? [ItemAction.view, ItemAction.stop-recording, ItemAction.rules, ItemAction.delete-stretch, ItemAction.delete-history]
+        : [ItemAction.view, ItemAction.stop-recording, ItemAction.rules, ItemAction.delete-history];
     private property <int> current: -1;
-    pure function on(action: int) -> bool {
+    pure function on(action: ItemAction) -> bool {
         return root.current >= 0 && root.actions[root.current] == action;
     }
     public function open-for-app(app: AppRow, at: Point) {
-        root.kind = 0;
+        root.on-activity = false;
         root.app = app;
         root.name = app.name;
         root.has-app = true;
@@ -33,7 +37,7 @@ export component ItemMenu inherits Rectangle {
         popup.show();
     }
     public function open-for-activity(key: string, name: string, has-app: bool, at: Point) {
-        root.kind = 1;
+        root.on-activity = true;
         root.key = key;
         root.name = name;
         root.has-app = has-app;
@@ -41,23 +45,19 @@ export component ItemMenu inherits Rectangle {
         root.current = -1;
         popup.show();
     }
-    // As on an activity: 0 its details or snapshots, 2 the rules, 3 stop
-    // recording, 4 delete all its history, 5 delete this stretch of it.
-    function act(action: int) {
+    function act(action: ItemAction) {
         popup.close();
-        if root.kind == 1 {
+        if root.on-activity {
             root.act-on-activity(root.key, action);
-        } else if action == 0 {
+        } else if action == ItemAction.view {
             // The list may have been sorted again since the menu opened.
             if StatsState.app-identity-selected(root.app.identity) {
                 StatsState.windows-expanded = false;
                 StatsState.detail-open = true;
             }
-        } else if action == 2 {
-            CollectionState.app-menu(root.app.identity, 2);
-            SettingsState.show(2);
         } else {
-            CollectionState.app-menu(root.app.identity, action == 3 ? 0 : action == 4 ? 1 : 3);
+            CollectionState.app-menu(root.app.identity, action);
+            if action == ItemAction.rules { SettingsState.show(SettingsTab.rules); }
         }
     }
     popup := PopupWindow {
@@ -97,14 +97,14 @@ export component ItemMenu inherits Rectangle {
                 menu-sheet := VerticalLayout {
                     padding: 6px; spacing: 1px;
                     Text { x: 10px; height: 28px; text: root.name; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                    if root.kind == 0 : MenuAction { text: @tr("查看详情"); icon: @image-url("icons/app-window.svg"); active: root.on(0); clicked => { root.act(0); } }
-                    if root.kind == 1 : MenuAction { text: @tr("查看这段的快照"); icon: @image-url("icons/photo.svg"); active: root.on(0); clicked => { root.act(0); } }
-                    if root.has-app : MenuAction { text: @tr("不再记录这个应用"); icon: @image-url("icons/ban.svg"); active: root.on(3); clicked => { root.act(3); } }
-                    if root.has-app : MenuAction { text: @tr("这个应用的规则"); icon: @image-url("icons/adjustments-horizontal.svg"); active: root.on(2); clicked => { root.act(2); } }
+                    if !root.on-activity : MenuAction { text: @tr("查看详情"); icon: @image-url("icons/app-window.svg"); active: root.on(ItemAction.view); clicked => { root.act(ItemAction.view); } }
+                    if root.on-activity : MenuAction { text: @tr("查看这段的快照"); icon: @image-url("icons/photo.svg"); active: root.on(ItemAction.view); clicked => { root.act(ItemAction.view); } }
+                    if root.has-app : MenuAction { text: @tr("不再记录这个应用"); icon: @image-url("icons/ban.svg"); active: root.on(ItemAction.stop-recording); clicked => { root.act(ItemAction.stop-recording); } }
+                    if root.has-app : MenuAction { text: @tr("这个应用的规则"); icon: @image-url("icons/adjustments-horizontal.svg"); active: root.on(ItemAction.rules); clicked => { root.act(ItemAction.rules); } }
                     if root.has-app : Rectangle { height: 9px; Rectangle { x: 6px; width: parent.width - 12px; height: 1px; background: Theme.line; } }
                     // All records leave no stretch narrower than the whole.
-                    if root.has-app && (root.kind == 1 || !StatsState.all) : MenuAction { text: @tr("删除本次记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.on(5); clicked => { root.act(5); } }
-                    if root.has-app : MenuAction { text: @tr("删除这个应用的全部记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.on(4); clicked => { root.act(4); } }
+                    if root.has-app && (root.on-activity || !StatsState.all) : MenuAction { text: @tr("删除本次记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.on(ItemAction.delete-stretch); clicked => { root.act(ItemAction.delete-stretch); } }
+                    if root.has-app : MenuAction { text: @tr("删除这个应用的全部记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.on(ItemAction.delete-history); clicked => { root.act(ItemAction.delete-history); } }
                 }
             }
         }

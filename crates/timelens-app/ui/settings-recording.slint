@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Action, Note, Rule, Dot, Switch, SettingRow, SettingsHeader, SettingsGroup } from "theme.slint";
+import { Theme, Note, Rule, Dot, Action, Switch, SettingsHeader, SettingsGroup, SettingRow } from "theme.slint";
+import { SettingsTab, CollectionAction } from "actions.slint";
 import { CollectionState } from "collection-panel.slint";
 import { ShellState, SettingsState } from "state.slint";
 
@@ -40,7 +41,7 @@ export component RecordingSettings inherits ScrollView {
                     label: @tr("记录应用活动与输入");
                     checked: !CollectionState.paused;
                     enabled: !CollectionState.busy;
-                    toggled(on) => { CollectionState.paused = !on; CollectionState.action(0); }
+                    toggled(on) => { CollectionState.paused = !on; CollectionState.action(CollectionAction.set-paused); }
                 }
             }
             Rule { }
@@ -50,7 +51,7 @@ export component RecordingSettings inherits ScrollView {
                 title: @tr("应用规则");
                 description: @tr("按应用排除活动、输入或快照，或合并显示同一款软件。");
                 icon: @image-url("icons/ban.svg");
-                Action { text: @tr("管理"); clicked => { SettingsState.open-tab(2); } }
+                Action { text: @tr("管理"); clicked => { SettingsState.open-tab(SettingsTab.rules); } }
             }
         }
         Rectangle { height: 8px; }

@@ -1,10 +1,11 @@
 import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
-import { Theme, Action, Note, Eyebrow, Figure, Rule, DetailRow, Card, Dot, AppIcon, Segmented, Segment, SettingsHeader } from "theme.slint";
+import { Theme, Note, Eyebrow, Figure, Rule, Card, Dot, AppIcon, Action, Segmented, Segment, DetailRow, SettingsHeader } from "theme.slint";
 import { AppRow, WindowRow } from "models.slint";
-import { CollectionPanel, CollectionState } from "collection-panel.slint";
+import { Page, SettingsTab, StatsTab, StatsFormat, CollectionPage, CollectionAction } from "actions.slint";
+import { CollectionState, CollectionPanel } from "collection-panel.slint";
 import { TrendPanel } from "trend-panel.slint";
 import { ShellState, RangeState, TimelineState, StatsState, SettingsState } from "state.slint";
-import { ShareBar, Metric, DetailPane, DetailDrawer, PageHeader } from "parts.slint";
+import { PageHeader, ShareBar, Metric, DetailPane, DetailDrawer } from "parts.slint";
 import { RangePicker, OriginTag } from "range-picker.slint";
 
 component WindowItem inherits Rectangle {
@@ -189,23 +190,23 @@ export component StatsPage inherits VerticalLayout {
     HorizontalLayout {
         height: 34px; spacing: 8px;
         Segmented {
-            Segment { text: @tr("应用"); icon: @image-url("icons/layout-grid.svg"); selected: StatsState.tab == 0; clicked => { StatsState.tab = 0; } }
-            Segment { text: @tr("趋势"); icon: @image-url("icons/chart-bar.svg"); selected: StatsState.tab == 2; clicked => { StatsState.detail-open = false; StatsState.tab = 2; } }
-            Segment { text: @tr("键位与系统"); icon: @image-url("icons/keyboard.svg"); selected: StatsState.tab == 1; clicked => { StatsState.detail-open = false; StatsState.tab = 1; CollectionState.page = 1; CollectionState.action(7); } }
+            Segment { text: @tr("应用"); icon: @image-url("icons/layout-grid.svg"); selected: StatsState.tab == StatsTab.apps; clicked => { StatsState.tab = StatsTab.apps; } }
+            Segment { text: @tr("趋势"); icon: @image-url("icons/chart-bar.svg"); selected: StatsState.tab == StatsTab.trend; clicked => { StatsState.detail-open = false; StatsState.tab = StatsTab.trend; } }
+            Segment { text: @tr("键位与系统"); icon: @image-url("icons/keyboard.svg"); selected: StatsState.tab == StatsTab.keys; clicked => { StatsState.detail-open = false; StatsState.tab = StatsTab.keys; CollectionState.page = CollectionPage.keys; CollectionState.action(CollectionAction.load-keys); } }
         }
         Rectangle { horizontal-stretch: 1; }
-        if StatsState.tab == 0 && StatsState.coverage != "" : Action { quiet: true; text: @tr("导出 JSON"); icon: @image-url("icons/download.svg"); enabled: !ShellState.action-busy; clicked => { StatsState.export(0); } }
-        if StatsState.tab == 0 && StatsState.coverage != "" : Action { quiet: true; text: @tr("导出 CSV"); icon: @image-url("icons/download.svg"); enabled: !ShellState.action-busy; clicked => { StatsState.export(1); } }
-        if StatsState.tab == 0 : Action { text: @tr("应用规则"); icon: @image-url("icons/adjustments-horizontal.svg"); clicked => { SettingsState.show(2); } }
-        if StatsState.tab == 2 : Action { text: @tr("管理分类"); icon: @image-url("icons/tag.svg"); clicked => { SettingsState.show(4); } }
+        if StatsState.tab == StatsTab.apps && StatsState.coverage != "" : Action { quiet: true; text: @tr("导出 JSON"); icon: @image-url("icons/download.svg"); enabled: !ShellState.action-busy; clicked => { StatsState.export(StatsFormat.json); } }
+        if StatsState.tab == StatsTab.apps && StatsState.coverage != "" : Action { quiet: true; text: @tr("导出 CSV"); icon: @image-url("icons/download.svg"); enabled: !ShellState.action-busy; clicked => { StatsState.export(StatsFormat.csv); } }
+        if StatsState.tab == StatsTab.apps : Action { text: @tr("应用规则"); icon: @image-url("icons/adjustments-horizontal.svg"); clicked => { SettingsState.show(SettingsTab.rules); } }
+        if StatsState.tab == StatsTab.trend : Action { text: @tr("管理分类"); icon: @image-url("icons/tag.svg"); clicked => { SettingsState.show(SettingsTab.categories); } }
     }
-    if StatsState.tab == 0 : AppTotals {
+    if StatsState.tab == StatsTab.apps : AppTotals {
         vertical-stretch: 1;
         detail-shown: root.detail-shown;
         open-app-menu(app, at) => { root.open-app-menu(app, at); }
     }
-    if StatsState.tab == 1 : CollectionPanel { vertical-stretch: 1; }
-    if StatsState.tab == 2 : TrendPanel { vertical-stretch: 1; manage-categories => { SettingsState.show(4); } }
+    if StatsState.tab == StatsTab.keys : CollectionPanel { vertical-stretch: 1; }
+    if StatsState.tab == StatsTab.trend : TrendPanel { vertical-stretch: 1; manage-categories => { SettingsState.show(SettingsTab.categories); } }
 }
 
 // The application picked in the list.
@@ -229,11 +230,11 @@ export component AppDetail inherits DetailDrawer {
                 clicked => {
                     StatsState.detail-open = false;
                     TimelineState.query = StatsState.selected-name;
-                    ShellState.navigate(0);
+                    ShellState.navigate(Page.timeline);
                     TimelineState.search(StatsState.selected-name);
                 }
             }
-            Action { text: @tr("规则"); icon: @image-url("icons/adjustments-horizontal.svg"); accessible-label: @tr("这个应用的规则"); clicked => { SettingsState.show(2); } }
+            Action { text: @tr("规则"); icon: @image-url("icons/adjustments-horizontal.svg"); accessible-label: @tr("这个应用的规则"); clicked => { SettingsState.show(SettingsTab.rules); } }
             Rectangle { horizontal-stretch: 1; }
         }
         Card {

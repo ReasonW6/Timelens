@@ -5,13 +5,14 @@
 // cannot import each other in a circle.
 import { Theme } from "theme.slint";
 import { AppRow, WindowRow, SegmentRow, SnapshotRow, HistoryItem, DayAnchor, Participant } from "models.slint";
+import { Page, SettingsTab, StatsTab, CollectorState, StatusKind, ItemAction, StatsFormat, CollectionPage, CollectionAction, CollectionConfirm, RestoreConfirm, MovePhase } from "actions.slint";
 import { DataState } from "data-panel.slint";
 import { CollectionState } from "collection-panel.slint";
 import { CategoryState } from "category-panel.slint";
 
 // The window around the pages: which one is up, the collector and the toast.
 export global ShellState {
-    in-out property <int> page: 0;
+    in-out property <Page> page: Page.timeline;
     // False while the window is hidden or minimized, so animations rest.
     in property <bool> window-shown: true;
     // Whether the window is too narrow for every label in the toolbar, and
@@ -20,20 +21,17 @@ export global ShellState {
     in-out property <bool> rail;
 
     in property <string> collector-status;
-    // 0 delivering, 1 waiting for the first delivery after start, 2 silent.
-    in property <int> collector-state: 1;
-    out property <color> recording-tone: CollectionState.paused ? Theme.warn-line : root.collector-state == 2 ? Theme.danger : root.collector-state == 1 ? Theme.ink-4 : Theme.ok;
+    in property <CollectorState> collector-state: CollectorState.waiting;
+    out property <color> recording-tone: CollectionState.paused ? Theme.warn-line : root.collector-state == CollectorState.silent ? Theme.danger : root.collector-state == CollectorState.waiting ? Theme.ink-4 : Theme.ok;
 
     in-out property <string> action-status;
     in property <bool> action-busy;
-    // How a status reads: 0 a result that fades by itself, 1 work still going,
-    // 2 a failure that stays until dismissed.
-    pure callback status-kind(string) -> int;
+    pure callback status-kind(string) -> StatusKind;
     // The file a status names, or "" when it names none.
     pure callback status-path(string) -> string;
     callback open-folder(string);
 
-    callback navigate(int);
+    callback navigate(Page);
     callback tray-events-ready;
 }
 
@@ -121,13 +119,13 @@ export global TimelineState {
     callback detail-ready;
     // On the activity with this key: 0 show its snapshots, 2 select its
     // application, 3 stop recording it, 4 ask to delete its history.
-    callback act(string, int);
+    callback act(string, ItemAction);
 }
 
 // The statistics page: the application totals and the application picked.
 export global StatsState {
     // 0 applications, 1 keys and system, 2 trend.
-    in-out property <int> tab: 0;
+    in-out property <StatsTab> tab: StatsTab.apps;
     // Statistics cover all records unless narrowed to the shared range.
     in-out property <bool> all: true;
     in property <[AppRow]> apps;
@@ -180,12 +178,12 @@ export global StatsState {
     // now; whether it still is.
     callback app-identity-selected(string) -> bool;
     // Saves the statistics of the chosen range: 0 JSON, 1 CSV.
-    callback export(int);
+    callback export(StatsFormat);
 
     // The statistics gather again after their scope or range changes.
     public function range-changed() {
         root.scope-changed();
-        if root.tab == 1 { CollectionState.action(7); }
+        if root.tab == StatsTab.keys { CollectionState.action(CollectionAction.load-keys); }
     }
 }
 
@@ -272,7 +270,7 @@ export global SettingsState {
     in-out property <bool> open: false;
     // 0 recording and privacy, 1 snapshots, 2 application rules, 3 data and
     // storage, 4 categories, 5 about, 6 general.
-    in-out property <int> tab: 6;
+    in-out property <SettingsTab> tab: SettingsTab.general;
 
     // General.
     // 0 follows Windows; then Simplified Chinese, Traditional Chinese, English,
@@ -350,36 +348,36 @@ export global SettingsState {
         }
     }
 
-    public function open-tab(tab: int) {
+    public function open-tab(tab: SettingsTab) {
         root.tab = tab;
-        SnapshotState.open = tab == 1;
-        if tab == 1 { SnapshotState.opened(); }
-        if tab == 2 { CollectionState.page = 0; CollectionState.opened(); }
-        if tab == 4 { CategoryState.opened(); }
-        if tab == 6 { root.general-opened(); }
+        SnapshotState.open = tab == SettingsTab.snapshots;
+        if tab == SettingsTab.snapshots { SnapshotState.opened(); }
+        if tab == SettingsTab.rules { CollectionState.page = CollectionPage.rules; CollectionState.opened(); }
+        if tab == SettingsTab.categories { CategoryState.opened(); }
+        if tab == SettingsTab.general { root.general-opened(); }
     }
     // Opens the settings on a tab, from anywhere in the window.
-    public function show(tab: int) {
+    public function show(tab: SettingsTab) {
         // The page already shown keeps what is being typed into it.
         if !root.open || root.tab != tab {
             root.open = true;
             root.open-tab(tab);
         }
     }
-    public function pick(tab: int) {
+    public function pick(tab: SettingsTab) {
         if root.tab != tab { root.open-tab(tab); }
     }
     public function close() {
         root.open = false;
-        SnapshotState.open = ShellState.page == 2;
+        SnapshotState.open = ShellState.page == Page.snapshots;
         // Settings and the statistics page share the collection panel.
-        if ShellState.page == 3 && StatsState.tab == 1 { CollectionState.page = 1; CollectionState.action(7); }
+        if ShellState.page == Page.stats && StatsState.tab == StatsTab.keys { CollectionState.page = CollectionPage.keys; CollectionState.action(CollectionAction.load-keys); }
     }
 }
 
 // Whether a dialog or the snapshot viewer covers the window, which the page
 // beneath must know before any key or click reaches it.
 export global ModalState {
-    out property <bool> any-open: CollectionState.confirm != 0 || SettingsState.clear-confirm-open || SnapshotState.delete-confirm || SnapshotState.delete-checked-confirm || SettingsState.retention-confirm-open || SettingsState.pending-space-mib >= 0 || DataState.restore-confirm != 0 || DataState.move-phase != 0 || SnapshotState.viewer-open;
+    out property <bool> any-open: CollectionState.confirm != CollectionConfirm.none || SettingsState.clear-confirm-open || SnapshotState.delete-confirm || SnapshotState.delete-checked-confirm || SettingsState.retention-confirm-open || SettingsState.pending-space-mib >= 0 || DataState.restore-confirm != RestoreConfirm.none || DataState.move-phase != MovePhase.idle || SnapshotState.viewer-open;
     changed any-open => { Theme.modal-open = root.any-open; }
 }

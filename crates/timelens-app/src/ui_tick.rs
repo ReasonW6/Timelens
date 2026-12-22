@@ -20,9 +20,10 @@ use crate::collector_link::{self, CollectorStatus};
 use crate::i18n::tr;
 use crate::state::{ActionStatus, AppsState, SnapshotUiState, UiState};
 use crate::{
-    AppWindow, CategoryState, CollectionState, DataState, SettingsState, ShellState, SnapshotState,
-    StatsState, Theme, apps_ui, collection_ui, data_ui, history, live_input, snapshot_ui,
-    status_ui::show_status, timeline_ui, tray, trend_ui, ui_refresh, window_chrome,
+    AppWindow, CategoryState, CollectionState, DataState, Page, SettingsState, SettingsTab,
+    ShellState, SnapshotState, StatsState, StatsTab, Theme, apps_ui, collection_ui, data_ui,
+    history, live_input, snapshot_ui, status_ui::show_status, timeline_ui, tray, trend_ui,
+    ui_refresh, window_chrome,
 };
 
 /// How often the UI timer runs while the main window can be seen, and while it
@@ -167,10 +168,13 @@ impl UiTick {
     fn follow_live_input(&self, window: &AppWindow, ui_active: bool) {
         let stats = window.global::<StatsState>();
         live_input::set_wanted(
-            ui_active && window.global::<ShellState>().get_page() == 3,
-            stats.get_tab() == 1,
+            ui_active && window.global::<ShellState>().get_page() == Page::Stats,
+            stats.get_tab() == StatsTab::Keys,
         );
-        if live_input::wanted() && stats.get_tab() == 1 && collection_ui::keys_due(Instant::now()) {
+        if live_input::wanted()
+            && stats.get_tab() == StatsTab::Keys
+            && collection_ui::keys_due(Instant::now())
+        {
             collection_ui::refresh_keys(window);
         }
     }
@@ -247,7 +251,7 @@ impl UiTick {
         // The trend's words and preset names follow the language too.
         self.forget_gathered();
         settings.invoke_general_opened();
-        if settings.get_open() && settings.get_tab() == 2 {
+        if settings.get_open() && settings.get_tab() == SettingsTab::Rules {
             window.global::<CollectionState>().invoke_opened();
         }
         tray::relabel();
@@ -325,7 +329,7 @@ fn show_recovery_needed(window: &AppWindow) {
     let settings = window.global::<SettingsState>();
     window.global::<DataState>().set_open(true);
     settings.set_open(true);
-    settings.set_tab(3);
+    settings.set_tab(SettingsTab::Data);
     window.global::<DataState>().set_recovery_needed(true);
     window.global::<DataState>().set_status(
         tr!("发现数据损坏，已停止写入。请进入恢复界面，保留原件并恢复到新目录。").into(),

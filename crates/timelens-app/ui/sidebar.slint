@@ -1,4 +1,5 @@
-import { Theme, Action, NavItem, Dot } from "theme.slint";
+import { Theme, Dot, Action, NavItem } from "theme.slint";
+import { Page, CollectorState, CollectionAction } from "actions.slint";
 import { CollectionState } from "collection-panel.slint";
 import { ShellState, RangeState, StatsState, SettingsState } from "state.slint";
 import { QuickRange } from "range-picker.slint";
@@ -6,10 +7,10 @@ import { QuickRange } from "range-picker.slint";
 // The pages, the recording state with its switch, and the settings, beside the
 // content; icons only in a narrow window.
 export component Sidebar inherits VerticalLayout {
-    private property <bool> recording-unavailable: !CollectionState.paused && ShellState.collector-state == 2;
+    private property <bool> recording-unavailable: !CollectionState.paused && ShellState.collector-state == CollectorState.silent;
     public function focus-snapshots() { snapshots-nav.focus(); }
     public function focus-settings() { settings-nav.focus(); }
-    function navigate(page: int) {
+    function navigate(page: Page) {
         StatsState.detail-open = false;
         RangeState.origin-restore();
         ShellState.navigate(page);
@@ -18,7 +19,7 @@ export component Sidebar inherits VerticalLayout {
     function toggle-recording() {
         if CollectionState.paused {
             CollectionState.paused = false;
-            CollectionState.action(0);
+            CollectionState.action(CollectionAction.set-paused);
         } else {
             pause-menu.show();
         }
@@ -36,14 +37,14 @@ export component Sidebar inherits VerticalLayout {
         }
     }
     Rectangle { height: 14px; }
-    NavItem { compact: ShellState.rail; text: @tr("时间线"); icon: @image-url("icons/clock.svg"); selected: ShellState.page == 0; clicked => { root.navigate(0); } }
-    NavItem { compact: ShellState.rail; text: @tr("统计"); icon: @image-url("icons/chart-bar.svg"); selected: ShellState.page == 3; clicked => { root.navigate(3); } }
-    snapshots-nav := NavItem { compact: ShellState.rail; text: @tr("快照"); icon: @image-url("icons/photo.svg"); selected: ShellState.page == 2; clicked => { root.navigate(2); } }
+    NavItem { compact: ShellState.rail; text: @tr("时间线"); icon: @image-url("icons/clock.svg"); selected: ShellState.page == Page.timeline; clicked => { root.navigate(Page.timeline); } }
+    NavItem { compact: ShellState.rail; text: @tr("统计"); icon: @image-url("icons/chart-bar.svg"); selected: ShellState.page == Page.stats; clicked => { root.navigate(Page.stats); } }
+    snapshots-nav := NavItem { compact: ShellState.rail; text: @tr("快照"); icon: @image-url("icons/photo.svg"); selected: ShellState.page == Page.snapshots; clicked => { root.navigate(Page.snapshots); } }
     Rectangle { vertical-stretch: 1; }
     // A narrow sidebar keeps only the state dot and the switch.
     if ShellState.rail : VerticalLayout {
         spacing: 8px;
-        HorizontalLayout { alignment: center; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == 0; } }
+        HorizontalLayout { alignment: center; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == CollectorState.delivering; } }
         Action {
             height: 34px;
             icon: CollectionState.paused ? @image-url("icons/player-play.svg") : @image-url("icons/player-pause.svg");
@@ -62,16 +63,16 @@ export component Sidebar inherits VerticalLayout {
             padding: 12px; spacing: 10px;
             HorizontalLayout {
                 spacing: 10px;
-                Rectangle { width: 16px; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == 0; } }
+                Rectangle { width: 16px; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == CollectorState.delivering; } }
                 VerticalLayout {
                     spacing: 2px;
                     Text {
-                        text: CollectionState.paused ? @tr("已暂停记录") : ShellState.collector-state == 2 ? @tr("采集器未连接") : ShellState.collector-state == 1 ? @tr("正在连接采集器") : @tr("正在记录");
+                        text: CollectionState.paused ? @tr("已暂停记录") : ShellState.collector-state == CollectorState.silent ? @tr("采集器未连接") : ShellState.collector-state == CollectorState.waiting ? @tr("正在连接采集器") : @tr("正在记录");
                         color: root.recording-unavailable ? Theme.danger : Theme.ink;
                         font-size: 13px; font-weight: 600;
                     }
                     Text {
-                        text: CollectionState.paused ? (CollectionState.resume-label != "" ? CollectionState.resume-label : @tr("直到手动继续")) : ShellState.collector-state == 2 ? @tr("会自动尝试重启采集器") : ShellState.collector-state == 1 ? @tr("等待首次上报…") : @tr("数据只保存在这台电脑");
+                        text: CollectionState.paused ? (CollectionState.resume-label != "" ? CollectionState.resume-label : @tr("直到手动继续")) : ShellState.collector-state == CollectorState.silent ? @tr("会自动尝试重启采集器") : ShellState.collector-state == CollectorState.waiting ? @tr("等待首次上报…") : @tr("数据只保存在这台电脑");
                         color: Theme.ink-3; font-size: 11px; wrap: word-wrap;
                     }
                 }

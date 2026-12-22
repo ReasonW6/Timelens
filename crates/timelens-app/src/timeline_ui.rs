@@ -1,9 +1,10 @@
 //! Native presentation wiring. Storage remains the source of every displayed fact.
 use crate::i18n::{tr, trn};
 use crate::{
-    AppWindow, CollectionState, DataState, RangeState, SettingsState, ShellState, SnapshotState,
-    StatsState, UiState, app_icon, format_bytes, format_duration, retention_label,
-    status_ui::show_status, storage_lock::try_lock_storage, timeline_view, ui_model, unix_time_ms,
+    AppWindow, CollectionAction, CollectionPage, CollectionState, DataState, Page, RangeState,
+    SettingsState, ShellState, SnapshotState, StatsState, StatsTab, UiState, app_icon,
+    format_bytes, format_duration, retention_label, status_ui::show_status,
+    storage_lock::try_lock_storage, timeline_view, ui_model, unix_time_ms,
 };
 use anyhow::Result;
 use chrono::{Datelike, Local, TimeZone};
@@ -95,20 +96,24 @@ pub fn install(
         };
         let snapshots = window.global::<SnapshotState>();
         show_status(&window, "");
-        if page != 2 && snapshots.get_selecting() {
+        if page != Page::Snapshots && snapshots.get_selecting() {
             snapshots.invoke_check_all(false);
             snapshots.set_selecting(false);
         }
-        window.global::<ShellState>().set_page(page.clamp(0, 3));
-        snapshots.set_open(page == 2);
+        window.global::<ShellState>().set_page(page);
+        snapshots.set_open(page == Page::Snapshots);
         window.global::<DataState>().set_open(false);
         window.global::<CollectionState>().set_open(false);
         match page {
-            2 => snapshots.invoke_opened(),
-            3 if window.global::<StatsState>().get_tab() == 1 => {
+            Page::Snapshots => snapshots.invoke_opened(),
+            Page::Stats if window.global::<StatsState>().get_tab() == StatsTab::Keys => {
                 // The application rules page shares this panel; switch it back.
-                window.global::<CollectionState>().set_page(1);
-                window.global::<CollectionState>().invoke_action(7);
+                window
+                    .global::<CollectionState>()
+                    .set_page(CollectionPage::Keys);
+                window
+                    .global::<CollectionState>()
+                    .invoke_action(CollectionAction::LoadKeys);
             }
             _ => {}
         }

@@ -21,10 +21,11 @@ use timelens_storage::{ExportFormat, Storage, TimelineApplication, TimelineSnaps
 use crate::i18n::{tr, trn};
 use crate::state::{ActionStatus, AppsScope, AppsState, Coverage, UiState};
 use crate::{
-    AppRow, AppWindow, SegmentRow, SettingsState, ShellState, StatsState, WindowRow, app_icon,
-    data_ui, format_duration, gap_reason_label, grouped_count, history, live_input, moment_label,
-    ratio, short_apps, snapshot, span_label, status_ui::show_status, storage_lock::lock_storage,
-    timeline_ui, timeline_view, ui_model, unix_time_ms,
+    AppRow, AppWindow, Page, SegmentRow, SettingsState, ShellState, StatsFormat, StatsState,
+    StatsTab, WindowRow, app_icon, data_ui, format_duration, gap_reason_label, grouped_count,
+    history, live_input, moment_label, ratio, short_apps, snapshot, span_label,
+    status_ui::show_status, storage_lock::lock_storage, timeline_ui, timeline_view, ui_model,
+    unix_time_ms,
 };
 
 /// The application list's own callbacks: choosing an application, by row or
@@ -130,8 +131,8 @@ pub(crate) fn request_apps(
 ) {
     let visible = window.window().is_visible()
         && !window.window().is_minimized()
-        && window.global::<ShellState>().get_page() == 3
-        && window.global::<StatsState>().get_tab() == 0;
+        && window.global::<ShellState>().get_page() == Page::Stats
+        && window.global::<StatsState>().get_tab() == StatsTab::Apps;
     let mut state = ui_state.borrow_mut();
     let scope = apps_scope(window, &state);
     let live = state.follow_now;
@@ -622,7 +623,10 @@ pub(crate) fn install_export_callback(
             return;
         };
         let scope = apps_scope(&window, &ui_state.borrow());
-        let extension = if format == 0 { "json" } else { "csv" };
+        let (extension, format) = match format {
+            StatsFormat::Json => ("json", ExportFormat::Json),
+            StatsFormat::Csv => ("csv", ExportFormat::Csv),
+        };
         let path = match data_ui::choose_file(true, extension) {
             Ok(Some(path)) => path,
             Ok(None) => return,
@@ -643,11 +647,6 @@ pub(crate) fn install_export_callback(
                 let now = unix_time_ms();
                 let range =
                     stats_range(&storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
-                let format = if format == 0 {
-                    ExportFormat::Json
-                } else {
-                    ExportFormat::Csv
-                };
                 Ok(storage.backup().export_range(range, now, &path, format)?)
             });
             busy.store(false, Ordering::Release);

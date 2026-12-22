@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use slint::ComponentHandle;
 
-use crate::{AppWindow, SettingsState, ShellState, i18n};
+use crate::{AppWindow, SettingsState, ShellState, StatusKind, i18n};
 
 /// The toast's and the about page's callbacks.
 pub(crate) fn install(window: &AppWindow) {
@@ -36,15 +36,14 @@ pub(crate) fn show_status(window: &AppWindow, message: impl Into<slint::SharedSt
         .set_action_status(message.into());
 }
 
-/// How the toast treats a status: 0 a result that fades, 1 work still going,
-/// 2 a failure that stays until dismissed.
-fn status_kind(message: &str) -> i32 {
+/// How the toast treats a status.
+fn status_kind(message: &str) -> StatusKind {
     if i18n::reads_as_failure(message) {
-        2
+        StatusKind::Failure
     } else if message.ends_with('…') {
-        1
+        StatusKind::Progress
     } else {
-        0
+        StatusKind::Result
     }
 }
 

@@ -1,5 +1,8 @@
 use crate::i18n::{tr, trn};
-use crate::{AppWindow, ButtonHeat, CollectionState, KeyCell, StatsState, SystemRow, UiState};
+use crate::{
+    AppWindow, ButtonHeat, CollectionAction, CollectionConfirm, CollectionState, ItemAction,
+    KeyCell, StatsState, SystemRow, UiState,
+};
 use anyhow::{Context, Result, anyhow};
 use chrono::TimeZone;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -288,7 +291,8 @@ pub fn install(
 ) -> Result<()> {
     let data = Rc::new(RefCell::new(Data::default()));
     SOURCE.with(|source| *source.borrow_mut() = Some((storage.clone(), timeline.clone())));
-    let (sender, receiver) = mpsc::channel::<(i32, String, Result<Option<String>, String>)>();
+    let (sender, receiver) =
+        mpsc::channel::<(CollectionAction, String, Result<Option<String>, String>)>();
     // Whether the running rule change came from an application's menu.
     let from_menu = Rc::new(std::cell::Cell::new(false));
     refresh(w, &mut data.borrow_mut(), &*lock(&storage)?)?;
@@ -304,16 +308,23 @@ pub fn install(
                     return;
                 };
                 let g = w.global::<CollectionState>();
-                if action == 2 {
-                    // The rules page selects it as it opens.
-                    timeline.borrow_mut().selected_identity = Some(identity.into());
-                    return;
+                match action {
+                    ItemAction::Rules => {
+                        // The rules page selects it as it opens.
+                        timeline.borrow_mut().selected_identity = Some(identity.into());
+                        return;
+                    }
+                    // The page the menu is on shows the application itself.
+                    ItemAction::View => return,
+                    ItemAction::StopRecording
+                    | ItemAction::DeleteHistory
+                    | ItemAction::DeleteStretch => {}
                 }
                 let stretch = NEXT_STRETCH.with(|next| next.take());
                 if g.get_busy() {
                     return;
                 }
-                let stretch = if action == 3 {
+                let stretch = if action == ItemAction::DeleteStretch {
                     match stretch.or_else(|| statistics_stretch(&w, &timeline.borrow())) {
                         Some(stretch) => Some(stretch),
                         None => return,
@@ -337,14 +348,14 @@ pub fn install(
                 } else if let Some((start, end)) = stretch {
                     data.borrow_mut().stretch = Some((start, end));
                     g.set_stretch(stretch_label(start, end).into());
-                    g.set_confirm(3);
-                } else if action == 0 {
+                    g.set_confirm(CollectionConfirm::DeleteStretch);
+                } else if action == ItemAction::StopRecording {
                     // Its other rules stay as they are.
                     g.set_activity(true);
                     from_menu.set(true);
-                    g.invoke_action(2);
+                    g.invoke_action(CollectionAction::SaveRules);
                 } else {
-                    g.set_confirm(1);
+                    g.set_confirm(CollectionConfirm::DeleteHistory);
                 }
             });
     }
@@ -476,7 +487,7 @@ pub fn install(
         if g.get_busy() {
             return;
         }
-        if action == 7 {
+        if action == CollectionAction::LoadKeys {
             load_statistics(&w, &worker_storage, &timeline.borrow(), false);
             return;
         }
@@ -505,7 +516,7 @@ pub fn install(
         g.set_busy(true);
         std::thread::spawn(move || {
             let result: Result<Option<String>> = (|| {
-                if action == 1 {
+                if action == CollectionAction::ChooseApp {
                     let Some(path) = crate::data_ui::choose_file(false, "exe")? else {
                         return Ok(None);
                     };
@@ -515,7 +526,7 @@ pub fn install(
                     )));
                 }
                 crate::snapshot::run_heavy_task(|| {
-                    let _collector = if action == 5 {
+                    let _collector = if action == CollectionAction::DeleteHistory {
                         let control = lock(&storage)?.control_directory().to_path_buf();
                         Some(crate::data_ui::pause_collector(&control)?)
                     } else {
@@ -523,12 +534,12 @@ pub fn install(
                     };
                     let s = lock(&storage)?;
                     match action {
-                        0 => {
+                        CollectionAction::SetPaused => {
                             let mut p = s.collection().policy()?;
                             p.paused = flags.0;
                             s.collection().set_policy(p)?;
                         }
-                        2 => {
+                        CollectionAction::SaveRules => {
                             let id = id.context(tr!("请选择应用"))?;
                             let mut p = s.collection().policy()?;
                             let members = s.applications().merged_members(&id)?;
@@ -557,7 +568,7 @@ pub fn install(
                             }
                             s.collection().set_policy(p)?;
                         }
-                        3 => {
+                        CollectionAction::Merge => {
                             if !merge_confirmed {
                                 return Err(anyhow!(tr!("请确认三份规则各自取并集")));
                             }
@@ -568,12 +579,12 @@ pub fn install(
                             )?;
                             crate::history::invalidate();
                         }
-                        4 => {
+                        CollectionAction::Unmerge => {
                             let (a, b) = link.context(tr!("请选择合并关联"))?;
                             s.applications().set_merge(&a, &b, false)?;
                             crate::history::invalidate();
                         }
-                        6 => {
+                        CollectionAction::DeleteStretch => {
                             let (start, end) = stretch.context(tr!("请选择要删除的时段"))?;
                             if s.applications().delete_activity_between(
                                 &id.context(tr!("请选择应用"))?,
@@ -587,7 +598,7 @@ pub fn install(
                             }
                             crate::data_ui::dataset_changed();
                         }
-                        5 => {
+                        CollectionAction::DeleteHistory => {
                             if !confirmed {
                                 return Err(anyhow!(tr!("请确认删除影响")));
                             }
@@ -595,7 +606,9 @@ pub fn install(
                                 .delete_history(&id.context(tr!("请选择应用"))?)?;
                             crate::data_ui::dataset_changed();
                         }
-                        _ => return Err(anyhow!(tr!("未知操作"))),
+                        CollectionAction::ChooseApp | CollectionAction::LoadKeys => {
+                            unreachable!("handled above")
+                        }
                     }
                     Ok(None)
                 })
@@ -614,8 +627,8 @@ pub fn install(
         let g = w.global::<CollectionState>();
         while let Ok((action, name, result)) = receiver.try_recv() {
             g.set_busy(false);
-            let menu = action == 2 && from_menu.replace(false);
-            if action != 1
+            let menu = action == CollectionAction::SaveRules && from_menu.replace(false);
+            if action != CollectionAction::ChooseApp
                 && let Ok(s) = storage.try_lock()
             {
                 // Switches show what is saved, not what was asked for, and a
@@ -623,14 +636,14 @@ pub fn install(
                 let mut d = data.borrow_mut();
                 if refresh(&w, &mut d, &s).is_ok() && !d.apps.is_empty() {
                     let index = g.get_app_index().clamp(0, d.apps.len() as i32 - 1);
-                    if g.get_app_index() >= 0 || action == 5 {
+                    if g.get_app_index() >= 0 || action == CollectionAction::DeleteHistory {
                         let _ = select(&w, &mut d, &s, index);
                     }
                 }
             }
             match result {
                 Err(e) => {
-                    let what = if action == 0 {
+                    let what = if action == CollectionAction::SetPaused {
                         tr!("切换记录状态失败")
                     } else {
                         tr!("保存失败")
@@ -646,17 +659,25 @@ pub fn install(
                         .into(),
                     );
                 }
-                Ok(None) if action == 2 => {
+                Ok(None) if action == CollectionAction::SaveRules => {
                     g.set_status(tr!("已更新「{}」的规则，立即生效，不影响已有记录", name).into());
                 }
-                Ok(None) if action == 3 => {
+                Ok(None) if action == CollectionAction::Merge => {
                     g.set_status(tr!("已合并「{}」，原始记录不改写", name).into())
                 }
-                Ok(None) if action == 4 => g.set_status(tr!("已解除合并，恢复合并前的规则").into()),
-                Ok(None) if action == 5 => g.set_status(tr!("已删除「{}」的历史", name).into()),
-                Ok(None) if action == 6 => g.set_status(tr!("已删除「{}」的本次记录", name).into()),
-                Ok(Some(_)) if action == 6 => g.set_status(tr!("这段时间没有可删除的记录").into()),
-                Ok(None) if action == 0 => g.set_status(
+                Ok(None) if action == CollectionAction::Unmerge => {
+                    g.set_status(tr!("已解除合并，恢复合并前的规则").into())
+                }
+                Ok(None) if action == CollectionAction::DeleteHistory => {
+                    g.set_status(tr!("已删除「{}」的历史", name).into())
+                }
+                Ok(None) if action == CollectionAction::DeleteStretch => {
+                    g.set_status(tr!("已删除「{}」的本次记录", name).into())
+                }
+                Ok(Some(_)) if action == CollectionAction::DeleteStretch => {
+                    g.set_status(tr!("这段时间没有可删除的记录").into())
+                }
+                Ok(None) if action == CollectionAction::SetPaused => g.set_status(
                     if g.get_paused() {
                         tr!("已暂停记录")
                     } else {
