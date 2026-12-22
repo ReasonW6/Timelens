@@ -12,12 +12,16 @@ use std::{
 };
 
 use anyhow::Result;
+use slint::ComponentHandle;
 use timelens_ipc::PROTOCOL_VERSION;
 use timelens_storage::Storage;
 
 use crate::i18n::{tr, trn};
 use crate::state::ActionStatus;
-use crate::{AppWindow, data_ui, format_bytes, snapshot, storage_lock::lock_storage, unix_time_ms};
+use crate::{
+    AppWindow, SettingsState, data_ui, format_bytes, snapshot, storage_lock::lock_storage,
+    unix_time_ms,
+};
 
 /// The data settings' retention, cleanup and clear-all actions.
 pub(crate) fn install(
@@ -47,7 +51,8 @@ fn install_retention_callback(
     busy: Arc<AtomicBool>,
     sender: mpsc::Sender<ActionStatus>,
 ) {
-    window.on_retention_cutoff(|days| {
+    let settings = window.global::<SettingsState>();
+    settings.on_retention_cutoff(|days| {
         let cutoff = chrono::Local::now() - chrono::Duration::days(i64::from(days.max(0)));
         cutoff.format(tr!("%Y年%-m月%-d日")).to_string().into()
     });
@@ -55,7 +60,7 @@ fn install_retention_callback(
         let storage = Arc::clone(&storage);
         let busy = Arc::clone(&busy);
         let sender = sender.clone();
-        window.on_retention_space_selected(move |mib| {
+        settings.on_retention_space_selected(move |mib| {
             if mib <= 0 || busy.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -88,7 +93,7 @@ fn install_retention_callback(
             });
         });
     }
-    window.on_retention_selected(move |days| {
+    settings.on_retention_selected(move |days| {
         if busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -124,7 +129,8 @@ fn install_cleanup_callback(
     busy: Arc<AtomicBool>,
     sender: mpsc::Sender<ActionStatus>,
 ) {
-    window.on_run_cleanup(move || {
+    let settings = window.global::<SettingsState>();
+    settings.on_run_cleanup(move || {
         if busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -165,7 +171,8 @@ fn install_clear_callback(
     busy: Arc<AtomicBool>,
     sender: mpsc::Sender<ActionStatus>,
 ) {
-    window.on_clear_all(move || {
+    let settings = window.global::<SettingsState>();
+    settings.on_clear_all(move || {
         if busy.swap(true, Ordering::AcqRel) {
             return;
         }

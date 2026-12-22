@@ -27,7 +27,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{AppWindow, window_chrome};
+use crate::{AppWindow, SettingsState, status_ui::show_status, window_chrome};
 
 pub const FILE: &str = "ui-scale.txt";
 
@@ -109,7 +109,11 @@ pub fn apply(window: &AppWindow) {
         (i32::MAX, i32::MAX)
     };
     let system = dpi as f32 / 96.0;
-    let scale = effective(system, percent(window.get_ui_scale_choice()), work);
+    let scale = effective(
+        system,
+        percent(window.global::<SettingsState>().get_ui_scale_choice()),
+        work,
+    );
     APPLIED.set((system, scale));
     let window = window.window();
     if (window.scale_factor() - scale).abs() < 0.001 {
@@ -245,20 +249,23 @@ pub fn limit(hwnd: HWND, l: LPARAM) {
 
 /// Shows the saved choice and saves new ones; [`apply`] takes them up.
 pub fn install(window: &AppWindow, control: PathBuf) {
-    window.set_ui_scale_choice(load(&control));
+    let settings = window.global::<SettingsState>();
+    window
+        .global::<SettingsState>()
+        .set_ui_scale_choice(load(&control));
     WINDOW.with(|weak| *weak.borrow_mut() = Some(window.as_weak()));
 
     let weak = window.as_weak();
-    window.on_ui_scale_selected(move |choice| {
+    settings.on_ui_scale_selected(move |choice| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        window.set_ui_scale_choice(choice);
+        window.global::<SettingsState>().set_ui_scale_choice(choice);
         // Rescaling inside the dropdown's click leaves the next click on the
         // settings close button unanswered; let the dropdown finish first.
         let _ = slint::invoke_from_event_loop(refresh);
         if let Err(error) = save(&control, choice) {
-            window.set_action_status(tr!("界面缩放设置未能保存：{}", error).into());
+            show_status(&window, tr!("界面缩放设置未能保存：{}", error));
         }
     });
 }

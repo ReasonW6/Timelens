@@ -3,7 +3,10 @@
 //! the totals match the application totals of the same range.
 use crate::i18n::{tr, trn};
 use crate::timeline_view::{local_datetime_at, resolve_local_boundary};
-use crate::{AppWindow, AppsScope, TrendBar, TrendCategory, TrendPart, TrendState, UiState};
+use crate::{
+    AppWindow, AppsScope, ShellState, StatsState, TrendBar, TrendCategory, TrendPart, TrendState,
+    UiState, status_ui::show_status,
+};
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Timelike};
 use slint::{Color, ComponentHandle, ModelRc, VecModel};
 use std::{
@@ -154,7 +157,8 @@ pub fn invalidate() {
 /// Read the trend of the statistics range in the background when its tab is
 /// on screen and due, and show it once read.
 pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiState) {
-    if window.get_page() != 3 || window.get_stats_tab() != 2 {
+    if window.global::<ShellState>().get_page() != 3 || window.global::<StatsState>().get_tab() != 2
+    {
         return;
     }
     let scope = crate::apps_scope(window, state);
@@ -228,7 +232,7 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
                     window.global::<TrendState>().set_loading(false);
                     render(&window, View::failed());
                     if !told {
-                        window.set_action_status(tr!("读取趋势失败：{}", error).into());
+                        show_status(&window, tr!("读取趋势失败：{}", error));
                     }
                 }
                 Err(_) => {}

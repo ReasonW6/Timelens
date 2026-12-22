@@ -117,7 +117,9 @@ fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &mut Histor
             })
         })();
         if sender.send(result).is_ok() {
-            let _ = weak.upgrade_in_event_loop(|window| window.invoke_history_data_ready());
+            let _ = weak.upgrade_in_event_loop(|window| {
+                window.global::<TimelineState>().invoke_data_ready()
+            });
         }
     });
 }
@@ -175,9 +177,10 @@ fn placeholder(offset: i32) -> Outline {
 }
 
 fn publish(window: &AppWindow, state: &mut HistoryState) {
-    let scroll = -window.get_history_scroll();
-    let height = window.get_history_visible_height().max(600.0);
-    let old_anchor = (!window.get_history_follow())
+    let timeline = window.global::<TimelineState>();
+    let scroll = -timeline.get_scroll();
+    let height = timeline.get_visible_height().max(600.0);
+    let old_anchor = (!timeline.get_follow())
         .then(|| {
             state
                 .paging
@@ -277,12 +280,12 @@ fn publish(window: &AppWindow, state: &mut HistoryState) {
             });
         }
     }
-    window.set_history_content_height(top);
+    timeline.set_content_height(top);
     if let Some((key, old_top)) = old_anchor
         && let Some(row) = layout.iter().find(|row| row.key == key)
         && row.top != old_top
     {
-        window.set_history_scroll(-(scroll + row.top - old_top));
+        timeline.set_scroll(-(scroll + row.top - old_top));
     }
     let target = state.paging.jump.and_then(|offset| {
         state
@@ -295,7 +298,7 @@ fn publish(window: &AppWindow, state: &mut HistoryState) {
     });
     if let Some(key) = target {
         if let Some(row) = layout.iter().find(|row| row.key == key) {
-            window.set_history_scroll(-row.top);
+            timeline.set_scroll(-row.top);
         }
         state.paging.jump = None;
     } else if state
@@ -304,22 +307,22 @@ fn publish(window: &AppWindow, state: &mut HistoryState) {
         .is_some_and(|offset| state.days.contains_key(&offset))
     {
         state.paging.jump = None;
-        window.set_action_status(tr!("这一天没有记录").into());
+        show_status(window, tr!("这一天没有记录"));
     }
     state.paging.layout = layout;
     // Replaced only when changed, like the rows: see `same_item`.
     let positions = ModelRc::new(VecModel::from(positions));
-    if !same_rows(&window.get_history_positions(), &positions, |a, b| a == b) {
-        window.set_history_positions(positions);
+    if !same_rows(&timeline.get_positions(), &positions, |a, b| a == b) {
+        timeline.set_positions(positions);
     }
     if let Some(model) = &state.paging.model {
         patch(model, shown);
     } else {
         let model = Rc::new(VecModel::from(shown));
-        window.set_history(ModelRc::from(Rc::clone(&model)));
+        timeline.set_history(ModelRc::from(Rc::clone(&model)));
         state.paging.model = Some(model);
     }
-    let current = window.get_day_anchors();
+    let current = timeline.get_day_anchors();
     let anchors = ModelRc::new(VecModel::from(
         anchors
             .into_iter()
@@ -334,18 +337,18 @@ fn publish(window: &AppWindow, state: &mut HistoryState) {
             .collect::<Vec<_>>(),
     ));
     if !same_rows(&current, &anchors, |a, b| a == b) {
-        window.set_day_anchors(anchors);
+        timeline.set_day_anchors(anchors);
     }
-    window.set_history_selected(state.selected.clone().unwrap_or_default().into());
+    timeline.set_selected(state.selected.clone().unwrap_or_default().into());
     describe(window, state, &query);
-    let wanted = needed(state, -window.get_history_scroll(), height);
+    let wanted = needed(state, -timeline.get_scroll(), height);
     state.days.retain(|offset, _| wanted.contains(offset));
     for offset in wanted {
         if !state.days.contains_key(&offset) {
             queue(state, offset);
         }
     }
-    if -window.get_history_scroll() != scroll {
+    if -timeline.get_scroll() != scroll {
         publish(window, state);
     }
 }
@@ -356,12 +359,13 @@ fn ymd(date: NaiveDate) -> i32 {
 
 /// What the toolbar and the search line say about the history on screen.
 fn describe(window: &AppWindow, state: &mut HistoryState, query: &str) {
+    let timeline = window.global::<TimelineState>();
     let today = Local::now().date_naive();
-    window.set_earliest_ymd(ymd(
+    timeline.set_earliest_ymd(ymd(
         today - chrono::Duration::days(i64::from(state.horizon.max(0)))
     ));
     // The day at the top of the view.
-    let scroll = -window.get_history_scroll();
+    let scroll = -timeline.get_scroll();
     let offset = state
         .paging
         .layout
@@ -369,8 +373,8 @@ fn describe(window: &AppWindow, state: &mut HistoryState, query: &str) {
         .find(|row| row.day >= 0 && row.top + row.height > scroll)
         .map_or(0, |row| row.day);
     let date = today - chrono::Duration::days(i64::from(offset));
-    window.set_history_day_ymd(ymd(date));
-    window.set_history_day_label(
+    timeline.set_day_ymd(ymd(date));
+    timeline.set_day_label(
         match offset {
             0 => String::new(),
             1 => tr!("昨天").to_owned(),
@@ -380,16 +384,14 @@ fn describe(window: &AppWindow, state: &mut HistoryState, query: &str) {
     );
     // New activity below, while the user reads further up.
     if let Some(count) = state.days.get(&0).map(|day| day.entries.len()) {
-        if state.paging.today_count.is_some_and(|shown| count > shown)
-            && !window.get_history_follow()
-        {
-            window.set_history_has_new(true);
+        if state.paging.today_count.is_some_and(|shown| count > shown) && !timeline.get_follow() {
+            timeline.set_has_new(true);
         }
         state.paging.today_count = Some(count);
     }
     if query.is_empty() {
-        window.set_history_search_status(SharedString::new());
-        window.set_history_search_empty(false);
+        timeline.set_search_status(SharedString::new());
+        timeline.set_search_empty(false);
         return;
     }
     let until = SEARCH_DAYS.min(state.horizon.max(0));
@@ -403,7 +405,7 @@ fn describe(window: &AppWindow, state: &mut HistoryState, query: &str) {
     let done =
         searched > until || (state.paging.queue.is_empty() && state.paging.pending.is_none());
     let shown = state.query.trim();
-    window.set_history_search_status(
+    timeline.set_search_status(
         if done {
             trn!(found, "“{}” · 最近一个月 · 找到 {} 段", shown, found)
         } else {
@@ -416,7 +418,7 @@ fn describe(window: &AppWindow, state: &mut HistoryState, query: &str) {
         }
         .into(),
     );
-    window.set_history_search_empty(done && found == 0);
+    timeline.set_search_empty(done && found == 0);
 }
 
 /// The activity `delta` rows from the selected one, with its place in the
@@ -623,8 +625,9 @@ pub(super) fn jump(
     for day in (offset - 2).max(0)..=(offset + 2).min(state.horizon) {
         queue(&mut state, day);
     }
-    window.set_history_query(SharedString::new());
-    window.set_history_follow(false);
+    let timeline = window.global::<TimelineState>();
+    timeline.set_query(SharedString::new());
+    timeline.set_follow(false);
     publish(window, &mut state);
     request(window, storage, &mut state);
 }

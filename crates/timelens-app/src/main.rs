@@ -360,11 +360,14 @@ fn run_window(
     });
     let _pause_timer = pause::install(&window, control_directory.clone());
     short_apps::load(&control_directory);
-    window.set_short_apps_hidden(short_apps::current().on);
-    window.set_short_apps_seconds(short_apps::current().seconds.to_string().into());
-    window.set_storage_status(storage_status.into());
-    window.set_collector_status(tr!("等待受信采集器事件…").into());
-    window.set_build_version(env!("CARGO_PKG_VERSION").into());
+    let settings = window.global::<SettingsState>();
+    settings.set_short_apps_hidden(short_apps::current().on);
+    settings.set_short_apps_seconds(short_apps::current().seconds.to_string().into());
+    settings.set_storage_status(storage_status.into());
+    window
+        .global::<ShellState>()
+        .set_collector_status(tr!("等待受信采集器事件…").into());
+    settings.set_build_version(env!("CARGO_PKG_VERSION").into());
 
     let collector_statuses =
         collector_link::spawn(Arc::clone(&storage), pipe_name, window.as_weak());

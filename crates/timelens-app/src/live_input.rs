@@ -17,10 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use slint::ComponentHandle;
 use timelens_ipc::LiveInput;
 use timelens_storage::TimelineSnapshot;
 
-use crate::{AppWindow, grouped_count};
+use crate::{AppWindow, StatsState, grouped_count};
 
 static WANTED: AtomicBool = AtomicBool::new(false);
 static KEYS_WANTED: AtomicBool = AtomicBool::new(false);
@@ -260,6 +261,7 @@ pub fn set_overview(window: &AppWindow, snapshot: &TimelineSnapshot, open: bool)
 }
 
 fn show_overview(window: &AppWindow) {
+    let stats = window.global::<StatsState>();
     OVERVIEW.with(|overview| {
         let Some(overview) = &*overview.borrow() else {
             return;
@@ -271,10 +273,10 @@ fn show_overview(window: &AppWindow) {
         let [keyboard, left, middle, right] =
             std::array::from_fn(|index| overview.counts[index].saturating_add(live[index]));
         let mouse = left.saturating_add(middle).saturating_add(right);
-        window.set_range_keyboard(grouped_count(keyboard).into());
-        window.set_range_mouse(grouped_count(mouse).into());
-        window.set_range_keyboard_count(keyboard as f32);
-        window.set_range_mouse_count(mouse as f32);
+        stats.set_keyboard_total(grouped_count(keyboard).into());
+        stats.set_mouse_total(grouped_count(mouse).into());
+        stats.set_keyboard_count(keyboard as f32);
+        stats.set_mouse_count(mouse as f32);
     });
 }
 

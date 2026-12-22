@@ -3,26 +3,37 @@
 
 use std::path::PathBuf;
 
-use crate::{AppWindow, i18n};
+use slint::ComponentHandle;
+
+use crate::{AppWindow, SettingsState, ShellState, i18n};
 
 /// The toast's and the about page's callbacks.
 pub(crate) fn install(window: &AppWindow) {
-    window.on_status_kind(|message| status_kind(&message));
-    window.on_status_path(|message| {
+    let settings = window.global::<SettingsState>();
+    let shell = window.global::<ShellState>();
+    shell.on_status_kind(|message| status_kind(&message));
+    shell.on_status_path(|message| {
         status_path(&message)
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default()
             .into()
     });
-    window.on_open_folder(|path| {
+    shell.on_open_folder(|path| {
         // Explorer opens the folder with the exported file selected.
         let _ = std::process::Command::new("explorer.exe")
             .arg(format!("/select,{path}"))
             .spawn();
     });
     // Timelens itself makes no network requests; the browser looks for updates.
-    window.on_check_updates(|| open_in_browser(RELEASES_URL));
-    window.on_open_project(|| open_in_browser(PROJECT_URL));
+    settings.on_check_updates(|| open_in_browser(RELEASES_URL));
+    settings.on_open_project(|| open_in_browser(PROJECT_URL));
+}
+
+/// Shows `message` in the toast; an empty one takes the toast away.
+pub(crate) fn show_status(window: &AppWindow, message: impl Into<slint::SharedString>) {
+    window
+        .global::<ShellState>()
+        .set_action_status(message.into());
 }
 
 /// How the toast treats a status: 0 a result that fades, 1 work still going,

@@ -1,8 +1,9 @@
 //! Native presentation wiring. Storage remains the source of every displayed fact.
 use crate::i18n::{tr, trn};
 use crate::{
-    AppWindow, CollectionState, DataState, UiState, app_icon, format_bytes, format_duration,
-    retention_label, storage_lock::try_lock_storage, timeline_view, ui_model, unix_time_ms,
+    AppWindow, CollectionState, DataState, RangeState, SettingsState, ShellState, SnapshotState,
+    StatsState, UiState, app_icon, format_bytes, format_duration, retention_label,
+    status_ui::show_status, storage_lock::try_lock_storage, timeline_view, ui_model, unix_time_ms,
 };
 use anyhow::Result;
 use chrono::{Datelike, Local, TimeZone};
@@ -22,13 +23,14 @@ pub fn today_state() -> UiState {
 }
 
 pub fn filter_apps(window: &AppWindow) {
-    let query = window.get_app_search().trim().to_lowercase();
-    let rows = window
+    let stats = window.global::<StatsState>();
+    let query = stats.get_search().trim().to_lowercase();
+    let rows = stats
         .get_apps()
         .iter()
         .filter(|row| row.name.to_lowercase().contains(&query))
         .collect();
-    window.set_filtered_apps(ui_model::sync(window.get_filtered_apps(), rows, |a, b| {
+    stats.set_filtered_apps(ui_model::sync(stats.get_filtered_apps(), rows, |a, b| {
         a.identity == b.identity
     }));
 }
@@ -55,12 +57,15 @@ pub fn install(
     state: Rc<RefCell<UiState>>,
     busy: Arc<AtomicBool>,
 ) {
+    let shell = window.global::<ShellState>();
+    let range = window.global::<RangeState>();
+    let stats = window.global::<StatsState>();
     {
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
         let busy = Arc::clone(&busy);
-        window.on_horizon_selected(move |hours| {
+        range.on_horizon_selected(move |hours| {
             if busy.load(Ordering::Acquire) || hours <= 0 {
                 return;
             }
@@ -71,7 +76,7 @@ pub fn install(
         });
     }
     let weak = window.as_weak();
-    window.on_app_search_changed(move || {
+    stats.on_search_changed(move || {
         if let Some(w) = weak.upgrade() {
             filter_apps(&w);
         }
@@ -79,27 +84,28 @@ pub fn install(
     {
         // The window's timer gathers the totals for the new scope.
         let state = state.clone();
-        window.on_apps_scope_changed(move || {
+        stats.on_scope_changed(move || {
             state.borrow_mut().apps.requested = None;
         });
     }
     let weak = window.as_weak();
-    window.on_navigate(move |page| {
+    shell.on_navigate(move |page| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        window.set_action_status("".into());
-        if page != 2 && window.get_snapshot_selecting() {
-            window.invoke_snapshot_check_all(false);
-            window.set_snapshot_selecting(false);
+        let snapshots = window.global::<SnapshotState>();
+        show_status(&window, "");
+        if page != 2 && snapshots.get_selecting() {
+            snapshots.invoke_check_all(false);
+            snapshots.set_selecting(false);
         }
-        window.set_page(page.clamp(0, 3));
-        window.set_snapshot_open(page == 2);
+        window.global::<ShellState>().set_page(page.clamp(0, 3));
+        snapshots.set_open(page == 2);
         window.global::<DataState>().set_open(false);
         window.global::<CollectionState>().set_open(false);
         match page {
-            2 => window.invoke_snapshot_opened(),
-            3 if window.get_stats_tab() == 1 => {
+            2 => snapshots.invoke_opened(),
+            3 if window.global::<StatsState>().get_tab() == 1 => {
                 // The application rules page shares this panel; switch it back.
                 window.global::<CollectionState>().set_page(1);
                 window.global::<CollectionState>().invoke_action(7);
@@ -112,7 +118,7 @@ pub fn install(
         let weak = window.as_weak();
         let state = state.clone();
         let storage = storage.clone();
-        window.on_range_origin_restore(move || {
+        range.on_origin_restore(move || {
             let Some(origin) = state.borrow_mut().origin.take() else {
                 return;
             };
@@ -127,7 +133,7 @@ pub fn install(
         let state = state.clone();
         let storage = storage.clone();
         let busy = busy.clone();
-        window.on_date_selected(move |date| {
+        range.on_date_selected(move |date| {
             if busy.load(Ordering::Acquire) {
                 return;
             }
@@ -142,10 +148,10 @@ pub fn install(
             if let Some(mut next) = parsed {
                 next.selected_identity = state.borrow().selected_identity.clone();
                 *state.borrow_mut() = next;
-                w.set_action_status("".into());
+                show_status(&w, "");
                 refresh(&w, &storage, &state);
             } else {
-                w.set_action_status(tr!("请输入有效日期（YYYY-MM-DD），日期不能晚于今天").into());
+                show_status(&w, tr!("请输入有效日期（YYYY-MM-DD），日期不能晚于今天"));
             }
         });
     }
@@ -154,7 +160,7 @@ pub fn install(
         let state = state.clone();
         let storage = storage.clone();
         let busy = busy.clone();
-        window.on_day_selected(move |offset| {
+        range.on_day_selected(move |offset| {
             if busy.load(Ordering::Acquire) {
                 return;
             }
@@ -178,7 +184,7 @@ pub fn install(
         let state = state.clone();
         let storage = storage.clone();
         let busy = busy.clone();
-        window.on_today_selected(move || {
+        range.on_today_selected(move || {
             if busy.load(Ordering::Acquire) {
                 return;
             }
@@ -195,7 +201,7 @@ pub fn install(
         let state = state.clone();
         let storage = storage.clone();
         let busy = busy.clone();
-        window.on_days_ago_selected(move |days| {
+        range.on_days_ago_selected(move |days| {
             if busy.load(Ordering::Acquire) {
                 return;
             }
@@ -214,7 +220,7 @@ pub fn install(
         let state = state.clone();
         let storage = storage.clone();
         let busy = busy.clone();
-        window.on_time_range_selected(move |start, end| {
+        range.on_time_range_selected(move |start, end| {
             if busy.load(Ordering::Acquire) {
                 return;
             }
@@ -238,10 +244,10 @@ pub fn install(
                     s.range_ended_utc_ms = end.min(now);
                     s.follow_now = s.calendar_day.is_some() && end > now;
                     drop(s);
-                    w.set_action_status("".into());
+                    show_status(&w, "");
                     refresh(&w, &storage, &state);
                 }
-                Err(message) => w.set_action_status(message.into()),
+                Err(message) => show_status(&w, message),
             }
         });
     }
@@ -287,7 +293,7 @@ pub(crate) fn refresh(
     state: &Rc<RefCell<UiState>>,
 ) {
     if let Err(error) = refresh_timeline(window, storage, state) {
-        window.set_action_status(tr!("刷新失败：{}", error).into());
+        show_status(window, tr!("刷新失败：{}", error));
     }
 }
 
@@ -297,6 +303,7 @@ pub(crate) fn refresh_timeline(
     storage: &Arc<Mutex<Storage>>,
     ui_state: &Rc<RefCell<UiState>>,
 ) -> Result<bool> {
+    let settings = window.global::<SettingsState>();
     let (range_started, range_ended) = {
         let mut state = ui_state.borrow_mut();
         if state.follow_now && state.calendar_day.is_some() {
@@ -331,8 +338,8 @@ pub(crate) fn refresh_timeline(
         )
     };
     app_icon::register_sources(icon_sources);
-    window.set_retention_used_mib(i32::try_from(used.div_ceil(1024 * 1024)).unwrap_or(i32::MAX));
-    window.set_retention_usage(
+    settings.set_retention_used_mib(i32::try_from(used.div_ceil(1024 * 1024)).unwrap_or(i32::MAX));
+    settings.set_retention_usage(
         match earliest.and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single()) {
             Some(first) => tr!(
                 "已用 {} · 最早可回看到 {}",
@@ -355,11 +362,12 @@ fn render_snapshot(
     snapshot: TimelineSnapshot,
     policy: RetentionPolicy,
 ) {
+    let settings = window.global::<SettingsState>();
     let range_ms = snapshot
         .range_ended_utc_ms
         .saturating_sub(snapshot.range_started_utc_ms)
         .max(1);
-    window.set_range_label(
+    window.global::<RangeState>().set_label(
         trn!(
             snapshot.applications.len(),
             "选中 {} · {} 个应用",
@@ -368,9 +376,9 @@ fn render_snapshot(
         )
         .into(),
     );
-    window.set_retention_value(retention_label(policy).into());
-    window.set_retention_mib(i32::try_from(policy.max_bytes / (1024 * 1024)).unwrap_or(i32::MAX));
-    window.set_retention_days(policy.days.unwrap_or(0) as i32);
+    settings.set_retention_value(retention_label(policy).into());
+    settings.set_retention_mib(i32::try_from(policy.max_bytes / (1024 * 1024)).unwrap_or(i32::MAX));
+    settings.set_retention_days(policy.days.unwrap_or(0) as i32);
     render(window, ui_state, &snapshot);
 }
 
@@ -479,30 +487,31 @@ fn range_title(state: &UiState, now: i64) -> String {
 }
 
 pub fn render(window: &AppWindow, state: &Rc<RefCell<UiState>>, snapshot: &TimelineSnapshot) {
+    let range = window.global::<RangeState>();
     let state = state.borrow();
     let anchor = state
         .calendar_day
         .unwrap_or(snapshot.range_ended_utc_ms.saturating_sub(1));
     let now = unix_time_ms();
     let now_date = Local::now().date_naive();
-    window.set_calendar_date(local_label(anchor, "%Y-%m-%d").into());
-    window.set_range_title(range_title(&state, now).into());
-    window.set_range_origin(
+    range.set_calendar_date(local_label(anchor, "%Y-%m-%d").into());
+    range.set_title(range_title(&state, now).into());
+    range.set_origin(
         state
             .origin
             .as_ref()
             .map_or_else(Default::default, |origin| origin.label.as_str().into()),
     );
-    window.set_today_ymd(ymd(now));
-    window.set_selected_ymd(state.calendar_day.map_or(0, ymd));
-    window.set_can_next_day(
+    range.set_today_ymd(ymd(now));
+    range.set_selected_ymd(state.calendar_day.map_or(0, ymd));
+    range.set_can_next_day(
         Local
             .timestamp_millis_opt(anchor)
             .single()
             .is_some_and(|d| d.date_naive() < now_date),
     );
     // Only the whole of today counts; part of it leaves "today" to choose.
-    window.set_is_today(
+    range.set_is_today(
         whole_day(&state)
             && Local
                 .timestamp_millis_opt(anchor)

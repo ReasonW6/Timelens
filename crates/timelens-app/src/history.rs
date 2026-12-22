@@ -20,8 +20,10 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use timelens_storage::{Storage, TimelineSnapshot};
 
 use crate::{
-    AppWindow, DayAnchor, HistoryItem, Participant, RangeOrigin, SegmentRow, ShareSlice, StackApp,
-    UiState, app_icon, format_duration, grouped_count, refresh_timeline,
+    AppWindow, DayAnchor, HistoryItem, Participant, RangeOrigin, SegmentRow, ShareSlice,
+    ShellState, StackApp, TimelineState, UiState, app_icon, format_duration, grouped_count,
+    refresh_timeline,
+    status_ui::show_status,
     timeline_view::{self, ActivityEntry, ParticipantRole, Unrecorded},
     unix_time_ms,
 };
@@ -841,12 +843,13 @@ fn select(
     state: &Rc<RefCell<HistoryState>>,
     key: &str,
 ) {
+    let timeline = window.global::<TimelineState>();
     let mut s = state.borrow_mut();
     let Some(entry) = find(&s, key) else {
         return;
     };
     s.selected = Some(key.to_owned());
-    window.set_history_selected(key.into());
+    timeline.set_selected(key.into());
     let (start, end) = (entry.entry.started_utc_ms, entry.entry.ended_utc_ms);
     let identity = entry.entry.identity.as_deref().unwrap_or_default();
     let date = Local
@@ -854,18 +857,18 @@ fn select(
         .single()
         .map(|d| d.format(tr!("%-m月%-d日")).to_string())
         .unwrap_or_default();
-    window.set_detail_name(app_icon::display_name(identity, &entry.entry.name).into());
-    window.set_detail_icon(app_icon::for_identity(identity));
-    window.set_detail_tint(app_icon::tint(identity));
-    window.set_detail_when(format!("{date} · {}–{}", clock(start), clock(end)).into());
-    window.set_detail_duration(format_duration(entry.entry.duration_ms).into());
-    window.set_detail_loading(true);
-    window.set_detail_main(Participant::default());
-    window.set_detail_interleaved(ModelRc::default());
-    window.set_detail_same_screen(ModelRc::default());
-    window.set_detail_keyboard("—".into());
-    window.set_detail_mouse("—".into());
-    window.set_detail_open(true);
+    timeline.set_detail_name(app_icon::display_name(identity, &entry.entry.name).into());
+    timeline.set_detail_icon(app_icon::for_identity(identity));
+    timeline.set_detail_tint(app_icon::tint(identity));
+    timeline.set_detail_when(format!("{date} · {}–{}", clock(start), clock(end)).into());
+    timeline.set_detail_duration(format_duration(entry.entry.duration_ms).into());
+    timeline.set_detail_loading(true);
+    timeline.set_detail_main(Participant::default());
+    timeline.set_detail_interleaved(ModelRc::default());
+    timeline.set_detail_same_screen(ModelRc::default());
+    timeline.set_detail_keyboard("—".into());
+    timeline.set_detail_mouse("—".into());
+    timeline.set_detail_open(true);
     let (sender, receiver) = mpsc::channel();
     s.detail_job = Some((key.to_owned(), receiver));
     let storage = Arc::clone(storage);
@@ -876,7 +879,9 @@ fn select(
             .map_err(|_| anyhow::anyhow!("storage lock poisoned"))
             .and_then(|storage| Ok(storage.timeline().between(start, end.max(start + 1))?));
         if sender.send(result).is_ok() {
-            let _ = weak.upgrade_in_event_loop(|window| window.invoke_history_detail_ready());
+            let _ = weak.upgrade_in_event_loop(|window| {
+                window.global::<TimelineState>().invoke_detail_ready();
+            });
         }
     });
 }
@@ -910,6 +915,7 @@ fn offset_change(start: i64, end: i64) -> Option<(i64, i32)> {
 }
 
 fn show_detail(window: &AppWindow, entry: &DayEntry, span: &TimelineSnapshot) {
+    let timeline = window.global::<TimelineState>();
     let (start, end) = (entry.entry.started_utc_ms, entry.entry.ended_utc_ms);
     let length = end.saturating_sub(start).max(1) as f64;
     let start_minute = Local.timestamp_millis_opt(start).single().map_or(0.0, |t| {
@@ -1003,12 +1009,12 @@ fn show_detail(window: &AppWindow, entry: &DayEntry, span: &TimelineSnapshot) {
     if unfocused >= 60_000 {
         note.push_str(&tr!("，其中 {} 没有聚焦记录", format_duration(unfocused)));
     }
-    window.set_detail_note(note.into());
-    window.set_detail_main(main);
-    window.set_detail_interleaved(ModelRc::new(VecModel::from(interleaved)));
-    window.set_detail_same_screen(ModelRc::new(VecModel::from(same_screen)));
-    window.set_detail_keyboard(grouped_count(span.keyboard_count).into());
-    window.set_detail_mouse(
+    timeline.set_detail_note(note.into());
+    timeline.set_detail_main(main);
+    timeline.set_detail_interleaved(ModelRc::new(VecModel::from(interleaved)));
+    timeline.set_detail_same_screen(ModelRc::new(VecModel::from(same_screen)));
+    timeline.set_detail_keyboard(grouped_count(span.keyboard_count).into());
+    timeline.set_detail_mouse(
         grouped_count(
             span.left_click_count
                 .saturating_add(span.middle_click_count)
@@ -1016,7 +1022,7 @@ fn show_detail(window: &AppWindow, entry: &DayEntry, span: &TimelineSnapshot) {
         )
         .into(),
     );
-    window.set_detail_loading(false);
+    timeline.set_detail_loading(false);
 }
 
 /// Steps along an activity's bar for finding the segment under the pointer.
@@ -1070,7 +1076,7 @@ fn focus_range(
         state.selected_identity = entry.entry.identity.clone();
     }
     if let Err(error) = refresh_timeline(window, storage, ui_state) {
-        window.set_action_status(tr!("刷新失败：{}", error).into());
+        show_status(window, tr!("刷新失败：{}", error));
     }
 }
 
@@ -1080,11 +1086,12 @@ pub fn install(
     ui_state: Rc<RefCell<UiState>>,
     state: Rc<RefCell<HistoryState>>,
 ) {
+    let timeline = window.global::<TimelineState>();
     {
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_viewport_changed(move || {
+        timeline.on_viewport_changed(move || {
             if let Some(window) = weak.upgrade() {
                 paging::viewport(&window, &storage, &state);
             }
@@ -1094,11 +1101,11 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_data_ready(move || {
+        timeline.on_data_ready(move || {
             if let Some(window) = weak.upgrade()
                 && let Err(error) = paging::refresh(&window, &storage, &state)
             {
-                window.set_action_status(tr!("读取历史失败：{}", error).into());
+                show_status(&window, tr!("读取历史失败：{}", error));
             }
         });
     }
@@ -1106,7 +1113,7 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_load_more(move || {
+        timeline.on_load_more(move || {
             if let Some(window) = weak.upgrade() {
                 paging::more(&window, &storage, &state);
             }
@@ -1116,7 +1123,7 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_search(move |query| {
+        timeline.on_search(move |query| {
             if let Some(window) = weak.upgrade() {
                 paging::search(&window, &storage, &state, &query);
             }
@@ -1126,7 +1133,7 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_select(move |key| {
+        timeline.on_select(move |key| {
             if let Some(window) = weak.upgrade() {
                 select(&window, &storage, &state, &key);
             }
@@ -1135,7 +1142,7 @@ pub fn install(
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
-        window.on_history_detail_ready(move || {
+        timeline.on_detail_ready(move || {
             let Some(window) = weak.upgrade() else {
                 return;
             };
@@ -1160,8 +1167,9 @@ pub fn install(
             match result {
                 Ok(span) => show_detail(&window, &entry, &span),
                 Err(error) => {
-                    window.set_detail_loading(false);
-                    window.set_detail_note(tr!("读取各应用的时间失败：{}", error).into());
+                    let timeline = window.global::<TimelineState>();
+                    timeline.set_detail_loading(false);
+                    timeline.set_detail_note(tr!("读取各应用的时间失败：{}", error).into());
                 }
             }
         });
@@ -1170,17 +1178,18 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_step(move |delta| {
+        timeline.on_step(move |delta| {
             let Some(window) = weak.upgrade() else {
                 return;
             };
+            let timeline = window.global::<TimelineState>();
             let Some((key, top, height)) = paging::step(&state.borrow(), delta) else {
                 return;
             };
             select(&window, &storage, &state, &key);
             // Keep the row in view, below the pinned day header.
-            let scroll = -window.get_history_scroll();
-            let visible = window.get_history_visible_height();
+            let scroll = -timeline.get_scroll();
+            let visible = timeline.get_visible_height();
             let next = if top - DAY_HEIGHT < scroll {
                 top - DAY_HEIGHT
             } else if top + height > scroll + visible {
@@ -1189,20 +1198,21 @@ pub fn install(
                 scroll
             };
             if next != scroll {
-                window.set_history_scroll(-next.max(0.0));
+                timeline.set_scroll(-next.max(0.0));
             }
         });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
-        window.on_history_close(move || {
+        timeline.on_close(move || {
             let mut s = state.borrow_mut();
             s.selected = None;
             s.detail_job = None;
             if let Some(window) = weak.upgrade() {
-                window.set_detail_open(false);
-                window.set_history_selected(SharedString::new());
+                let timeline = window.global::<TimelineState>();
+                timeline.set_detail_open(false);
+                timeline.set_selected(SharedString::new());
             }
         });
     }
@@ -1210,22 +1220,22 @@ pub fn install(
         let weak = window.as_weak();
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
-        window.on_history_jump(move |date| {
+        timeline.on_jump(move |date| {
             let Some(window) = weak.upgrade() else {
                 return;
             };
             let Ok(date) = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d") else {
-                window.set_action_status(tr!("请输入有效日期，格式为 YYYY-MM-DD").into());
+                show_status(&window, tr!("请输入有效日期，格式为 YYYY-MM-DD"));
                 return;
             };
             let offset = (Local::now().date_naive() - date).num_days();
             if offset < 0 {
-                window.set_action_status(tr!("日期不能晚于今天").into());
+                show_status(&window, tr!("日期不能晚于今天"));
                 return;
             }
             let s = state.borrow();
             if offset as i32 > s.horizon {
-                window.set_action_status(tr!("这一天早于最早的记录").into());
+                show_status(&window, tr!("这一天早于最早的记录"));
                 return;
             }
             drop(s);
@@ -1238,7 +1248,7 @@ pub fn install(
         let storage = Arc::clone(&storage);
         let state = Rc::clone(&state);
         let ui_state = Rc::clone(&ui_state);
-        window.on_detail_action(move |key, action| {
+        timeline.on_act(move |key, action| {
             let Some(window) = weak.upgrade() else {
                 return;
             };
@@ -1266,7 +1276,7 @@ pub fn install(
             }
             focus_range(&window, &storage, &ui_state, &entry);
             if action == 0 {
-                window.invoke_navigate(2);
+                window.global::<ShellState>().invoke_navigate(2);
             }
         });
     }

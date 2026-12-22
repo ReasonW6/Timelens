@@ -21,8 +21,10 @@ use timelens_storage::{SnapshotDisplay, SnapshotPolicy, SnapshotSlot, Storage};
 use crate::i18n::{tr, trn};
 use crate::state::{ActionStatus, SnapshotUiState, UiState};
 use crate::{
-    AppWindow, SnapshotRow, clock_label, format_bytes, grouped_count, moment_label, snapshot,
-    snapshot_grid, snapshot_policy_label, snapshot_reason_label, snapshot_time_label, span_label,
+    AppWindow, SnapshotRow, SnapshotState, StatsState, clock_label, format_bytes, grouped_count,
+    moment_label, snapshot, snapshot_grid, snapshot_policy_label, snapshot_reason_label,
+    snapshot_time_label, span_label,
+    status_ui::show_status,
     storage_lock::{lock_storage, lock_storage_now, try_lock_storage},
     timeline_ui, tray, ui_model, unix_time_ms, window_chrome,
 };
@@ -61,16 +63,17 @@ fn install_opened(
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     let weak = window.as_weak();
     let storage = Arc::clone(storage);
     let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
-    window.on_snapshot_opened(move || {
+    snapshots.on_opened(move || {
         if let Some(window) = weak.upgrade()
             && let Err(error) =
                 refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state)
         {
-            window.set_action_status(tr!("快照列表刷新失败：{}", error).into());
+            show_status(&window, tr!("快照列表刷新失败：{}", error));
         }
     });
 }
@@ -81,10 +84,11 @@ fn install_preview(
     storage: &Arc<Mutex<Storage>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     let storage = Arc::clone(storage);
     let snapshot_state = Rc::clone(snapshot_state);
     let weak_preview = window.as_weak();
-    window.on_snapshot_row_selected(move |index| {
+    snapshots.on_row_selected(move |index| {
         let weak = weak_preview.clone();
         if index < 0 {
             return;
@@ -97,10 +101,11 @@ fn install_preview(
         let Some(window) = weak.upgrade() else {
             return;
         };
-        window.set_snapshot_selected_index(index);
+        let snapshots = window.global::<SnapshotState>();
+        snapshots.set_selected_index(index);
         snapshot_grid::show_neighbours(&window, &snapshot_state.borrow(), index);
-        window.set_snapshot_deletable(slot.success);
-        window.set_snapshot_selected_time(
+        snapshots.set_deletable(slot.success);
+        snapshots.set_selected_time(
             snapshot_time_label(slot.captured_at_utc_ms.unwrap_or(slot.slot_started_utc_ms)).into(),
         );
         let sequence = PREVIEW_SEQUENCE.fetch_add(1, Ordering::AcqRel) + 1;
@@ -109,8 +114,8 @@ fn install_preview(
                 .missing_reason
                 .map_or(tr!("原因未知"), snapshot_reason_label);
             let span = snapshot_state.borrow().spans.get(index as usize).copied();
-            window.set_snapshot_preview(Image::default());
-            window.set_snapshot_detail(
+            snapshots.set_preview(Image::default());
+            snapshots.set_detail(
                 match span {
                     Some((first, last, count)) if count > 1 => tr!(
                         "{} 期间的 {} 个时段没有拍摄：{}",
@@ -124,7 +129,7 @@ fn install_preview(
             );
             return;
         }
-        window.set_snapshot_detail(tr!("正在打开…").into());
+        snapshots.set_detail(tr!("正在打开…").into());
         // The image is read and decoded off the UI thread; a later
         // selection makes this one moot.
         let storage = Arc::clone(&storage);
@@ -145,14 +150,15 @@ fn install_preview(
                 if PREVIEW_SEQUENCE.load(Ordering::Acquire) != sequence {
                     return;
                 }
+                let snapshots = window.global::<SnapshotState>();
                 match pixels {
                     Ok(pixels) => {
-                        window.set_snapshot_preview(Image::from_rgba8(pixels));
-                        window.set_snapshot_detail(detail.into());
+                        snapshots.set_preview(Image::from_rgba8(pixels));
+                        snapshots.set_detail(detail.into());
                     }
                     Err(error) => {
-                        window.set_snapshot_preview(Image::default());
-                        window.set_snapshot_detail(tr!("预览失败：{}", error).into());
+                        snapshots.set_preview(Image::default());
+                        snapshots.set_detail(tr!("预览失败：{}", error).into());
                     }
                 }
             });
@@ -183,6 +189,7 @@ fn install_delete_selected(
     busy: &Arc<AtomicBool>,
     sender: &mpsc::Sender<ActionStatus>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     DELETE_SELECTED.with(|context| {
         *context.borrow_mut() = Some(DeleteContext {
             storage: Arc::clone(storage),
@@ -196,7 +203,7 @@ fn install_delete_selected(
     let snapshot_state = Rc::clone(snapshot_state);
     let busy = Arc::clone(busy);
     let sender = sender.clone();
-    window.on_snapshot_delete_selected(move || {
+    snapshots.on_delete_selected(move || {
         let Some(slot_id) = snapshot_state.borrow().selected_slot_id else {
             return;
         };
@@ -267,20 +274,23 @@ fn finish_delete_selected(
             if still_selected && next.is_none() {
                 clear_snapshot_preview(window);
             }
-            window.set_action_status(match postponed {
-                Some(error) => tr!("已删除所选快照；旧加密数据稍后清理：{}", error).into(),
-                None => tr!("已删除所选快照").into(),
-            });
+            show_status(
+                window,
+                match postponed {
+                    Some(error) => tr!("已删除所选快照；旧加密数据稍后清理：{}", error),
+                    None => tr!("已删除所选快照").to_owned(),
+                },
+            );
             if let Err(error) = refresh_snapshot_panel(window, storage, ui_state, snapshot_state) {
-                window.set_action_status(tr!("列表刷新失败：{}", error).into());
+                show_status(window, tr!("列表刷新失败：{}", error));
             }
-            let index = window.get_snapshot_selected_index();
+            let index = window.global::<SnapshotState>().get_selected_index();
             if still_selected && index >= 0 {
-                window.invoke_snapshot_row_selected(index);
+                window.global::<SnapshotState>().invoke_row_selected(index);
             }
         }
-        Ok((false, _)) => window.set_action_status(tr!("所选记录没有可删除的图片").into()),
-        Err(error) => window.set_action_status(tr!("快照删除失败：{}", error).into()),
+        Ok((false, _)) => show_status(window, tr!("所选记录没有可删除的图片")),
+        Err(error) => show_status(window, tr!("快照删除失败：{}", error)),
     }
 }
 
@@ -290,15 +300,18 @@ fn install_grid(
     storage: &Arc<Mutex<Storage>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     {
         // The viewer's previous and next: the nearest snapshot with an image.
         let weak = window.as_weak();
         let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_step(move |from, step| {
+        snapshots.on_step(move |from, step| {
             let next = snapshot_grid::neighbour(&snapshot_state.borrow(), from, step);
             match (next, weak.upgrade()) {
                 (Some(index), Some(window)) => {
-                    window.invoke_snapshot_row_selected(index as i32);
+                    window
+                        .global::<SnapshotState>()
+                        .invoke_row_selected(index as i32);
                     true
                 }
                 _ => false,
@@ -309,7 +322,7 @@ fn install_grid(
         let weak = window.as_weak();
         let storage = Arc::clone(storage);
         let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_visible(move |first, last| {
+        snapshots.on_visible(move |first, last| {
             let mut state = snapshot_state.borrow_mut();
             state.visible = Some((first.max(0) as usize, last.max(0) as usize));
             if let Some(window) = weak.upgrade() {
@@ -320,7 +333,7 @@ fn install_grid(
     {
         let weak = window.as_weak();
         let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_check(move |index, span| {
+        snapshots.on_check(move |index, span| {
             let mut state = snapshot_state.borrow_mut();
             if index >= 0 {
                 snapshot_grid::tick(&mut state, index as usize, span);
@@ -333,7 +346,7 @@ fn install_grid(
     {
         let weak = window.as_weak();
         let snapshot_state = Rc::clone(snapshot_state);
-        window.on_snapshot_check_all(move |all| {
+        snapshots.on_check_all(move |all| {
             let mut state = snapshot_state.borrow_mut();
             snapshot_grid::tick_all(&mut state, all);
             if let Some(window) = weak.upgrade() {
@@ -351,15 +364,17 @@ fn install_delete_checked(
     busy: &Arc<AtomicBool>,
     sender: &mpsc::Sender<ActionStatus>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     let weak = window.as_weak();
     let storage = Arc::clone(storage);
     let snapshot_state = Rc::clone(snapshot_state);
     let busy = Arc::clone(busy);
     let sender = sender.clone();
-    window.on_snapshot_delete_checked(move || {
+    snapshots.on_delete_checked(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
+        let snapshots = window.global::<SnapshotState>();
         let mut state = snapshot_state.borrow_mut();
         let ids = state.checked.iter().copied().collect::<Vec<_>>();
         if ids.is_empty() || busy.swap(true, Ordering::AcqRel) {
@@ -370,14 +385,14 @@ fn install_delete_checked(
             .is_some_and(|id| state.checked.contains(&id))
         {
             state.selected_slot_id = None;
-            window.set_snapshot_selected_index(-1);
-            window.set_snapshot_deletable(false);
+            snapshots.set_selected_index(-1);
+            snapshots.set_deletable(false);
             clear_snapshot_preview(&window);
-            window.set_snapshot_detail(tr!("从左侧选择一张快照预览").into());
+            snapshots.set_detail(tr!("从左侧选择一张快照预览").into());
         }
         snapshot_grid::tick_all(&mut state, false);
         snapshot_grid::show_ticks(&window, &state);
-        window.set_snapshot_selecting(false);
+        snapshots.set_selecting(false);
         let storage = Arc::clone(&storage);
         let busy = Arc::clone(&busy);
         let sender = sender.clone();
@@ -418,13 +433,14 @@ fn install_capture(
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
     busy: &Arc<AtomicBool>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     let weak = window.as_weak();
     let capture_storage = Arc::clone(storage);
     let data_directory = data_directory.to_path_buf();
     let busy = Arc::clone(busy);
     let restore = Rc::new(Cell::new(false));
     let restore_after = Rc::clone(&restore);
-    window.on_snapshot_capture_now(move || {
+    snapshots.on_capture_now(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
@@ -453,7 +469,9 @@ fn install_capture(
                         Err(error) => (tr!("拍摄失败：{}", error), 0),
                     };
                     let _ = weak.upgrade_in_event_loop(move |window| {
-                        window.invoke_snapshot_captured(message.into(), slot.to_string().into());
+                        window
+                            .global::<SnapshotState>()
+                            .invoke_captured(message.into(), slot.to_string().into());
                     });
                 });
             },
@@ -463,7 +481,7 @@ fn install_capture(
     let storage = Arc::clone(storage);
     let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
-    window.on_snapshot_captured(move |message, slot| {
+    snapshots.on_captured(move |message, slot| {
         let Some(window) = weak.upgrade() else {
             return;
         };
@@ -477,7 +495,7 @@ fn install_capture(
                 slot.as_str() != "0",
             );
         }
-        window.set_action_status(message);
+        show_status(&window, message);
         let Ok(slot) = slot.parse::<i64>() else {
             return;
         };
@@ -496,7 +514,7 @@ fn install_capture(
             snapshot_state.borrow_mut().pending_select = Some(slot);
         }
         if let Err(error) = refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state) {
-            window.set_action_status(tr!("快照列表刷新失败：{}", error).into());
+            show_status(&window, tr!("快照列表刷新失败：{}", error));
         }
     });
 }
@@ -508,11 +526,12 @@ fn install_exclusion(
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     let weak = window.as_weak();
     let storage = Arc::clone(storage);
     let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
-    window.on_snapshot_toggle_exclusion(move || {
+    snapshots.on_toggle_exclusion(move || {
         let identity = ui_state.borrow().selected_identity.clone();
         let result = (|| -> Result<String> {
             let identity = identity.context(tr!("请先在主界面选择一个应用"))?;
@@ -532,17 +551,17 @@ fn install_exclusion(
             })
         })();
         if let Some(window) = weak.upgrade() {
-            window.set_action_status(
+            show_status(
+                &window,
                 result
                     .as_ref()
-                    .map_or_else(|error| tr!("排除设置失败：{}", error), Clone::clone)
-                    .into(),
+                    .map_or_else(|error| tr!("排除设置失败：{}", error), Clone::clone),
             );
             if result.is_ok()
                 && let Err(error) =
                     refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state)
             {
-                window.set_action_status(tr!("快照设置刷新失败：{}", error).into());
+                show_status(&window, tr!("快照设置刷新失败：{}", error));
             }
         }
     });
@@ -556,6 +575,7 @@ fn install_policy(
     busy: &Arc<AtomicBool>,
     sender: &mpsc::Sender<ActionStatus>,
 ) {
+    let snapshots = window.global::<SnapshotState>();
     let change = |update: fn(&mut SnapshotPolicy, i32)| {
         let storage = Arc::clone(storage);
         let busy = Arc::clone(busy);
@@ -563,15 +583,15 @@ fn install_policy(
         move |value: i32| update_snapshot_policy(&storage, &busy, &sender, update, value)
     };
     let toggle_enabled = change(|policy, _| policy.enabled = !policy.enabled);
-    window.on_snapshot_toggle_enabled(move || toggle_enabled(0));
-    window.on_snapshot_interval_selected(change(|policy, minutes| {
+    snapshots.on_toggle_enabled(move || toggle_enabled(0));
+    snapshots.on_interval_selected(change(|policy, minutes| {
         policy.interval_minutes = minutes as u32;
     }));
     let toggle_target = change(|policy, _| {
         policy.capture_all_displays = !policy.capture_all_displays;
     });
-    window.on_snapshot_toggle_target(move || toggle_target(0));
-    window.on_snapshot_retention_selected(change(|policy, days| {
+    snapshots.on_toggle_target(move || toggle_target(0));
+    snapshots.on_retention_selected(change(|policy, days| {
         policy.retention_days = (days > 0).then_some(days as u32);
     }));
 }
@@ -624,6 +644,7 @@ pub(crate) fn refresh_snapshot_panel(
     ui_state: &Rc<RefCell<UiState>>,
     snapshot_state: &Rc<RefCell<SnapshotUiState>>,
 ) -> Result<bool> {
+    let snapshots = window.global::<SnapshotState>();
     let (range_started, range_ended, selected_identity) = {
         let state = ui_state.borrow();
         (
@@ -695,7 +716,7 @@ pub(crate) fn refresh_snapshot_panel(
         {
             state.checked.clear();
             state.anchor = None;
-            window.set_snapshot_selecting(false);
+            snapshots.set_selecting(false);
         }
         state.range = Some((range_started, range_ended));
     }
@@ -704,7 +725,7 @@ pub(crate) fn refresh_snapshot_panel(
         .checked
         .retain(|id| slots.iter().any(|slot| slot.id == *id && slot.success));
     // Thumbnails already decoded stay; the grid asks for the rest it shows.
-    let thumbs = window
+    let thumbs = snapshots
         .get_snapshots()
         .iter()
         .filter(|row| row.thumb.size().width > 0)
@@ -794,7 +815,7 @@ pub(crate) fn refresh_snapshot_panel(
             state.selected_slot_id = None;
         }
     }
-    window.set_snapshot_summary(
+    snapshots.set_summary(
         if saved == 0 && unsaved == 0 {
             tr!("这段时间没有快照").to_owned()
         } else {
@@ -813,30 +834,30 @@ pub(crate) fn refresh_snapshot_panel(
         }
         .into(),
     );
-    window.set_snapshot_truncated(truncated);
-    window.set_snapshots(ui_model::sync(window.get_snapshots(), rows, |a, b| {
+    snapshots.set_truncated(truncated);
+    snapshots.set_snapshots(ui_model::sync(snapshots.get_snapshots(), rows, |a, b| {
         a.identity == b.identity
     }));
     if snapshot_state.borrow().slots.is_empty() {
-        window.set_snapshot_selecting(false);
+        snapshots.set_selecting(false);
     }
-    window.set_snapshot_checked_count(snapshot_state.borrow().checked.len() as i32);
+    snapshots.set_checked_count(snapshot_state.borrow().checked.len() as i32);
     snapshot_grid::load_thumbnails(window, storage, &snapshot_state.borrow());
-    window.set_snapshot_selected_index(selected_index);
+    snapshots.set_selected_index(selected_index);
     snapshot_grid::show_neighbours(window, &snapshot_state.borrow(), selected_index);
     if selected_index < 0 {
         clear_snapshot_preview(window);
-        window.set_snapshot_detail(tr!("从左侧选择一张快照预览").into());
+        snapshots.set_detail(tr!("从左侧选择一张快照预览").into());
     } else if newly_selected {
-        window.invoke_snapshot_row_selected(selected_index);
+        snapshots.invoke_row_selected(selected_index);
     }
-    window.set_snapshot_policy_label(snapshot_policy_label(policy).into());
-    window.set_snapshot_enabled(policy.enabled);
-    window.set_snapshot_interval_minutes(policy.interval_minutes as i32);
-    window.set_snapshot_retention_days(policy.retention_days.unwrap_or(0) as i32);
-    window.set_snapshot_capacity(format_bytes(policy.max_bytes).into());
-    window.set_snapshot_all_displays(policy.capture_all_displays);
-    window.set_snapshot_deletable(
+    snapshots.set_policy_label(snapshot_policy_label(policy).into());
+    snapshots.set_enabled(policy.enabled);
+    snapshots.set_interval_minutes(policy.interval_minutes as i32);
+    snapshots.set_retention_days(policy.retention_days.unwrap_or(0) as i32);
+    snapshots.set_capacity(format_bytes(policy.max_bytes).into());
+    snapshots.set_all_displays(policy.capture_all_displays);
+    snapshots.set_deletable(
         selected_index >= 0
             && snapshot_state
                 .borrow()
@@ -846,12 +867,18 @@ pub(crate) fn refresh_snapshot_panel(
     );
     let exclusion_label = match selected_identity {
         Some(identity) if exclusions.iter().any(|candidate| candidate == &identity) => {
-            tr!("{} · 当前已排除", window.get_selected_name())
+            tr!(
+                "{} · 当前已排除",
+                window.global::<StatsState>().get_selected_name()
+            )
         }
-        Some(_) => tr!("{} · 当前允许", window.get_selected_name()),
+        Some(_) => tr!(
+            "{} · 当前允许",
+            window.global::<StatsState>().get_selected_name()
+        ),
         None => tr!("先在主界面选择应用").to_owned(),
     };
-    window.set_snapshot_exclusion_label(exclusion_label.into());
+    snapshots.set_exclusion_label(exclusion_label.into());
     Ok(true)
 }
 
@@ -866,7 +893,9 @@ static PREVIEW_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// no longer listed image cannot come back when it finishes.
 pub(crate) fn clear_snapshot_preview(window: &AppWindow) {
     PREVIEW_SEQUENCE.fetch_add(1, Ordering::AcqRel);
-    window.set_snapshot_preview(Image::default());
+    window
+        .global::<SnapshotState>()
+        .set_preview(Image::default());
 }
 
 /// What a capture did, in words.

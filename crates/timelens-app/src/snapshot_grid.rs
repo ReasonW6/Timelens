@@ -13,7 +13,7 @@ use anyhow::anyhow;
 use slint::{ComponentHandle, Image, Model};
 use timelens_storage::Storage;
 
-use crate::{AppWindow, SnapshotUiState, snapshot};
+use crate::{AppWindow, SnapshotState, SnapshotUiState, snapshot};
 
 /// Bumped whenever the view moves, so decoding for snapshots no longer in view stops.
 static THUMBNAIL_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -31,7 +31,7 @@ pub(crate) fn load_thumbnails(
     let (first, last) = state.visible.unwrap_or(FIRST_SCREEN);
     let screen = last.saturating_sub(first) + 1;
     let kept = first.saturating_sub(screen)..=last.saturating_add(screen);
-    let rows = window.get_snapshots();
+    let rows = window.global::<SnapshotState>().get_snapshots();
     let mut wanted = Vec::new();
     for (index, slot) in state.slots.iter().enumerate() {
         let Some(mut row) = rows.row_data(index) else {
@@ -69,7 +69,7 @@ pub(crate) fn load_thumbnails(
                 Ok(Some(pixels)) => {
                     let identity = slot_id.to_string();
                     let _ = window.upgrade_in_event_loop(move |window| {
-                        let rows = window.get_snapshots();
+                        let rows = window.global::<SnapshotState>().get_snapshots();
                         if let Some((index, mut row)) = rows
                             .iter()
                             .enumerate()
@@ -146,9 +146,10 @@ pub(crate) fn neighbour(state: &SnapshotUiState, from: i32, step: i32) -> Option
 
 /// Whether the viewer can step to an image on either side of `index`.
 pub(crate) fn show_neighbours(window: &AppWindow, state: &SnapshotUiState, index: i32) {
-    window.set_snapshot_can_previous(index >= 0 && neighbour(state, index, -1).is_some());
-    window.set_snapshot_can_next(index >= 0 && neighbour(state, index, 1).is_some());
-    window.set_snapshot_position(position(state, index).into());
+    let snapshots = window.global::<SnapshotState>();
+    snapshots.set_can_previous(index >= 0 && neighbour(state, index, -1).is_some());
+    snapshots.set_can_next(index >= 0 && neighbour(state, index, 1).is_some());
+    snapshots.set_position(position(state, index).into());
 }
 
 /// Where the snapshot at `index` falls among those with images, as the viewer
@@ -171,7 +172,8 @@ fn position(state: &SnapshotUiState, index: i32) -> String {
 
 /// Shows the ticks on the grid.
 pub(crate) fn show_ticks(window: &AppWindow, state: &SnapshotUiState) {
-    let rows = window.get_snapshots();
+    let snapshots = window.global::<SnapshotState>();
+    let rows = snapshots.get_snapshots();
     for (index, slot) in state.slots.iter().enumerate() {
         let Some(mut row) = rows.row_data(index) else {
             break;
@@ -182,7 +184,7 @@ pub(crate) fn show_ticks(window: &AppWindow, state: &SnapshotUiState) {
             rows.set_row_data(index, row);
         }
     }
-    window.set_snapshot_checked_count(state.checked.len() as i32);
+    snapshots.set_checked_count(state.checked.len() as i32);
 }
 
 #[cfg(test)]

@@ -21,9 +21,10 @@ use timelens_storage::{ExportFormat, Storage, TimelineApplication, TimelineSnaps
 use crate::i18n::{tr, trn};
 use crate::state::{ActionStatus, AppsScope, AppsState, Coverage, UiState};
 use crate::{
-    AppRow, AppWindow, SegmentRow, WindowRow, app_icon, data_ui, format_duration, gap_reason_label,
-    grouped_count, history, live_input, moment_label, ratio, short_apps, snapshot, span_label,
-    storage_lock::lock_storage, timeline_ui, timeline_view, ui_model, unix_time_ms,
+    AppRow, AppWindow, SegmentRow, SettingsState, ShellState, StatsState, WindowRow, app_icon,
+    data_ui, format_duration, gap_reason_label, grouped_count, history, live_input, moment_label,
+    ratio, short_apps, snapshot, span_label, status_ui::show_status, storage_lock::lock_storage,
+    timeline_ui, timeline_view, ui_model, unix_time_ms,
 };
 
 /// The application list's own callbacks: choosing an application, by row or
@@ -34,11 +35,13 @@ pub(crate) fn install(
     action_busy: Arc<AtomicBool>,
     control_directory: PathBuf,
 ) {
+    let stats = window.global::<StatsState>();
+    let settings = window.global::<SettingsState>();
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
         let action_busy = Arc::clone(&action_busy);
-        window.on_app_selected(move |index| {
+        stats.on_app_selected(move |index| {
             if action_busy.load(Ordering::Acquire) || index < 0 {
                 return;
             }
@@ -54,7 +57,7 @@ pub(crate) fn install(
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
-        window.on_short_apps_changed(move |on, seconds| {
+        settings.on_short_apps_changed(move |on, seconds| {
             let seconds = short_apps::seconds(&seconds).unwrap_or(short_apps::current().seconds);
             short_apps::set(&control_directory, short_apps::Rule { on, seconds });
             let shown = ui_state.borrow().apps.shown.clone();
@@ -64,7 +67,7 @@ pub(crate) fn install(
         });
     }
     let weak = window.as_weak();
-    window.on_app_identity_selected(move |identity| {
+    stats.on_app_identity_selected(move |identity| {
         let mut state = ui_state.borrow_mut();
         if action_busy.load(Ordering::Acquire)
             || !state
@@ -103,7 +106,7 @@ const SETTLED_REFRESH: Duration = Duration::from_secs(30);
 
 /// The scope the statistics page asks for.
 pub(crate) fn apps_scope(window: &AppWindow, state: &UiState) -> AppsScope {
-    if window.get_stats_all() {
+    if window.global::<StatsState>().get_all() {
         AppsScope::All
     } else if state.follow_now && state.calendar_day.is_none() {
         AppsScope::Recent(
@@ -127,8 +130,8 @@ pub(crate) fn request_apps(
 ) {
     let visible = window.window().is_visible()
         && !window.window().is_minimized()
-        && window.get_page() == 3
-        && window.get_stats_tab() == 0;
+        && window.global::<ShellState>().get_page() == 3
+        && window.global::<StatsState>().get_tab() == 0;
     let mut state = ui_state.borrow_mut();
     let scope = apps_scope(window, &state);
     let live = state.follow_now;
@@ -231,6 +234,7 @@ fn render_apps(
     snapshot: &TimelineSnapshot,
     all: bool,
 ) {
+    let stats = window.global::<StatsState>();
     // All history starts with the first record, not at the query's lower bound.
     let range_start = if all {
         snapshot
@@ -313,9 +317,9 @@ fn render_apps(
         })
         .collect::<Vec<_>>();
     live_input::set_overview(window, snapshot, all || follows_now);
-    window.set_focus_total(format_duration(timeline_view::total_focus_ms(snapshot)).into());
-    window.set_apps_range(timeline_ui::apps_range_label(snapshot, range_start, all).into());
-    window.set_apps_hidden(if hidden > 0 {
+    stats.set_focus_total(format_duration(timeline_view::total_focus_ms(snapshot)).into());
+    stats.set_range(timeline_ui::apps_range_label(snapshot, range_start, all).into());
+    stats.set_hidden_note(if hidden > 0 {
         trn!(
             hidden,
             "另有 {} 个打开不到 {} 秒的应用未显示",
@@ -326,11 +330,11 @@ fn render_apps(
     } else {
         Default::default()
     });
-    window.set_apps(ui_model::sync(window.get_apps(), app_rows, |a, b| {
+    stats.set_apps(ui_model::sync(stats.get_apps(), app_rows, |a, b| {
         a.identity == b.identity
     }));
     timeline_ui::filter_apps(window);
-    window.set_selected_index(selected_index);
+    stats.set_selected_index(selected_index);
 
     let selected = (selected_index >= 0).then(|| applications[selected_index as usize]);
     render_application(window, selected, snapshot, range_start);
@@ -398,38 +402,39 @@ fn render_application(
     snapshot: &TimelineSnapshot,
     range_start: i64,
 ) {
+    let stats = window.global::<StatsState>();
     let Some(application) = application else {
-        window.set_selected_name(tr!("尚无应用数据").into());
-        window.set_opened_value(tr!("0 秒").into());
-        window.set_displayed_value(tr!("0 秒").into());
-        window.set_focused_value(tr!("0 秒").into());
-        window.set_background_value(tr!("0 秒").into());
-        window.set_input_value(tr!("键盘 0 · 鼠标 0").into());
-        window.set_selected_icon(Image::default());
-        window.set_keyboard_value(tr!("0 次").into());
-        window.set_mouse_value(tr!("0 次").into());
-        window.set_windows(ModelRc::new(VecModel::<WindowRow>::default()));
-        window.set_windows_total(0);
-        window.set_segments(ModelRc::new(VecModel::<SegmentRow>::default()));
+        stats.set_selected_name(tr!("尚无应用数据").into());
+        stats.set_opened_value(tr!("0 秒").into());
+        stats.set_displayed_value(tr!("0 秒").into());
+        stats.set_focused_value(tr!("0 秒").into());
+        stats.set_background_value(tr!("0 秒").into());
+        stats.set_input_value(tr!("键盘 0 · 鼠标 0").into());
+        stats.set_selected_icon(Image::default());
+        stats.set_keyboard_value(tr!("0 次").into());
+        stats.set_mouse_value(tr!("0 次").into());
+        stats.set_windows(ModelRc::new(VecModel::<WindowRow>::default()));
+        stats.set_windows_total(0);
+        stats.set_segments(ModelRc::new(VecModel::<SegmentRow>::default()));
         return;
     };
-    window.set_selected_name(
+    stats.set_selected_name(
         app_icon::display_name(&application.identity, &application.display_name).into(),
     );
-    window.set_selected_tint(app_icon::tint(&application.identity));
-    window.set_selected_icon(app_icon::for_identity(&application.identity));
+    stats.set_selected_tint(app_icon::tint(&application.identity));
+    stats.set_selected_icon(app_icon::for_identity(&application.identity));
     let clicks = application
         .left_click_count
         .saturating_add(application.middle_click_count)
         .saturating_add(application.right_click_count);
     let keys = application.keyboard_count;
-    window.set_keyboard_value(trn!(keys, "{} 次", grouped_count(keys)).into());
-    window.set_mouse_value(trn!(clicks, "{} 次", grouped_count(clicks)).into());
-    window.set_opened_value(format_duration(application.opened_ms).into());
-    window.set_displayed_value(format_duration(application.displayed_ms).into());
-    window.set_focused_value(format_duration(application.focused_ms).into());
-    window.set_background_value(format_duration(application.background_ms).into());
-    window.set_input_value(
+    stats.set_keyboard_value(trn!(keys, "{} 次", grouped_count(keys)).into());
+    stats.set_mouse_value(trn!(clicks, "{} 次", grouped_count(clicks)).into());
+    stats.set_opened_value(format_duration(application.opened_ms).into());
+    stats.set_displayed_value(format_duration(application.displayed_ms).into());
+    stats.set_focused_value(format_duration(application.focused_ms).into());
+    stats.set_background_value(format_duration(application.background_ms).into());
+    stats.set_input_value(
         tr!(
             "键盘 {} · 鼠标 {}",
             grouped_count(application.keyboard_count),
@@ -446,8 +451,8 @@ fn render_application(
             .cmp(&a.focused_ms)
             .then(a.number.cmp(&b.number))
     });
-    window.set_windows_total(windows.len() as i32);
-    if !window.get_windows_expanded() {
+    stats.set_windows_total(windows.len() as i32);
+    if !stats.get_windows_expanded() {
         windows.truncate(WINDOWS_SHOWN);
     }
     let windows = windows
@@ -479,7 +484,7 @@ fn render_application(
             }
         })
         .collect::<Vec<_>>();
-    window.set_windows(ui_model::sync(window.get_windows(), windows, |a, b| {
+    stats.set_windows(ui_model::sync(stats.get_windows(), windows, |a, b| {
         a.identity == b.identity
     }));
 
@@ -487,8 +492,8 @@ fn render_application(
         .range_ended_utc_ms
         .saturating_sub(range_start)
         .max(1) as f64;
-    window.set_segments_start(moment_label(range_start).into());
-    window.set_segments_end(
+    stats.set_segments_start(moment_label(range_start).into());
+    stats.set_segments_end(
         if range_end >= now - 60_000 {
             tr!("现在").to_owned()
         } else {
@@ -521,14 +526,15 @@ fn render_application(
         tint,
     })
     .collect::<Vec<_>>();
-    window.set_segments(ModelRc::new(VecModel::from(segments)));
+    stats.set_segments(ModelRc::new(VecModel::from(segments)));
 }
 
 /// How much of the chosen range was observed, and the stretches it is missing.
 fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
+    let stats = window.global::<StatsState>();
     let Some((range_ms, covered_ms, gaps)) = coverage else {
-        window.set_apps_coverage("".into());
-        window.set_apps_gaps(ModelRc::default());
+        stats.set_coverage("".into());
+        stats.set_gaps(ModelRc::default());
         return;
     };
     let coverage = covered_ms as f64 / range_ms.max(1) as f64 * 100.0;
@@ -588,8 +594,8 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
             .into(),
         );
     }
-    window.set_apps_coverage(format!("{coverage:.1}%").into());
-    window.set_apps_coverage_note(
+    stats.set_coverage(format!("{coverage:.1}%").into());
+    stats.set_coverage_note(
         if note.is_empty() {
             tr!("没有缺失数据").to_owned()
         } else {
@@ -597,7 +603,7 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
         }
         .into(),
     );
-    window.set_apps_gaps(ModelRc::new(VecModel::from(rows)));
+    stats.set_gaps(ModelRc::new(VecModel::from(rows)));
 }
 
 /// Exports the statistics of the chosen range: each application's time and
@@ -609,8 +615,9 @@ pub(crate) fn install_export_callback(
     busy: Arc<AtomicBool>,
     sender: mpsc::Sender<ActionStatus>,
 ) {
+    let stats = window.global::<StatsState>();
     let weak = window.as_weak();
-    window.on_stats_export(move |format| {
+    stats.on_export(move |format| {
         let Some(window) = weak.upgrade() else {
             return;
         };
@@ -620,7 +627,7 @@ pub(crate) fn install_export_callback(
             Ok(Some(path)) => path,
             Ok(None) => return,
             Err(error) => {
-                window.set_action_status(tr!("无法选择位置：{}", error).into());
+                show_status(&window, tr!("无法选择位置：{}", error));
                 return;
             }
         };

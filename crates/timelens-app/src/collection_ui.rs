@@ -1,5 +1,5 @@
 use crate::i18n::{tr, trn};
-use crate::{AppWindow, ButtonHeat, CollectionState, KeyCell, SystemRow, UiState};
+use crate::{AppWindow, ButtonHeat, CollectionState, KeyCell, StatsState, SystemRow, UiState};
 use anyhow::{Context, Result, anyhow};
 use chrono::TimeZone;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -805,7 +805,7 @@ fn read_statistics(s: &Storage, ask: &StatisticsAsk) -> Result<Statistics> {
 /// once read. A periodic refresh is `quiet`: failing, it says nothing and
 /// waits as long as after a read that worked.
 fn load_statistics(w: &AppWindow, storage: &Arc<Mutex<Storage>>, range: &UiState, quiet: bool) {
-    let all = w.get_stats_all();
+    let all = w.global::<StatsState>().get_all();
     let (first, last, whole) = range_dates((!all).then_some(range));
     if first.is_empty() {
         if !quiet {
