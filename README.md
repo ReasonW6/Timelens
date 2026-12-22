@@ -164,8 +164,8 @@ $env:OPENSSL_SRC_PERL = 'C:\path\to\perl.exe'
 
 # Same checks as CI
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --release -- --test-threads=2
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --release -- --test-threads=2
 
 # Build and package the installer; output goes to dist\
 # Setup takes its version from the release build, which takes it from Cargo.toml
