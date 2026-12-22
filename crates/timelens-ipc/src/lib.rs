@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 pub mod diagnostics;
+pub mod dpapi;
 pub mod privacy;
 mod protocol;
 mod system_component;
