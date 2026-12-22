@@ -26,10 +26,10 @@ cargo test --locked --workspace --release -- --test-threads=2
 - 安装器回归：`Invoke-Pester -Script .\installer\tests\startup.Tests.ps1`（Pester 3.4.0）。
 - 安装包：先 `cargo build --release -p timelens-app -p timelens-collector`，再 `& '.\.tools\innosetup-7.0.2-x64\ISCC.exe' 'installer\Timelens.iss'`，产物在 `dist/`（安装器版本取自 release 构建，即 `Cargo.toml`）。
 - `ui-capture.yml`（改到代码的 PR 和手动触发；推到 main 时只构建，给 PR 留缓存）在 Windows 上用 `design_fixture` 生成合成数据，再以 `TIMELENS_QA_CAPTURE` + `TIMELENS_QA_HEADLESS=1` 跑调试构建（runner 是关了 UAC 的管理员，而 Timelens 拒绝提权运行，所以这两步在 runner 上临时建一个普通用户来跑），把各页面截图转成 PNG 作为 artifact 上传（保留 3 天；手动触发时勾选 `screenshots_in_log` 会同时以 base64 写进作业日志，给拿不到 artifact 存储的地方用）。任何一帧没截到或没写出，QA 运行以 1 退出，这一步失败；新增页面时把它加进 `qa.rs` 的 `STEPS`，就会出现在截图里。
-- `windows` 和 `windows-sys` 的 features 写在各 crate 自己的 `Cargo.toml` 里，workspace 只定版本：用到新的 Win32 模块就在用它的那个 crate 里加，不要加回 workspace（那样只有界面才用的 API 也会声明给提权采集器）。整个 workspace 一起编译时 features 会合并，少写了也能过，所以 CI 另外逐个 `cargo check -p <crate>`。
+- `windows` 和 `windows-sys` 的 features 写在各 crate 自己的 `Cargo.toml` 里，workspace 只定版本：用到新的 Win32 模块就在用它的那个 crate 里加，不要加回 workspace（那样只有界面才用的 API 也会声明给提权采集器）。整个 workspace 一起编译时 features 会合并，少写了也能过，所以 CI 另外逐个 `cargo check -p <crate>`；依赖已经开了的 features 这一步也查不出来，仍要自己写全。
 - 其他工作流：
   - `audit.yml` 在 `Cargo.lock` 变动时和每周跑 `cargo audit`。
-  - `installer.yml` 用只读 token 构建并用 ISCC 编译安装包：改到 `installer/**` 的 PR 会跑，发版时由 `release.yml` 调用，也可以手动触发（产物保留 1 天）。
+  - `installer.yml` 用只读 token 构建并用 ISCC 编译安装包：改到 `installer/**`、应用图标、版本资源或根 `Cargo.toml` 的 PR 会跑，发版时由 `release.yml` 调用，也可以手动触发（产物保留 1 天）。
   - `release.yml` 由 `v<版本>` 标签触发：先核对标签和 `Cargo.toml` 的 `version` 一致（改版本号时 `Cargo.lock` 要一起提交，CI 都带 `--locked`）、标签指的提交已合进 main，再调 `installer.yml` 出安装包，最后由唯一有写权限、不跑仓库代码的 `publish` 作业创建草稿 Release，需人工试装后发布。标签检查写在被标记的提交自己的工作流里，只防手误；谁能创建 `v*` 标签要靠仓库设置里的标签规则集。
   - 第三方 action 钉到提交 SHA，后面注释写版本，由 Dependabot 更新；GitHub 自己的 `actions/*` 用大版本标签。
 

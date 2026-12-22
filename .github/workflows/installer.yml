@@ -1,12 +1,17 @@
 name: Installer
 
 # Builds the installer the way a release does. release.yml calls this for a version tag,
-# and a pull request that touches installer/ runs it too, so that a mistake in the Inno
+# and a pull request that touches installer/ or what the script reads runs it too, so that a mistake in the Inno
 # Setup script shows up there and not only on release day.
 on:
   pull_request:
     paths:
       - 'installer/**'
+      # What Timelens.iss reads besides: the icon, and the program's version resource.
+      - 'crates/timelens-app/assets/brand/timelens.ico'
+      - 'crates/timelens-app/app.rc'
+      - 'crates/timelens-app/build.rs'
+      - 'Cargo.toml'
       - '.github/workflows/installer.yml'
   workflow_call:
   workflow_dispatch:

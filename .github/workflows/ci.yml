@@ -41,8 +41,9 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       # A workspace build gives every crate the windows features that any of them asks for.
-      # Checked on its own, a crate has to name the ones it uses. timelens-app is built
-      # alone in ui-capture.yml.
+      # Checked on its own, a crate no longer gets those of crates it doesn't depend on
+      # (timelens-app is built alone in ui-capture.yml). A feature that one of its
+      # dependencies turns on still goes unnoticed here, so name every one that is used.
       - name: Each crate names its own features
         shell: pwsh
         run: |
