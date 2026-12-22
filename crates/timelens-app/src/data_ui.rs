@@ -292,7 +292,9 @@ fn stage_parent(storage: &Storage) -> PathBuf {
 
 /// The control directory's list of other directories where a restore, a move or a
 /// recovery puts a dataset together, so one cut short there is cleaned up too. The
-/// name is from when only restores were noted.
+/// name is from when only restores were noted. Deleting all data does not delete it:
+/// `remove_unfinished_work` does once every directory is clean, and until then it is
+/// the one trace of where a copy may still be.
 pub const WORK_DIRECTORIES_FILE: &str = "restore-stage-parents.txt";
 
 /// Notes that a dataset is about to be put together in `directory`.
@@ -352,15 +354,17 @@ pub fn remove_unfinished_work(control: &Path, data: &Path) -> std::io::Result<()
         }
         result = result.and(cleaned.map(|_| ()));
     }
-    if left != noted {
-        let list = control.join(WORK_DIRECTORIES_FILE);
-        result = result.and(if left.is_empty() {
-            fs::remove_file(&list)
-        } else {
-            fs::write(&list, left)
-        });
-    }
-    result
+    let list = control.join(WORK_DIRECTORIES_FILE);
+    result.and(if left.is_empty() {
+        match fs::remove_file(&list) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    } else if left != noted {
+        fs::write(&list, left)
+    } else {
+        Ok(())
+    })
 }
 
 pub fn install(
@@ -742,28 +746,42 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_cannot_be_cleaned_yet_stays_noted() {
+    fn unfinished_work_stays_noted_until_every_piece_is_gone() {
         use std::os::windows::fs::OpenOptionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let control = root.path().join("control");
+        let control = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        let copy = elsewhere.path().join("timelens-restore-a1B2c3");
-        fs::create_dir(&copy).unwrap();
-        fs::write(copy.join("timelens.sqlite3"), b"data").unwrap();
-        remember_work_directory(&control, elsewhere.path());
+        let data = control.path().join("data");
+        let stages = [
+            control.path().join("timelens-restore-a1B2c3"),
+            elsewhere.path().join("timelens-restore-d4E5f6"),
+        ];
+        let unrelated = elsewhere.path().join("timelens-notes");
+        for directory in stages.iter().chain([&unrelated]) {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("data-key.dpapi"), b"x").unwrap();
+        }
+        remember_work_directory(control.path(), elsewhere.path());
+        let list = control.path().join(WORK_DIRECTORIES_FILE);
+
         // Another program, such as a virus scanner, still has it open.
-        let held = fs::OpenOptions::new()
+        let busy = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .open(copy.join("timelens.sqlite3"))
+            .open(stages[1].join("data-key.dpapi"))
             .unwrap();
-        assert!(remove_unfinished_work(&control, &control).is_err());
-        assert!(copy.exists());
-        assert!(control.join(WORK_DIRECTORIES_FILE).exists());
-        drop(held);
-        remove_unfinished_work(&control, &control).unwrap();
-        assert!(!copy.exists());
-        assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
+        let error = remove_unfinished_work(control.path(), &data).unwrap_err();
+        assert!(
+            error.to_string().contains(&stages[1].display().to_string()),
+            "{error}"
+        );
+        assert!(!stages[0].exists());
+        assert!(list.exists());
+
+        drop(busy);
+        remove_unfinished_work(control.path(), &data).unwrap();
+        assert!(!stages[1].exists() && !list.exists());
+        assert!(unrelated.join("data-key.dpapi").exists());
+        remove_unfinished_work(control.path(), &data).unwrap();
     }
 
     #[test]

@@ -186,10 +186,13 @@ impl Storage {
     /// Remove what a process that ended midway left unfinished directly inside
     /// `directory`: folders a restore, a move or a recovery put a dataset together
     /// in, which hold a whole copy with its key, and half-written key files. Work
-    /// that is still going on is left alone. An error is the first thing that could
+    /// that is still going on is left alone. An error names the first thing that could
     /// not be removed, after trying all of them; `false` means that the disk is not
     /// connected, so nobody can tell.
     pub fn remove_unfinished_work(directory: &Path) -> io::Result<bool> {
+        let named = |path: &Path, error: io::Error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        };
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) if !disk_is_connected(directory) => {
@@ -197,11 +200,15 @@ impl Storage {
                 return Ok(false);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error),
+            Err(error) => return Err(named(directory, error)),
         };
         let mut result = Ok(true);
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                // Windows could answer every further read the same way.
+                Err(error) => return result.and(Err(named(directory, error))),
+            };
             let name = entry.file_name();
             // Links are neither, so nothing outside the folder is ever followed.
             let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else {
@@ -218,6 +225,7 @@ impl Storage {
             } else {
                 continue;
             };
+            let removed = removed.map_err(|error| named(&entry.path(), error));
             result = result.and_then(|gone| removed.map(|()| gone));
         }
         result

@@ -96,12 +96,12 @@ pub fn adopt_initial(control: &Path, destination: &Path) -> Result<bool> {
 
 /// Every file Timelens keeps in the control directory besides the dataset's and
 /// the collector's own, which `Storage::delete_owned_dataset` knows. Add a new
-/// setting or note here too, or deleting the data at uninstall leaves it behind.
+/// setting or note here too, or deleting the data at uninstall leaves it behind. Only
+/// `data_ui::WORK_DIRECTORIES_FILE` is not among them, and goes on its own terms.
 const CONTROL_FILES: &[&str] = &[
     LOCATION,
     NEXT_LOCATION,
     crate::appearance::FILE,
-    crate::data_ui::WORK_DIRECTORIES_FILE,
     crate::i18n::FILE,
     crate::pause::FILE,
     crate::short_apps::FILE,
@@ -184,6 +184,38 @@ mod tests {
         assert!(control.join("notes.txt").exists());
     }
 
+    #[test]
+    fn where_a_copy_may_still_be_outlives_the_data_until_its_disk_is_back() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let missing = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| format!("{}:\\Timelens", char::from(letter)))
+            .find(|path| !Path::new(&path[..3]).exists())
+            .unwrap();
+        let back = root.path().join("back");
+        let delete = || {
+            crate::data_ui::remove_unfinished_work(&control, &control).unwrap();
+            delete_all(&control).unwrap();
+        };
+        crate::data_ui::remember_work_directory(&control, Path::new(&missing));
+        crate::data_ui::remember_work_directory(&control, &back);
+        fs::write(control.join(LOCATION), b"x").unwrap();
+        delete();
+        let left = fs::read_dir(&control)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(left, [crate::data_ui::WORK_DIRECTORIES_FILE]);
+        let list = control.join(crate::data_ui::WORK_DIRECTORIES_FILE);
+        assert_eq!(fs::read_to_string(&list).unwrap(), format!("{missing}\n"));
+
+        // With every directory there to look into, nothing is left at all.
+        fs::write(&list, format!("{}\n", back.display())).unwrap();
+        delete();
+        assert!(!control.exists());
+    }
+
     /// Each setting names its file in a constant ending in `FILE`.
     #[test]
     fn every_file_a_setting_is_kept_in_is_deleted_with_the_data() {
@@ -196,7 +228,10 @@ mod tests {
                 .filter_map(|line| line.split_once("FILE: &str = \""))
             {
                 let name = value.trim_end_matches("\";");
-                assert!(CONTROL_FILES.contains(&name), "{name} is left behind");
+                assert!(
+                    CONTROL_FILES.contains(&name) || name == crate::data_ui::WORK_DIRECTORIES_FILE,
+                    "{name} is left behind"
+                );
                 found += 1;
             }
         }
