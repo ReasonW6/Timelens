@@ -290,7 +290,7 @@ fn stage_parent(storage: &Storage) -> PathBuf {
 
 /// The control directory's list of other directories a restore unpacked into,
 /// so a restore cut short there is cleaned up too.
-const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
+pub const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
 
 /// Notes that a restore unpacks into `parent`, before it starts.
 pub fn remember_stage_parent(control: &Path, parent: &Path) {
@@ -309,39 +309,61 @@ pub fn remember_stage_parent(control: &Path, parent: &Path) {
 
 /// What a restore cut short by the process ending left unpacked: a whole
 /// dataset with its key. Nothing restores at startup, so every one is stale,
-/// in the control directory, beside the data directory, or wherever a restore
-/// noted it unpacked.
-pub fn remove_stale_restore_stages(storage: &Storage) {
-    let list = storage.control_directory().join(STAGE_PARENTS_FILE);
+/// in the control directory or wherever a restore noted it unpacked. The notes
+/// stay until all of them are gone. Beside the data directory, where versions
+/// without these notes unpacked, there may be another user's too, so there it
+/// only tries.
+pub fn remove_stale_restore_stages(control: &Path, data: &Path) -> std::io::Result<()> {
+    let list = control.join(STAGE_PARENTS_FILE);
     let noted = fs::read_to_string(&list).unwrap_or_default();
-    let parents = [
-        Some(storage.control_directory().to_path_buf()),
-        storage.data_directory().parent().map(Path::to_path_buf),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        noted
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from),
-    );
-    let _ = fs::remove_file(&list);
-    for parent in parents {
-        let Ok(entries) = fs::read_dir(&parent) else {
-            continue;
+    if let Some(parent) = data.parent() {
+        let _ = remove_restore_stages(parent);
+    }
+    let mut result = remove_restore_stages(control);
+    for parent in noted.lines().filter(|line| !line.is_empty()) {
+        result = result.and(remove_restore_stages(Path::new(parent)));
+    }
+    if result.is_ok() {
+        let _ = fs::remove_file(&list);
+    }
+    result
+}
+
+/// Removes every one it can and returns the first failure, with its path.
+fn remove_restore_stages(parent: &Path) -> std::io::Result<()> {
+    let named = |path: &Path, error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
+    let entries = match fs::read_dir(parent) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(|error| named(parent, error))?,
+    };
+    let mut result = Ok(());
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Windows could answer every further read the same way.
+            Err(error) => return result.and(Err(named(parent, error))),
         };
-        for entry in entries.flatten() {
-            let stale = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(timelens_storage::RESTORE_STAGE_PREFIX));
-            if stale && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
+        let stale = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(timelens_storage::RESTORE_STAGE_PREFIX));
+        if stale {
+            let path = entry.path();
+            let removed = entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    Ok(())
+                }
+            });
+            result = result.and(removed.map_err(|error| named(&path, error)));
         }
     }
+    result
 }
+
 pub fn install(
     w: &AppWindow,
     storage: Arc<Mutex<Storage>>,
@@ -675,5 +697,43 @@ mod stage_tests {
             noted.lines().collect::<Vec<_>>(),
             [elsewhere.path().display().to_string()]
         );
+    }
+    #[test]
+    fn stale_stages_stay_noted_until_every_one_is_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let control = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let data = control.path().join("data");
+        let prefix = timelens_storage::RESTORE_STAGE_PREFIX;
+        let stages = [
+            control.path().join(format!("{prefix}a")),
+            elsewhere.path().join(format!("{prefix}b")),
+        ];
+        let unrelated = elsewhere.path().join("timelens-notes");
+        for directory in stages.iter().chain([&unrelated]) {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("key"), b"x").unwrap();
+        }
+        remember_stage_parent(control.path(), elsewhere.path());
+        let list = control.path().join(STAGE_PARENTS_FILE);
+
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(stages[1].join("key"))
+            .unwrap();
+        let error = remove_stale_restore_stages(control.path(), &data).unwrap_err();
+        assert!(
+            error.to_string().contains(&stages[1].display().to_string()),
+            "{error}"
+        );
+        assert!(!stages[0].exists());
+        assert!(list.exists());
+
+        drop(busy);
+        remove_stale_restore_stages(control.path(), &data).unwrap();
+        assert!(!stages[1].exists() && !list.exists());
+        assert!(unrelated.join("key").exists());
+        remove_stale_restore_stages(control.path(), &data).unwrap();
     }
 }

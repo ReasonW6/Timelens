@@ -12,12 +12,19 @@ param(
     [string] $ErrorFile = ''
 )
 
+# Elevation keeps the user's environment, so PSModulePath may lead to modules the
+# user can write. Every elevated script therefore first allows only the ones that
+# come with Windows; nothing before this line, defaults of parameters included,
+# may call a cmdlet.
+$env:PSModulePath = "$PSHOME\Modules"
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 trap {
     if ($ErrorFile) { Set-Content -LiteralPath $ErrorFile -Value $_.Exception.Message -Encoding UTF8 -ErrorAction SilentlyContinue }
     break
 }
+Import-Module "$PSHOME\Modules\ScheduledTasks\ScheduledTasks.psd1"
 . (Join-Path $PSScriptRoot 'path-safety.ps1')
 
 function Assert-FixedDirectory([string] $Path) {
@@ -42,6 +49,28 @@ function Get-InteractiveUser {
     return $users[0]
 }
 
+function Resolve-UserSid([string] $User) {
+    if ($User -match '^S-1-') { return [System.Security.Principal.SecurityIdentifier]::new($User) }
+    return [System.Security.Principal.NTAccount]::new($User).Translate([System.Security.Principal.SecurityIdentifier])
+}
+
+# The user Timelens is registered for owns the running core and the local data.
+# Someone else may be the one signed in by the time it is uninstalled.
+function Get-ProductUser {
+    if (-not $oldCoreTask) { return Get-InteractiveUser }
+    $definition = [xml] (Export-ScheduledTask -TaskPath $TaskPath -TaskName 'Core')
+    $registered = [string] $definition.Task.Principals.Principal.UserId
+    $sid = Resolve-UserSid $registered
+    $signedIn = @(Get-Process -Name explorer -IncludeUserName -ErrorAction SilentlyContinue |
+        ForEach-Object UserName | Where-Object { $_ } | Sort-Object -Unique |
+        Where-Object { (Resolve-UserSid $_) -eq $sid })
+    if ($signedIn.Count -eq 0) {
+        $name = try { $sid.Translate([System.Security.Principal.NTAccount]).Value } catch { $registered }
+        throw "Timelens is installed for $name, who is not signed in. Sign in as that user to delete the data, or keep the data."
+    }
+    return $signedIn[0]
+}
+
 $targetDir = Assert-InstallDirectory $InstallDir
 $elevatedDir = Assert-InstallDirectory $ElevatedDir -RequireProtectedAncestors
 $core = Join-Path $targetDir 'Timelens.exe'
@@ -54,6 +83,14 @@ if ($Mode -eq 'PrepareUpgrade' -and $oldCoreTask) {
     if ([IO.Path]::GetFileName($oldCore) -ine 'Timelens.exe') { throw 'Unexpected core task target.' }
     $targetDir = Assert-FixedDirectory (Split-Path -Parent $oldCore)
     $core = Join-Path $targetDir 'Timelens.exe'
+}
+if ($Mode -eq 'PrepareUpgrade') {
+    # What register-tasks.ps1 needs once the files are replaced. If it cannot work
+    # here, that must come out while the previous version is still in place.
+    Import-PathHandle
+    foreach ($directory in @($InstallDir, $ElevatedDir)) {
+        if (Test-Path -LiteralPath $directory) { (Open-InstallPath $directory).Dispose() }
+    }
 }
 # Earlier builds kept the collector beside the core; current ones keep it in the
 # protected elevated directory.
@@ -129,7 +166,7 @@ if ($DataDirectory) {
 
 function Invoke-UserCore([string] $Arguments) {
     if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw 'The ordinary-privilege maintenance executable is missing.' }
-    $user = Get-InteractiveUser
+    $user = Get-ProductUser
     $service = New-Object -ComObject 'Schedule.Service'
     $service.Connect()
     $folder = $TaskPath.TrimEnd('\')
@@ -150,7 +187,7 @@ function Invoke-UserCore([string] $Arguments) {
             $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $name
             if ((Get-Date) - $started -gt [TimeSpan]::FromMinutes(5)) { throw 'Per-user maintenance timed out; uninstall has not continued.' }
         } while ($state.State -eq 'Running' -or $state.State -eq 'Queued' -or $info.LastRunTime -lt $started.AddSeconds(-1))
-        if ($info.LastTaskResult -ne 0) { throw "Per-user maintenance returned $($info.LastTaskResult). Local data may require recovery." }
+        if ($info.LastTaskResult -ne 0) { throw "Per-user maintenance returned $($info.LastTaskResult). Local data may require recovery. The reason is in timelens.log, by default in the user's %LOCALAPPDATA%\Timelens folder." }
     } finally {
         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue

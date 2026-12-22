@@ -12,8 +12,16 @@ function Import-InstallerFunction([string] $File, [string] $Name) {
 }
 
 $installer = Split-Path -Parent $PSScriptRoot
-Import-InstallerFunction (Join-Path $installer 'maintenance.ps1') 'Set-TaskStartup'
-Import-InstallerFunction (Join-Path $installer 'register-tasks.ps1') 'New-ProductLogonTrigger'
+. (Join-Path $installer 'path-safety.ps1')
+foreach ($name in @('Set-TaskStartup', 'Resolve-UserSid', 'Get-ProductUser', 'Get-InteractiveUser')) {
+    Import-InstallerFunction (Join-Path $installer 'maintenance.ps1') $name
+}
+foreach ($name in @('New-ProductLogonTrigger', 'Set-InstallPathAcl', 'Reset-InstallItemAcl', 'Assert-UserDataDirectory', 'New-InstallDataDirectory')) {
+    Import-InstallerFunction (Join-Path $installer 'register-tasks.ps1') $name
+}
+
+# Changing owners and writing to the Windows folder take an administrator.
+$notElevated = -not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 function New-TestFolder {
     $folder = [pscustomobject]@{
@@ -129,7 +137,6 @@ Describe 'Startup choice during upgrades' {
 }
 
 Describe 'Installation directory contents' {
-    . (Join-Path $installer 'path-safety.ps1')
     $uninstallShortcut = [string][char]0x5378 + [char]0x8f7d + ' Timelens.lnk'
     function New-InstallFolder {
         $dir = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
@@ -166,5 +173,357 @@ Describe 'Installation directory contents' {
         $dir = New-InstallFolder
         Set-Content -LiteralPath (Join-Path $dir 'TimelensData') ''
         { Assert-InstallDirectory $dir } | Should Throw
+    }
+}
+
+Describe 'Modules of elevated scripts' {
+    foreach ($name in @('maintenance.ps1', 'register-tasks.ps1', 'unregister-tasks.ps1')) {
+        It "$name allows only Windows' own modules before it calls anything" {
+            $tokens = $null
+            $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $installer $name), [ref]$tokens, [ref]$errors)
+            $errors.Count | Should Be 0
+            $ast.ParamBlock.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true) | Should BeNullOrEmpty
+            $ast.EndBlock.Statements[0].Extent.Text | Should Be '$env:PSModulePath = "$PSHOME\Modules"'
+        }
+    }
+    It 'does not load a module of the same name from a folder in the environment' -Skip:$notElevated {
+        $modules = Join-Path $TestDrive 'Modules'
+        $marker = Join-Path $TestDrive 'loaded.txt'
+        [void] (New-Item -ItemType Directory -Path (Join-Path $modules 'ScheduledTasks'))
+        Set-Content -LiteralPath (Join-Path $modules 'ScheduledTasks\ScheduledTasks.psm1') @"
+[IO.File]::WriteAllText('$marker', 'loaded')
+function Get-ScheduledTask { }
+Export-ModuleMember -Function Get-ScheduledTask
+"@
+        $powershell = Join-Path $PSHOME 'powershell.exe'
+        # The elevated directory must have protected ancestors.
+        $target = Join-Path $env:ProgramFiles ('Timelens-Test-' + [Guid]::NewGuid().ToString('N'))
+        [void] (New-Item -ItemType Directory -Path $target)
+        $reason = Join-Path $TestDrive 'reason.txt'
+        $previous = $env:PSModulePath
+        try {
+            $env:PSModulePath = "$modules;$previous"
+            & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command 'Get-ScheduledTask' | Out-Null
+            # Otherwise this test would prove nothing.
+            Test-Path -LiteralPath $marker | Should Be $true
+            Remove-Item -LiteralPath $marker
+            # The failure below is expected and also arrives on the error stream.
+            $ErrorActionPreference = 'Continue'
+            & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $installer 'maintenance.ps1') `
+                -Mode SetStartup -InstallDir $target -TaskPath '\Timelens-Acceptance-00000000-0000\' -ErrorFile $reason 2>&1 | Out-Null
+            $LASTEXITCODE | Should Be 1
+            # Or the step that runs these tests would end with it.
+            $global:LASTEXITCODE = 0
+        } finally {
+            $env:PSModulePath = $previous
+            Remove-Item -LiteralPath $target -Recurse -Force
+        }
+        # It got as far as asking for the tasks.
+        (Get-Content -LiteralPath $reason -Raw) | Should Match 'Both Timelens tasks must be installed'
+        Test-Path -LiteralPath $marker | Should Be $false
+    }
+}
+
+Describe 'Failures of elevated scripts' {
+    It 'compile their helper whatever libraries the environment names' -Skip:$notElevated {
+        $previous = $env:LIB
+        try {
+            $env:LIB = 'C:\timelens-no-such-folder'
+            $result = & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `
+                "`$ErrorActionPreference = 'Stop'; . '$(Join-Path $installer 'path-safety.ps1')'; Import-PathHandle; [Timelens.PathHandle].Name; `$env:LIB"
+        } finally { $env:LIB = $previous }
+        $LASTEXITCODE | Should Be 0
+        $result -join ' ' | Should Be 'PathHandle C:\timelens-no-such-folder'
+    }
+    It 'tell the uninstaller why' {
+        $reason = Join-Path $TestDrive 'uninstall-reason.txt'
+        $folder = Join-Path $TestDrive 'not-timelens'
+        [void] (New-Item -ItemType Directory -Path $folder)
+        Set-Content -LiteralPath (Join-Path $folder 'notes.txt') ''
+        $ErrorActionPreference = 'Continue'
+        & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $installer 'unregister-tasks.ps1') `
+            -InstallDir $folder -TaskPath '\Timelens-Acceptance-00000000-0000\' -DataMode Keep -ErrorFile $reason 2>&1 | Out-Null
+        $LASTEXITCODE | Should Be 1
+        $global:LASTEXITCODE = 0
+        (Get-Content -LiteralPath $reason -Raw) | Should Match 'unrelated files'
+    }
+}
+
+Describe 'Registering and removing an installation' {
+    # Registers real tasks for the signed-in user, so only on a throwaway machine.
+    $notDisposable = $notElevated -or -not $env:GITHUB_ACTIONS -or -not (Get-Process -Name explorer -ErrorAction SilentlyContinue)
+    $task = '\Timelens-Acceptance-' + [Guid]::NewGuid().ToString() + '\'
+    $app = Join-Path $TestDrive 'Apps\Timelens'
+    $protected = Join-Path $env:ProgramFiles ('Timelens-Test-' + [Guid]::NewGuid().ToString('N'))
+    $reason = Join-Path $TestDrive 'script-reason.txt'
+    $calls = Join-Path $TestDrive 'calls.txt'
+
+    # Runs an installed script as Setup does and returns its exit code.
+    function Invoke-InstalledScript([string] $Name, [string[]] $Arguments) {
+        Remove-Item -LiteralPath $reason -ErrorAction SilentlyContinue
+        $ErrorActionPreference = 'Continue'
+        $previous = $env:LIB
+        try {
+            $env:LIB = 'C:\timelens-no-such-folder'
+            & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$protected\internal\$Name" `
+                -InstallDir $app -ElevatedDir $protected -TaskPath $task -ErrorFile $reason @Arguments 2>&1 | Out-Null
+        } finally { $env:LIB = $previous }
+        $code = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        return $code
+    }
+    function Get-TaskNames { @(Get-ScheduledTask -TaskPath $task -ErrorAction SilentlyContinue | ForEach-Object TaskName | Sort-Object) -join ' ' }
+
+    It 'works from the first installation to the removal' -Skip:$notDisposable {
+        [void] (New-Item -ItemType Directory -Path "$protected\internal", $app)
+        try {
+            Copy-Item -Path (Join-Path $installer '*.ps1') -Destination "$protected\internal"
+            # Stands in for both programs: notes how it was called and refuses one directory.
+            Add-Type -OutputType ConsoleApplication -OutputAssembly "$app\Timelens.exe" -TypeDefinition @"
+public static class Program {
+    public static int Main(string[] arguments) {
+        string line = string.Join("|", arguments);
+        System.IO.File.AppendAllText(@"$calls", line + "\n");
+        return line.Contains("Denied") ? 1 : 0;
+    }
+}
+"@
+            Copy-Item -LiteralPath "$app\Timelens.exe" -Destination "$protected\Timelens.Collector.exe"
+
+            # A directory the user cannot use costs only the choice, not the installation.
+            Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$TestDrive\Denied") | Should Be 3
+            Get-Content -LiteralPath $reason -Raw | Should Match 'where this user can write'
+            Get-TaskNames | Should Be 'Collector Core'
+            # The message sends the user to the app's settings, which can move the data here.
+            $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $granted = (Get-Acl -LiteralPath "$app\TimelensData").GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference -eq $user -and ([int] $_.FileSystemRights -band 2) }
+            @($granted).Count | Should Be 1
+            Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$protected\Data") | Should Be 3
+            Get-Content -LiteralPath $reason -Raw | Should Match 'protected collector directory'
+
+            Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$app\TimelensData") | Should Be 0
+            Test-Path -LiteralPath "$app\TimelensData" | Should Be $true
+            Get-Content -LiteralPath $calls -Raw | Should Match '--set-data-location\|.*TimelensData'
+            (Get-ScheduledTask -TaskPath $task -TaskName 'Collector').Principal.RunLevel | Should Be 'Highest'
+            (Get-ScheduledTask -TaskPath $task -TaskName 'Core').Principal.RunLevel | Should Be 'Limited'
+
+            Invoke-InstalledScript 'maintenance.ps1' @('-Mode', 'SetStartup', '-StartupState', 'Disabled') | Should Be 0
+            # An upgrade keeps that choice.
+            Invoke-InstalledScript 'maintenance.ps1' @('-Mode', 'PrepareUpgrade') | Should Be 0
+            Invoke-InstalledScript 'register-tasks.ps1' @() | Should Be 0
+            @(Get-ScheduledTask -TaskPath $task | ForEach-Object { $_.Triggers[0].Enabled }) -join ' ' | Should Be 'False False'
+
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 0
+            Get-TaskNames | Should Be ''
+            @(Get-Content -LiteralPath $calls)[-1] | Should Be '--uninstall-data'
+            # The folder the scripts compile in is gone each time.
+            @(Get-ChildItem -LiteralPath "$env:windir\Temp" -Filter 'Timelens-*').Count | Should Be 0
+        } finally {
+            Get-ScheduledTask -TaskPath $task -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
+            Remove-Item -LiteralPath $protected -Recurse -Force
+        }
+    }
+}
+
+Describe 'Installation directory permissions' {
+    $users = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    $administrators = 'S-1-5-32-544'
+    function New-TestInstall([string] $Name = [Guid]::NewGuid().ToString('N')) {
+        $dir = Join-Path $TestDrive "$Name\Timelens"
+        [void] (New-Item -ItemType Directory -Path (Join-Path $dir 'internal') -Force)
+        Set-Content -LiteralPath (Join-Path $dir 'Timelens.exe') ''
+        Set-Content -LiteralPath (Join-Path $dir 'internal\maintenance.ps1') ''
+        return $dir
+    }
+    function New-Outside {
+        $dir = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
+        [void] (New-Item -ItemType Directory -Path $dir)
+        return $dir
+    }
+    function Add-UserModify([string] $Path) {
+        $acl = Get-Acl -LiteralPath $Path
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($users, 'Modify', 'Allow'))
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    function Get-Rules([string] $Path) {
+        (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    }
+    function Test-UserCanWrite([string] $Path) {
+        # FILE_WRITE_DATA.
+        @(Get-Rules $Path | Where-Object { $_.IdentityReference -eq $users -and ([int] $_.FileSystemRights -band 2) }).Count -gt 0
+    }
+
+    It 'leaves only administrators able to change what is installed, and the data folder to its user' -Skip:$notElevated {
+        $dir = New-TestInstall
+        $data = Join-Path $dir 'TimelensData'
+        [void] (New-Item -ItemType Directory -Path $data)
+        foreach ($item in @($dir, "$dir\Timelens.exe", "$dir\internal", "$dir\internal\maintenance.ps1", $data)) { Add-UserModify $item }
+
+        (Set-InstallPathAcl -Path $dir).Dispose()
+
+        $root = Get-Acl -LiteralPath $dir
+        $root.AreAccessRulesProtected | Should Be $true
+        @(Get-Rules $dir | ForEach-Object { $_.IdentityReference.Value } | Sort-Object) -join ' ' | Should Be 'S-1-5-18 S-1-5-32-544 S-1-5-32-545'
+        foreach ($item in @($dir, "$dir\Timelens.exe", "$dir\internal", "$dir\internal\maintenance.ps1")) {
+            Test-UserCanWrite $item | Should Be $false
+            (Get-Acl -LiteralPath $item).GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should Be $administrators
+        }
+        foreach ($item in @("$dir\Timelens.exe", "$dir\internal", "$dir\internal\maintenance.ps1")) {
+            @(Get-Rules $item).Count | Should Be 3
+            @(Get-Rules $item | Where-Object { -not $_.IsInherited }).Count | Should Be 0
+            (Get-Acl -LiteralPath $item).AreAccessRulesProtected | Should Be $false
+        }
+        Test-UserCanWrite $data | Should Be $true
+    }
+    It 'keeps the folder and those above it in place while its handle is open' -Skip:$notElevated {
+        $dir = New-TestInstall 'held'
+        $parent = Split-Path -Parent $dir
+        $handle = Set-InstallPathAcl -Path $dir
+        try {
+            { [IO.Directory]::Move($dir, "$dir-moved") } | Should Throw
+            { [IO.Directory]::Move($parent, "$parent-moved") } | Should Throw
+        } finally { $handle.Dispose() }
+        [IO.Directory]::Move($parent, "$parent-moved")
+        Test-Path -LiteralPath $dir | Should Be $false
+    }
+    It 'refuses a link in the path or in the folder and leaves its target alone' -Skip:$notElevated {
+        $target = New-TestInstall
+        $before = (Get-Acl -LiteralPath $target).Sddl
+        $link = Join-Path $TestDrive 'link'
+        [void] (New-Item -ItemType Junction -Path $link -Value $target)
+        { Set-InstallPathAcl -Path $link } | Should Throw
+        $above = Join-Path $TestDrive 'above'
+        [void] (New-Item -ItemType Junction -Path $above -Value (Split-Path -Parent $target))
+        { Set-InstallPathAcl -Path (Join-Path $above 'Timelens') } | Should Throw
+        (Get-Acl -LiteralPath $target).Sddl | Should Be $before
+
+        $dir = New-TestInstall
+        $outside = New-Outside
+        $before = (Get-Acl -LiteralPath $outside).Sddl
+        Remove-Item -LiteralPath (Join-Path $dir 'internal') -Recurse
+        [void] (New-Item -ItemType Junction -Path (Join-Path $dir 'internal') -Value $outside)
+        { Reset-InstallItemAcl -Folder $dir } | Should Throw
+        { Set-InstallPathAcl -Path $dir } | Should Throw
+        (Get-Acl -LiteralPath $outside).Sddl | Should Be $before
+        foreach ($junction in @($link, $above, (Join-Path $dir 'internal'))) { [IO.Directory]::Delete($junction) }
+    }
+    It 'refuses a file that has a second name' -Skip:$notElevated {
+        $dir = New-TestInstall
+        $outside = Join-Path (New-Outside) 'other.txt'
+        Set-Content -LiteralPath $outside ''
+        $before = (Get-Acl -LiteralPath $outside).Sddl
+        Remove-Item -LiteralPath (Join-Path $dir 'Timelens.exe')
+        [void] (New-Item -ItemType HardLink -Path (Join-Path $dir 'Timelens.exe') -Value $outside)
+        { Set-InstallPathAcl -Path $dir } | Should Throw
+        (Get-Acl -LiteralPath $outside).Sddl | Should Be $before
+    }
+    It 'refuses a folder that is not only Timelens' -Skip:$notElevated {
+        $dir = New-Outside
+        Set-Content -LiteralPath (Join-Path $dir 'notes.txt') ''
+        $before = (Get-Acl -LiteralPath $dir).Sddl
+        { Set-InstallPathAcl -Path $dir } | Should Throw
+        (Get-Acl -LiteralPath $dir).Sddl | Should Be $before
+    }
+    It 'makes a new data folder for the user in place of an empty one or a link' -Skip:$notElevated {
+        $script:interactiveUser = $users.Translate([System.Security.Principal.NTAccount]).Value
+        $dir = New-TestInstall
+        $data = Join-Path $dir 'TimelensData'
+        $outside = New-Outside
+        $before = (Get-Acl -LiteralPath $outside).Sddl
+        $handle = Set-InstallPathAcl -Path $dir
+        try {
+            New-InstallDataDirectory -Path $data
+            Test-UserCanWrite $data | Should Be $true
+            Test-UserCanWrite $dir | Should Be $false
+            # What the user puts in it belongs to the user, as in any folder.
+            Set-Content -LiteralPath (Join-Path $data 'probe.txt') ''
+            Test-UserCanWrite (Join-Path $data 'probe.txt') | Should Be $true
+            Remove-Item -LiteralPath (Join-Path $data 'probe.txt')
+            New-InstallDataDirectory -Path $data
+            [IO.Directory]::Delete($data)
+            [void] (New-Item -ItemType Junction -Path $data -Value $outside)
+            New-InstallDataDirectory -Path $data
+        } finally { $handle.Dispose() }
+        (Get-Item -LiteralPath $data).Attributes -band [IO.FileAttributes]::ReparsePoint | Should Be 0
+        Test-UserCanWrite $data | Should Be $true
+        (Get-Acl -LiteralPath $outside).Sddl | Should Be $before
+
+        Set-Content -LiteralPath (Join-Path $data 'timelens.sqlite3') ''
+        { New-InstallDataDirectory -Path $data } | Should Throw
+        Test-Path -LiteralPath (Join-Path $data 'timelens.sqlite3') | Should Be $true
+    }
+}
+
+Describe 'Data directory choice' {
+    function New-Folder([string] $Name) {
+        $dir = Join-Path $TestDrive $Name
+        [void] (New-Item -ItemType Directory -Path $dir -Force)
+        return $dir
+    }
+    function Get-ShortPath([string] $Path) { (New-Object -ComObject Scripting.FileSystemObject).GetFolder($Path).ShortPath }
+    $script:resolvedInstallDir = New-Folder 'Long application folder\Timelens'
+    $script:resolvedElevatedDir = New-Folder 'Long protected folder\Timelens'
+    $shortInstall = Get-ShortPath $resolvedInstallDir
+    $shortElevated = Get-ShortPath $resolvedElevatedDir
+    $noShortNames = $notElevated -or (Split-Path -Parent $shortElevated | Split-Path -Leaf) -eq 'Long protected folder'
+
+    It 'accepts an empty or new folder elsewhere' -Skip:$notElevated {
+        $empty = New-Folder 'Records'
+        Assert-UserDataDirectory $empty | Should Be $empty
+        Assert-UserDataDirectory "$empty\New\Timelens\" | Should Be "$empty\New\Timelens"
+        # The name only begins like the protected folder's.
+        Assert-UserDataDirectory "$resolvedElevatedDir-data" | Should Be "$resolvedElevatedDir-data"
+    }
+    It 'accepts only the data folder inside the installation' -Skip:$notElevated {
+        Assert-UserDataDirectory "$resolvedInstallDir\TimelensData" | Should Be "$resolvedInstallDir\TimelensData"
+        foreach ($path in @($resolvedInstallDir, "$resolvedInstallDir\Other", "$resolvedInstallDir\TimelensData\Nested", $resolvedElevatedDir, "$resolvedElevatedDir\TimelensData")) {
+            { Assert-UserDataDirectory $path } | Should Throw
+        }
+    }
+    It 'sees through 8.3 names' -Skip:$noShortNames {
+        Assert-UserDataDirectory "$shortInstall\TimelensData" | Should Be "$resolvedInstallDir\TimelensData"
+        foreach ($path in @($shortElevated, "$shortElevated\TimelensData", "$shortInstall\Other")) {
+            { Assert-UserDataDirectory $path } | Should Throw
+        }
+        Test-SameOrInside $shortElevated $resolvedElevatedDir | Should Be $true
+        Test-SameOrInside $shortElevated $resolvedInstallDir | Should Be $false
+    }
+    It 'refuses a folder with files, a file and a link' -Skip:$notElevated {
+        $used = New-Folder 'Used'
+        Set-Content -LiteralPath (Join-Path $used 'notes.txt') ''
+        { Assert-UserDataDirectory $used } | Should Throw
+        { Assert-UserDataDirectory (Join-Path $used 'notes.txt') } | Should Throw
+        $link = Join-Path $TestDrive 'data-link'
+        [void] (New-Item -ItemType Junction -Path $link -Value (New-Folder 'Linked'))
+        { Assert-UserDataDirectory (Join-Path $link 'Timelens') } | Should Throw
+        [IO.Directory]::Delete($link)
+    }
+}
+
+Describe 'User for maintenance' {
+    $script:TaskPath = '\Timelens\'
+    $current = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    Mock Get-InteractiveUser { 'explorer-user' }
+    Mock Get-Process { [pscustomobject]@{ UserName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name } }
+    It 'is the one the core task is registered for' {
+        $script:oldCoreTask = [pscustomobject]@{ TaskName = 'Core' }
+        $script:registeredUser = $current.User.Value
+        Mock Export-ScheduledTask { "<Task><Principals><Principal><UserId>$script:registeredUser</UserId></Principal></Principals></Task>" }
+        Get-ProductUser | Should Be $current.Name
+        $script:registeredUser = $current.Name
+        Get-ProductUser | Should Be $current.Name
+    }
+    It 'is not whoever else is signed in' {
+        $script:oldCoreTask = [pscustomobject]@{ TaskName = 'Core' }
+        # The built-in Guest account.
+        $script:registeredUser = $current.User.AccountDomainSid.Value + '-501'
+        Mock Export-ScheduledTask { "<Task><Principals><Principal><UserId>$script:registeredUser</UserId></Principal></Principals></Task>" }
+        { Get-ProductUser } | Should Throw 'who is not signed in'
+    }
+    It 'is the signed-in one while no task is registered' {
+        $script:oldCoreTask = $null
+        Get-ProductUser | Should Be 'explorer-user'
     }
 }

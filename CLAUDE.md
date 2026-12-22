@@ -22,8 +22,8 @@ cargo test --locked --workspace --release -- --test-threads=2
 
 - 单个 crate / 单个测试：`cargo test --release -p timelens-storage <测试名>`。
 - 测试大多是各源文件内的 `#[cfg(test)]` 模块。DPAPI 相关测试需要当前 Windows 用户的凭据上下文。
-- `coordinated_clear_removes_offline_collector_artifacts` 需要拿到采集器单实例锁，已安装的 Timelens 采集器在运行时会失败。
-- 安装器回归：`Invoke-Pester -Script .\installer\tests\startup.Tests.ps1`（Pester 3.4.0）。
+- 要用到单实例锁的测试先调 `timelens_ipc::use_instance_scope`，换成本进程自己的锁名，不和已安装的 Timelens 抢。
+- 安装器回归：`Invoke-Pester -Script .\installer\tests\startup.Tests.ps1`（Pester 3.4.0）。改权限和找数据目录的用例要在管理员终端里跑，否则会跳过。
 - 安装包：先 `cargo build --release -p timelens-app -p timelens-collector`，再 `& '.\.tools\innosetup-7.0.2-x64\ISCC.exe' 'installer\Timelens.iss'`，产物在 `dist/`（安装器版本取自 release 构建，即 `Cargo.toml`）。
 - `ui-capture.yml`（改到代码的 PR 和手动触发；推到 main 时只构建，给 PR 留缓存）在 Windows 上用 `design_fixture` 生成合成数据，再以 `TIMELENS_QA_CAPTURE` + `TIMELENS_QA_HEADLESS=1` 跑调试构建（runner 是关了 UAC 的管理员，而 Timelens 拒绝提权运行，所以这两步在 runner 上临时建一个普通用户来跑），把各页面截图转成 PNG 作为 artifact 上传（保留 3 天；手动触发时勾选 `screenshots_in_log` 会同时以 base64 写进作业日志，给拿不到 artifact 存储的地方用）。任何一帧没截到或没写出，QA 运行以 1 退出，这一步失败；新增页面时把它加进 `qa.rs` 的 `STEPS`，就会出现在截图里。
 - `windows` 和 `windows-sys` 的 features 写在各 crate 自己的 `Cargo.toml` 里，workspace 只定版本：用到新的 Win32 模块就在用它的那个 crate 里加，不要加回 workspace（那样只有界面才用的 API 也会声明给提权采集器）。整个 workspace 一起编译时 features 会合并，少写了也能过，所以 CI 另外逐个 `cargo check -p <crate>`；依赖已经开了的 features 这一步也查不出来，仍要自己写全。
@@ -36,6 +36,7 @@ cargo test --locked --workspace --release -- --test-threads=2
 本地运行与调试：
 
 - 核心是单实例的，运行前先关闭已安装的 Timelens；用 `--data-dir <目录>`（或 `TIMELENS_DATA_DIR`）指向隔离数据。
+- 管理员账户下，采集器以普通权限、又不带 `--data-dir` / `--pipe-name`（或 `TIMELENS_DATA_DIR`）启动会直接退出：正式数据只收经登录任务提权的采集器。
 - 采集器自检：`cargo run -p timelens-collector -- --observe-windows-once`、`-- --observe-window-events-seconds 10`。
 - 调试构建可设 `TIMELENS_QA_CAPTURE=<目录>` 依次截取主要页面后自动退出；`TIMELENS_QA_VIEWPORT=WxH` 固定窗口尺寸（无头模式默认 1440×900，缩放 1.0）。
 - 再加 `TIMELENS_QA_HEADLESS=1` 则在内存中用软件渲染器出图：不弹窗口、不建托盘、使用独立管道，也不占用单实例锁，所以已安装的 Timelens 可以照常运行和采集。此模式必须配合独立的 `--data-dir`（拒绝已安装实例的数据集），可先用 `design_fixture` 示例生成合成数据：
@@ -53,11 +54,11 @@ cargo test --locked --workspace --release -- --test-threads=2
 
 - **`timelens-app`（`Timelens.exe`，普通权限）**：托盘 + Slint UI + 唯一的 SQLite 写入者。`main.rs` 中 `Storage` 被包在 `Arc<Mutex<_>>` 里，由 UI 线程、命名管道服务线程（`collector_link.rs`，接收采集器批次并 `ingest().event_batch`）、快照调度线程和每小时一次的维护线程（完整性检查 + 保留期清理）共享。耗时查询放到后台线程，经 `mpsc` 回到 UI 线程；窗口隐藏时通过 `ui_refresh.rs` 推迟刷新。
 - **`timelens-collector`（`Timelens.Collector.exe`，提权登录任务）**：窄职责，**不得链接数据库、UI 或网络**。通过 `timelens-observer` 观察窗口与输入，把未确认的数据存在 32 MiB 带校验的环形 spool（`spool.rs`），溢出时保留最新数据并生成显式 Monitoring gap。`live.rs` 发送统计页的实时输入预览（票据 20），直接发给核心、不进 spool。
-- **控制目录 `%LOCALAPPDATA%\Timelens`**（`local_config.rs`）：放在加密数据集之外，存数据位置指针 `data-location.txt`，以及界面语言、界面缩放、暂停截止时间、主题等需要在恢复窗口或数据集不可用时也能读到的设置；诊断日志 `timelens.log`、`collector.log`（各 ≤1 MiB，只记错误信息）也在这里。新增此类设置时沿用这个模式，不要写进数据库。
+- **控制目录 `%LOCALAPPDATA%\Timelens`**（`local_config.rs`）：放在加密数据集之外，存数据位置指针 `data-location.txt`，以及界面语言、界面缩放、暂停截止时间、主题等需要在恢复窗口或数据集不可用时也能读到的设置；诊断日志 `timelens.log`、`collector.log`（各 ≤1 MiB，只记错误信息）也在这里。新增此类设置时沿用这个模式，不要写进数据库，并把文件名加进 `local_config.rs` 的 `CONTROL_FILES`，卸载删数据时才会一起删掉。
 
 共享库：
 
-- `timelens-ipc`：版本化、限长的 Protobuf 协议（`prost` 手写 `#[derive(Message)]`，无 .proto/build 脚本）和命名管道互认证。握手校验同用户、同会话、真实 PID、固定可执行文件名和对端目录。采集和核心都要遵守的规则也放这里：采集策略 `privacy.rs`、哪些是 Windows 自己的界面 `system_component.rs`。协议版本 `PROTOCOL_VERSION` 在 `lib.rs`，改线格式时需同步升级（两份 README 末尾也写着当前协议版本和 schema 版本，一并更新）。
+- `timelens-ipc`：版本化、限长的 Protobuf 协议（`prost` 手写 `#[derive(Message)]`，无 .proto/build 脚本）和命名管道互认证。握手校验同用户、同会话、真实 PID、固定可执行文件名和对端目录，采集器任务要求提权时还校验对端已提权（`peer.rs`，边界见 `docs/adr/0005`）；读写都有截止时间（`pipe.rs`），核心一直用同一个管道实例。采集和核心都要遵守的规则也放这里：采集策略 `privacy.rs`、哪些是 Windows 自己的界面 `system_component.rs`。协议版本 `PROTOCOL_VERSION` 在 `lib.rs`，改线格式时需同步升级（两份 README 末尾也写着当前协议版本和 schema 版本，一并更新）。
 - `timelens-observer`：不读取窗口标题的窗口分类、应用身份解析、虚拟桌面查询和输入计数。
 - `timelens-storage`：DPAPI 封装数据密钥 + SQLCipher + WAL。迁移是 `migrations.rs` 中按版本递增的 `MIGRATIONS` 数组（部分 SQL 通过 `include_str!` 引入 `*-schema.sql`），`LATEST_SCHEMA_VERSION` 需随之更新；迁移失败会从加密备份恢复。连接只有 `Storage` 持有，按领域取视图：`ingest()`（`ingest.rs`，采集批次入库）、`timeline()`（`timeline.rs`，时间线、系统区间与覆盖）、`input()`（输入计数与键频）、`applications()`（已知应用、合并与删除历史）、`categories()`（应用分类）、`collection()`（采集策略）、`snapshots()`（快照策略与图片）、`backup()`（导出与恢复）、`maintenance()`（`maintenance.rs`，保留期、完整性检查、清除全部、释放内存），视图类型由 `views.rs` 生成。`Storage` 自己只留数据集整体的事：打开、所在位置与迁移、版本、健康与隔离状态，以及还没打开数据集时用的关联函数（恢复前准备、损坏恢复、迁移位置检查）；新的领域操作放进对应视图，不要再往 `Storage` 上堆方法。面向用户的拒绝原因是 `refusal.rs` 的 `Refusal` 枚举（`StorageError::Refused`），文案由 app 的 `storage_errors.rs` 走 i18n 翻译，storage 里不写中文提示；其中既有改一改就能重试的，也有数据损坏、完整性检查失败这类重试没用的，不要把 `Refused` 一律当成可重试。`timeline_cache.rs` 是纯内存的视图缓存（Projection，可丢弃重建）。其余：`keys.rs` 数据密钥与 DPAPI、`database.rs` 加密连接的打开、检查和隔离标记、`staging.rs` 文件替换与暂存目录、`collection.rs` 采集策略、应用合并与删除历史、输入统计和系统区间、`categories.rs` 应用分类与趋势用的聚焦区间、`snapshots.rs` 快照、`coverage.rs` 数据覆盖、`crypto.rs` 快照加密与哈希、`snapshot_container.rs` 加密快照容器、`portable.rs` 便携备份、`recovery.rs` 损坏恢复、`relocation.rs` 数据迁移位置。要整体生效的文件或目录一律经 `staging.rs` 的 `SideFile`（写在旁边、落盘后替换）或 `StageDir`（暂存目录），不要各自写临时文件再改名；中断后的样子用 `faults.rs` 在测试里注入故障来核对。`lib.rs` 只放错误类型、`Storage` 和打开流程，各模块自己写明 `use`，不靠 `use super::*` 从它取东西。
 
@@ -67,7 +68,7 @@ UI：`build.rs` 用 `slint-build` 编译入口 `ui/app.slint`（导出 `AppWindo
 
 国际化（`i18n.rs`）：源文本是简体中文，另有 zh-TW、en、ja、ko 四种翻译，放在 `crates/timelens-app/lang/<语言>/LC_MESSAGES/`。`.slint` 中的 `@tr(...)` 对应 `timelens-app.po`（由 `slint-build` 打包），Rust 中的 `tr!`/`trn!` 对应 `messages.po`（由 `build.rs` 生成查找表）。新增或改动任何界面文案都要在四种语言的对应 `.po` 中补齐，占位符保持一致，否则测试 `every_shown_text_is_translated_with_the_same_arguments` 会失败。安装器文案在 `installer/Timelens.iss` 的 `[CustomMessages]` 中，同样覆盖五种语言。
 
-安装器（`installer/`）：Inno Setup 7 脚本 + 注册 Limited/Highest 两个登录任务的 PowerShell 脚本。提权组件安装在 `C:\Program Files\Timelens` 并收紧 ACL；因为没有代码签名，这个目录权限与握手中的对端路径校验是防止提权替换的安全边界，修改安装路径或握手逻辑时要一并考虑。
+安装器（`installer/`）：Inno Setup 7 脚本 + 注册 Limited/Highest 两个登录任务的 PowerShell 脚本。提权组件安装在 `C:\Program Files\Timelens` 并收紧 ACL；因为没有代码签名，这个目录权限与握手中的对端路径校验是防止提权替换的安全边界，修改安装路径或握手逻辑时要一并考虑。提权脚本在 `param` 之后第一句就把 `PSModulePath` 收到系统自带的模块，之前（含参数默认值）不许调用任何 cmdlet；改 ACL 一律走 `path-safety.ps1` 的 `Open-InstallPath` / `Set-HandleSecurity`，不按路径改；安装目录以外的数据目录由核心以用户身份创建。
 
 ## 界面线程与后台任务
 
