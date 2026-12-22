@@ -10,6 +10,8 @@ $dataRoot = (Resolve-Path -LiteralPath $DataDirectory).Path
 $sourceFiles = @(
     Get-Item -LiteralPath (Join-Path $repoRoot 'crates\timelens-ipc\src\protocol.rs')
     Get-Item -LiteralPath (Join-Path $repoRoot 'crates\timelens-storage\src\lib.rs')
+    Get-Item -LiteralPath (Join-Path $repoRoot 'crates\timelens-storage\src\ingest.rs')
+    Get-Item -LiteralPath (Join-Path $repoRoot 'crates\timelens-storage\src\migrations.rs')
     Get-ChildItem -LiteralPath (Join-Path $repoRoot 'crates\timelens-collector\src') -Filter '*.rs' -File
     Get-ChildItem -LiteralPath (Join-Path $repoRoot 'crates\timelens-observer\src') -Filter '*.rs' -File
 )
