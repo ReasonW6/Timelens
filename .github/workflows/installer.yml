@@ -1,0 +1,83 @@
+name: Installer
+
+# Builds the installer the way a release does. release.yml calls this for a version tag,
+# and a pull request that touches installer/ or what its script reads runs it too, so that
+# a mistake there shows up in the pull request and not only on release day.
+on:
+  pull_request:
+    paths:
+      - 'installer/**'
+      # What Timelens.iss reads besides: the icon, and the program's version resource.
+      - 'crates/timelens-app/assets/brand/timelens.ico'
+      - 'crates/timelens-app/app.rc'
+      - 'crates/timelens-app/build.rs'
+      - 'Cargo.toml'
+      - '.github/workflows/installer.yml'
+  workflow_call:
+  workflow_dispatch:
+
+# This job runs the build scripts of the whole dependency tree, so it never gets a token
+# that can write; attaching the result to a release is release.yml's own job.
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its running build; other runs never cancel each other.
+concurrency:
+  group: installer-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # SQLCipher's vendored OpenSSL needs a native Perl; Git for Windows' Perl is not enough.
+  OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+  INNO_SETUP_VERSION: 7.0.2
+  # The file-hash in innosetup-7.0.2-x64.exe.issig, published beside the installer.
+  INNO_SETUP_SHA256: 5ad54ca3def786f8f4212552e54cc6d8d61329e2d24a1cfee0571d42c2684ff1
+
+jobs:
+  build:
+    name: Build installer
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      # No cache: what a release ships is built from the locked sources alone.
+      - name: Build
+        run: cargo build --release --locked -p timelens-app -p timelens-collector
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $tag = 'is-' + ($env:INNO_SETUP_VERSION -replace '\.', '_')
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:INNO_SETUP_VERSION-x64.exe" -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $env:INNO_SETUP_SHA256) {
+            throw 'The Inno Setup installer does not match its published hash'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'innosetup'
+          Start-Process $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait
+          if (-not (Test-Path "$dir\ISCC.exe")) { throw 'Inno Setup did not install' }
+          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & $env:ISCC installer\Timelens.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      # For release.yml's publish job, or to try a build started by hand. A pull request
+      # only needs to know that it compiles.
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: installer
+          path: dist/Timelens-*-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 1

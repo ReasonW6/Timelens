@@ -9,8 +9,9 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its running checks; runs on main never cancel each other.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -27,9 +28,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
 
@@ -37,14 +38,26 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      # A workspace build gives every crate the windows features that any of them asks for.
+      # Checked on its own, a crate no longer gets those of crates it doesn't depend on
+      # (timelens-app is built alone in ui-capture.yml). A feature that one of its
+      # dependencies turns on still goes unnoticed here, so name every one that is used.
+      - name: Each crate names its own features
+        shell: pwsh
+        run: |
+          foreach ($crate in 'timelens-ipc', 'timelens-observer', 'timelens-collector', 'timelens-storage') {
+            cargo check --locked -p $crate --all-targets
+            if ($LASTEXITCODE) { exit 1 }
+          }
 
       - name: cargo test
         # The default TEMP uses the 8.3 short name (RUNNER~1), which canonicalized paths never match.
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --workspace --release --no-fail-fast -- --test-threads=2
+        run: cargo test --locked --workspace --release --no-fail-fast -- --test-threads=2
 
       - name: Installer startup regression tests
         shell: powershell
