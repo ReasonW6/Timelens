@@ -1,8 +1,8 @@
 name: Installer
 
 # Builds the installer the way a release does. release.yml calls this for a version tag,
-# and a pull request that touches installer/ or what the script reads runs it too, so that a mistake in the Inno
-# Setup script shows up there and not only on release day.
+# and a pull request that touches installer/ or what its script reads runs it too, so that
+# a mistake there shows up in the pull request and not only on release day.
 on:
   pull_request:
     paths:
