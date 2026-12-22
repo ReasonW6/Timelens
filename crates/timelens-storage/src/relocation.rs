@@ -236,18 +236,18 @@ impl Storage {
         // From here on a whole, checked copy is in the destination, so whatever goes
         // wrong says where it is.
         let switched = (|| {
-            fault("open_moved")?;
-            let mut replacement = Storage::open(destination)?;
-            replacement.set_control_directory(&self.control_directory)?;
-            replacement.maintenance().checkpoint()?;
+            let mut replacement = fault("open_moved")
+                .map_err(StorageError::from)
+                .and_then(|()| Storage::open(destination))
+                .map_err(|error| (SwitchFailure::CopyUnusable, error))?;
+            replacement
+                .set_control_directory(&self.control_directory)
+                .and_then(|()| replacement.maintenance().checkpoint())
+                .and_then(|()| publish(destination))
+                .map_err(|error| (SwitchFailure::of(&error), error))?;
             Ok(replacement)
-        })()
-        .map_err(|error: StorageError| (SwitchFailure::CopyUnusable, error))
-        .and_then(|replacement| {
-            publish(destination).map_err(|error| (SwitchFailure::of(&error), error))?;
-            Ok(replacement)
-        });
-        let replacement = switched.map_err(|(cause, error)| {
+        })();
+        let replacement = switched.map_err(|(cause, error): (_, StorageError)| {
             eprintln!("switching to the moved dataset failed: {error}");
             StorageError::Refused(Refusal::SwitchIncomplete {
                 verified_copy: destination.to_path_buf(),
@@ -531,13 +531,43 @@ mod tests {
         fail_after("open_moved", 0);
         assert!(matches!(
             storage.relocate(&target, |_| Ok(()), |_, _, _| {}),
-            Err(StorageError::Refused(Refusal::SwitchIncomplete { verified_copy, .. }))
-                if verified_copy == target
+            Err(StorageError::Refused(Refusal::SwitchIncomplete {
+                verified_copy,
+                cause: SwitchFailure::CopyUnusable,
+            })) if verified_copy == target
         ));
         assert!(failed());
         assert_eq!(storage.data_directory(), source.path());
         storage.maintenance().verify_integrity().unwrap();
         assert!(Storage::holds_dataset(&target));
+    }
+
+    #[test]
+    fn a_move_that_cannot_write_beside_its_record_does_not_blame_the_copy() {
+        let (_source, mut storage) = fixtures::storage();
+        let control = tempfile::tempdir().unwrap();
+        storage.set_control_directory(control.path()).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(control.path().join(timelens_ipc::privacy::POLICY_FILE))
+            .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("new-dataset");
+        let refused = storage.relocate(&target, |_| Ok(()), |_, _, _| {});
+        drop(held);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::Refused(Refusal::SwitchIncomplete {
+                    cause: SwitchFailure::AccessDenied | SwitchFailure::InUse,
+                    ..
+                }))
+            ),
+            "{refused:?}"
+        );
+        Storage::open(&target).unwrap();
     }
 
     #[test]

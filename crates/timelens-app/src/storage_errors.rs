@@ -33,6 +33,10 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         Refusal::KeyChangeFailed => {
             tr!("数据已经清空，但数据密钥没有换成。请重新启动 Timelens，再清空一次").to_owned()
         }
+        Refusal::RestoredRulesPending => tr!(
+            "数据已经恢复，但排除规则还没有更新，采集器仍按原来的规则记录。请重新启动 Timelens"
+        )
+        .to_owned(),
         Refusal::KeyChangeUnsettled => tr!(
             "上一次更换的数据密钥还没有存到位，没有清空任何数据。请确认数据目录里的密钥文件不是只读、也没有被其他程序占用，重新启动 Timelens 后再试"
         )

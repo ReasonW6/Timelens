@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
-use timelens_storage::Storage;
+use timelens_storage::{Refusal, Storage, StorageError};
 
 use crate::RecoveryWindow;
 
@@ -129,7 +129,13 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                         crate::data_ui::remember_work_directory(&control,parent);
                         let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
                         let mut storage=Storage::open(&destination)?;
-                        storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
+                        match storage.backup().replace(prepared,true) {
+                            // The rules are written where the collector looks once this
+                            // dataset is chosen, so here nothing waits for a restart.
+                            Err(StorageError::Refused(Refusal::RestoredRulesPending))=>{}
+                            replaced=>replaced?,
+                        }
+                        storage.maintenance().verify_integrity()?;
                         Ok(Update::Ready(storage,tr!("备份已恢复并通过校验。").into()))
                     },
                     2=>Ok(Update::Ready(Storage::open(&destination)?,tr!("已建立空数据集。原件继续保留在原位置。").into())),

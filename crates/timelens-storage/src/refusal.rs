@@ -36,6 +36,8 @@ pub enum Refusal {
     CollectorDidNotPause,
     /// The data is cleared but still under the old data key; restart and clear again.
     KeyChangeFailed,
+    /// The backup is restored, but the collector still goes by the rules from before; restart.
+    RestoredRulesPending,
     /// An earlier change of the data key could not be finished, so nothing was cleared.
     KeyChangeUnsettled,
     /// Database integrity check failed.

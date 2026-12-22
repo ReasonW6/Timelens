@@ -616,8 +616,12 @@ impl Backup<'_> {
                 eprintln!("after the restore, {step} failed: {error}");
             }
         }
-        // But until this one is done the collector goes by the previous rules.
-        self.storage.collection().sync_policy()
+        // Until this one is done the collector goes by the previous rules, which the
+        // user has to know, but not as a restore that failed.
+        self.storage.collection().sync_policy().map_err(|error| {
+            eprintln!("after the restore, writing the collection policy failed: {error}");
+            StorageError::Refused(Refusal::RestoredRulesPending)
+        })
     }
 
     /// Exports the statistics of a range: each application's time and input,
@@ -784,6 +788,40 @@ mod tests {
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, true).unwrap();
         target.maintenance().verify_integrity().unwrap();
+    }
+    #[test]
+    fn a_restore_whose_rules_cannot_be_written_yet_says_so_and_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_source, mut source) = fixtures::storage();
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut target = Storage::open(directory.path()).unwrap();
+        let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(directory.path().join(timelens_ipc::privacy::POLICY_FILE))
+            .unwrap();
+        assert!(matches!(
+            target.backup().replace(prepared, false),
+            Err(StorageError::Refused(Refusal::RestoredRulesPending))
+        ));
+        drop(held);
+        assert_eq!(
+            target.timeline().between(1000, 6000).unwrap().applications,
+            source.timeline().between(1000, 6000).unwrap().applications
+        );
     }
     #[test]
     fn a_restore_that_is_committed_is_not_called_undone_when_a_reader_holds_up_the_log() {

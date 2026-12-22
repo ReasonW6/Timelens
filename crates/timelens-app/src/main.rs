@@ -161,14 +161,11 @@ fn run() -> Result<()> {
         if data != control {
             Storage::delete_owned_dataset(&control)?;
         }
-        // Last, so a deletion that is tried again still knows where to look. These
-        // live only in the control directory; a moved dataset may hold
-        // unrelated files of the same names.
-        for name in [
-            diagnostics::CORE_LOG_FILE,
-            diagnostics::COLLECTOR_LOG_FILE,
-            data_ui::WORK_DIRECTORIES_FILE,
-        ] {
+        // The list of work directories is still there only when one is on a disk that
+        // is not connected. It stays, as the one trace of where a copy may be, and the
+        // next installation cleans up by it. The logs live only in the control
+        // directory; a moved dataset may hold unrelated files of the same names.
+        for name in [diagnostics::CORE_LOG_FILE, diagnostics::COLLECTOR_LOG_FILE] {
             match std::fs::remove_file(control.join(name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

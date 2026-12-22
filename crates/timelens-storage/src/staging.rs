@@ -74,11 +74,20 @@ fn remove_left_stage(stage: &Path, name: &str) -> io::Result<()> {
     let marker = match open_marker(stage, OpenOptions::new().read(true)) {
         Ok(marker) => marker,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if stage_random(name, RESTORE_STAGE_PREFIX).is_some_and(looks_random)
-                && holds_only_a_restore(stage)?
-            {
-                fs::remove_dir_all(stage)?;
-                eprintln!("removed what an earlier version left: {}", stage.display());
+            let Some(random) = stage_random(name, RESTORE_STAGE_PREFIX) else {
+                return Ok(());
+            };
+            if looks_random(random) {
+                if holds_only_a_restore(stage)? {
+                    fs::remove_dir_all(stage)?;
+                    eprintln!("removed what an earlier version left: {}", stage.display());
+                }
+            } else if holds_only_a_restore(stage).unwrap_or(false) {
+                // Somebody may have named it, so only they can tell.
+                eprintln!(
+                    "this may be a copy of the data that an earlier version left, and is not removed: {}",
+                    stage.display()
+                );
             }
             return Ok(());
         }
@@ -116,7 +125,8 @@ fn clear_stage(stage: &Path) -> io::Result<()> {
 }
 
 /// Whether six letters and digits read as made at random and not as a word, a
-/// year and month or a numbered name. A few random ones do not either and stay.
+/// year and month or a numbered name. About a quarter of the random ones do not
+/// either; those stay, and the log says where.
 fn looks_random(random: &str) -> bool {
     let changes = random
         .as_bytes()

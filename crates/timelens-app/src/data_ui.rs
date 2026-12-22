@@ -17,7 +17,9 @@ use std::{
 use timelens_ipc::{
     COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, SingleInstanceGuard,
 };
-use timelens_storage::{BackupOptions, PreparedRestore, RelocationStep, Storage};
+use timelens_storage::{
+    BackupOptions, PreparedRestore, Refusal, RelocationStep, Storage, StorageError,
+};
 
 static DATA_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn data_generation() -> u64 {
@@ -528,8 +530,7 @@ pub fn install(
                             let _collector = pause_collector(&directory)?;
                             let replaced = lock_storage(&storage)?.backup().replace(prepared, true);
                             dataset_changed();
-                            replaced?;
-                            Ok(Update::Done(tr!("数据集已恢复。").into()))
+                            restored(replaced)
                         })
                     }
                     DataAction::ExportSnapshot => {
@@ -675,6 +676,17 @@ pub fn install(
     });
 }
 
+/// What to say about a restore: one that is only waiting for a restart worked.
+fn restored(replaced: timelens_storage::Result<()>) -> Result<Update> {
+    match replaced {
+        Ok(()) => Ok(Update::Done(tr!("数据集已恢复。").into())),
+        Err(error @ StorageError::Refused(Refusal::RestoredRulesPending)) => {
+            Ok(Update::Done(error.to_string()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Wakes the UI thread to apply what a worker sent.
 fn updates_ready(window: &slint::Weak<AppWindow>) {
     let _ = window.upgrade_in_event_loop(|w| w.global::<DataState>().invoke_updates_ready());
@@ -683,6 +695,16 @@ fn updates_ready(window: &slint::Weak<AppWindow>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_that_waits_for_a_restart_is_not_called_failed() {
+        let refused = |refusal| Err(StorageError::Refused(refusal));
+        assert!(matches!(
+            restored(refused(Refusal::RestoredRulesPending)),
+            Ok(Update::Done(_))
+        ));
+        assert!(restored(refused(Refusal::Quarantined)).is_err());
+    }
 
     #[test]
     fn work_directories_are_noted_once_and_the_control_directory_never() {

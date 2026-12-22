@@ -1972,3 +1972,7 @@ msgstr "The new data key from last time isn't in place yet, so nothing was clear
 #: storage_errors.rs
 msgid "新位置的副本打不开。"
 msgstr "The copy in the new location can't be opened."
+
+#: storage_errors.rs
+msgid "数据已经恢复，但排除规则还没有更新，采集器仍按原来的规则记录。请重新启动 Timelens"
+msgstr "The data is restored, but the exclusion rules aren't updated yet, so the collector still records by the earlier ones. Restart Timelens"
