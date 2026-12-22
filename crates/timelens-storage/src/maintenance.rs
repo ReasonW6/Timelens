@@ -3,7 +3,7 @@
 use std::{
     fs::OpenOptions,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -16,9 +16,15 @@ use timelens_ipc::{
 
 use super::{
     Maintenance, Refusal, Result, Storage, StorageError,
-    database::{check_integrity, checkpoint, database_files_bytes, full_check, rekey, to_sql_u64},
+    database::{
+        Quarantine, check_integrity, checkpoint, database_files_bytes, full_check, rekey,
+        to_sql_u64,
+    },
     faults::fault,
-    keys::{KeyInUse, key_in_use, load_key, random_key, settle_pending_key, store_pending_key},
+    keys::{
+        KEY_FILE, KeyInUse, key_in_use, load_key, pending_key_path, random_key, settle_pending_key,
+        store_pending_key,
+    },
     snapshot_container::SnapshotWrite,
     staging::remove_file_if_present,
 };
@@ -229,14 +235,12 @@ impl Maintenance<'_> {
             .borrow_mut()
             .clear(self.storage.connection.total_changes());
         self.storage.ensure_writable()?;
-        // An earlier change of the key must be over before another begins: its
-        // pending key may be the only one that opens the database.
-        settle_pending_key(&self.storage.key_path, &self.storage.database_path)?;
-        let old_key = load_key(&self.storage.key_path)?;
+        let key_path = self.storage.settled_key_path()?;
+        let old_key = load_key(&key_path)?;
         let new_key = random_key()?;
         // Stored before anything is deleted, so a full disk or a folder that
         // takes no new file stops here, with the data still whole.
-        store_pending_key(&self.storage.key_path, &new_key)?;
+        store_pending_key(&key_path, &new_key)?;
         let transaction =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Exclusive)?;
         let mut deleted_rows = 0_u64;
@@ -245,14 +249,22 @@ impl Maintenance<'_> {
         }
         transaction.commit()?;
         fault("data_cleared")?;
-        self.storage
-            .connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
-
-        let changed = self.storage.change_key(&old_key, &new_key);
-        // Nothing refers to the images any more, whatever became of the key.
-        self.storage.remove_all_snapshot_files()?;
-        changed?;
+        // The deletion is on disk before the images nothing refers to any more go.
+        // They go before the repack, which on a nearly full disk needs their room.
+        if let Err(error) = self.checkpoint() {
+            eprintln!("the log of the clearing is not folded in yet: {error}");
+        }
+        let images = self.storage.remove_all_snapshot_files();
+        // The rows are zeroed and the pages about to be encrypted anew, so a repack
+        // that fails is no reason to keep the old key.
+        if let Err(error) = fault("repack")
+            .map_err(StorageError::from)
+            .and_then(|()| Ok(self.storage.connection.execute_batch("VACUUM;")?))
+        {
+            eprintln!("repacking the cleared database failed: {error}");
+        }
+        self.storage.change_key(&old_key, &new_key)?;
+        images?;
         check_integrity(&self.storage.connection)?;
         Ok(ClearReport {
             deleted_rows,
@@ -341,9 +353,13 @@ impl Maintenance<'_> {
     }
 
     pub fn verify_integrity(&self) -> Result<()> {
+        // Under a key that was not confirmed, sound pages would read as damaged.
+        if self.storage.quarantine() == Some(Quarantine::KeyUnconfirmed) {
+            return self.storage.ensure_writable();
+        }
         let result = full_check(&self.storage.connection);
         if result.is_err() {
-            self.storage.connection.quarantine();
+            self.storage.connection.quarantine(Quarantine::Damaged);
         }
         result
     }
@@ -367,9 +383,25 @@ impl Maintenance<'_> {
 }
 
 impl Storage {
+    /// The key file, with no earlier change of the key left unfinished: until that
+    /// is over, its pending file may hold the only key that opens the database, and
+    /// another change would write over it.
+    fn settled_key_path(&self) -> Result<PathBuf> {
+        let key_path = self.data_directory.join(KEY_FILE);
+        if let Err(error) = settle_pending_key(&key_path, &self.database_path) {
+            eprintln!("the change of the data key cannot be settled: {error}");
+        }
+        if pending_key_path(&key_path).try_exists()? {
+            return Err(StorageError::Refused(Refusal::KeyChangeUnsettled));
+        }
+        self.key_file.replace(key_path.clone());
+        Ok(key_path)
+    }
+
     /// Encrypt the database with `new_key`, which must already be stored as the
     /// pending key, and make that the dataset's key.
     fn change_key(&self, old_key: &[u8], new_key: &[u8]) -> Result<()> {
+        let key_path = self.key_path();
         {
             // The key file must not change before the database has on disk too.
             let _durable = SnapshotWrite::new(&self.connection)?;
@@ -380,25 +412,31 @@ impl Storage {
                     eprintln!("returning to the previous data key failed: {restore}");
                 }
                 eprintln!("changing the data key failed: {error}");
-                let _ = settle_pending_key(&self.key_path, &self.database_path);
+                let _ = settle_pending_key(&key_path, &self.database_path);
                 return Err(StorageError::Refused(Refusal::KeyChangeFailed));
             }
         }
+        // A crash here: the new key is only in the log.
+        fault("key_changed")?;
         if let Err(error) = checkpoint(&self.connection) {
             eprintln!("the log of the key change is not folded in yet: {error}");
         }
         // SQLCipher does not report a commit that failed, as on a full disk: the file
         // would still have the old key while this connection writes with the new one.
         // So ask the file, and write nothing more unless it answers.
-        let changed = key_in_use(&self.key_path, &self.database_path);
-        if !matches!(changed, Ok((KeyInUse::Pending, _))) {
-            self.connection.quarantine();
+        let changed = fault("confirm_key")
+            .map_err(StorageError::from)
+            .and_then(|()| key_in_use(&key_path, &self.database_path));
+        if !matches!(changed, Ok(KeyInUse::Pending)) {
+            eprintln!("the database does not answer to its new data key: {changed:?}");
+            self.connection.quarantine(Quarantine::KeyUnconfirmed);
             return Err(StorageError::Refused(Refusal::KeyChangeFailed));
         }
         // The key is changed. Only its file is left, and until that is done too every
         // start finds the right one, so this is no reason to call the clearing failed.
-        if let Err(error) = settle_pending_key(&self.key_path, &self.database_path) {
+        if let Err(error) = settle_pending_key(&key_path, &self.database_path) {
             eprintln!("the new data key takes its place at the next start: {error}");
+            self.key_file.replace(pending_key_path(&key_path));
         }
         Ok(())
     }
@@ -758,7 +796,7 @@ mod tests {
         database::open_encrypted,
         faults::{fail_after, fail_at, failed},
         fixtures::{self, event_batch, window_event},
-        keys::{KEY_FILE, PENDING_KEY_FILE},
+        keys::PENDING_KEY_FILE,
         portable::table_names,
     };
     use std::fs;
@@ -1322,15 +1360,116 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_while_the_new_key_is_only_in_the_log_leaves_a_dataset_that_opens() {
+        let (directory, storage) = fixtures::storage();
+        fail_at("key_changed");
+        assert!(storage.maintenance().clear_all().is_err());
+        assert!(failed());
+        let crashed = crashed_copy(directory.path());
+        assert!(
+            crashed
+                .path()
+                .join("timelens.sqlite3-wal")
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        let reopened = Storage::open(crashed.path()).unwrap();
+        assert_eq!(count(&reopened, "window_instances"), 0);
+        reopened.maintenance().verify_integrity().unwrap();
+        assert!(!crashed.path().join(PENDING_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn a_key_change_that_cannot_be_confirmed_stops_writing_and_is_not_called_damage() {
+        let (directory, storage) = fixtures::storage();
+        fail_at("confirm_key");
+        assert!(matches!(
+            storage.maintenance().clear_all(),
+            Err(StorageError::Refused(Refusal::KeyChangeFailed))
+        ));
+        assert!(failed());
+        assert_eq!(storage.quarantine(), Some(Quarantine::KeyUnconfirmed));
+        assert!(storage.record_component_health("core", 3, None).is_err());
+        for refused in [
+            storage.maintenance().clear_all().map(|_| ()),
+            storage.maintenance().verify_integrity(),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(StorageError::Refused(Refusal::KeyChangeFailed))
+            ));
+        }
+        drop(storage);
+        // The next start finds the key and goes on.
+        let reopened = Storage::open(directory.path()).unwrap();
+        assert_eq!(reopened.quarantine(), None);
+        assert_eq!(count(&reopened, "window_instances"), 0);
+        reopened.maintenance().clear_all().unwrap();
+    }
+
+    #[test]
+    fn clearing_never_writes_over_a_pending_key_that_may_be_the_only_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (directory, storage) = fixtures::storage();
+        // The data is under the new key, and its file is not in place yet.
+        fail_after("replace_file", 1);
+        storage.maintenance().clear_all().unwrap();
+        assert!(failed());
+        storage.record_component_health("core", 3, None).unwrap();
+        let pending = directory.path().join(PENDING_KEY_FILE);
+        let key = fs::read(&pending).unwrap();
+        // Another program keeps it from being read for a moment.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&pending)
+            .unwrap();
+        assert!(matches!(
+            storage.maintenance().clear_all(),
+            Err(StorageError::Refused(Refusal::KeyChangeUnsettled))
+        ));
+        assert_eq!(count(&storage, "runtime_health"), 1);
+        drop(held);
+        assert_eq!(fs::read(&pending).unwrap(), key);
+        storage.maintenance().clear_all().unwrap();
+        drop(storage);
+        Storage::open(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn a_disk_with_no_room_to_repack_still_ends_cleared_and_under_a_new_key() {
+        let (directory, storage) = fixtures::storage();
+        storage
+            .snapshots()
+            .store(&crate::snapshot_container::tests::request(
+                1_700_000_000_000,
+                10,
+            ))
+            .unwrap();
+        let old_protected_key = fs::read(directory.path().join(KEY_FILE)).unwrap();
+        fail_at("repack");
+        storage.maintenance().clear_all().unwrap();
+        assert!(failed());
+        assert_ne!(
+            fs::read(directory.path().join(KEY_FILE)).unwrap(),
+            old_protected_key
+        );
+        let images = fs::read_dir(directory.path().join("snapshots"));
+        assert_eq!(images.map_or(0, Iterator::count), 0);
+    }
+
+    #[test]
     fn a_key_change_the_database_refuses_leaves_every_page_under_the_old_key() {
         let (directory, storage) = fixtures::storage();
         storage
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let old_key = load_key(&storage.key_path).unwrap();
+        let old_key = load_key(&storage.key_path()).unwrap();
         let new_key = random_key().unwrap();
-        store_pending_key(&storage.key_path, &new_key).unwrap();
+        store_pending_key(&storage.key_path(), &new_key).unwrap();
         let writer = open_encrypted(&storage.database_path, &old_key, false).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
         assert!(matches!(

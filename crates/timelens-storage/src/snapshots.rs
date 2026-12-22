@@ -206,7 +206,7 @@ impl Storage {
     }
 
     pub(crate) fn reconcile_snapshot_files(&self) -> Result<()> {
-        self.reconcile_snapshot_containers(FileKey::Dataset(&self.key_path))
+        self.reconcile_snapshot_containers(FileKey::Dataset(&self.key_path()))
     }
 
     /// Take in images a restore or a recovery wrote as single files encrypted with

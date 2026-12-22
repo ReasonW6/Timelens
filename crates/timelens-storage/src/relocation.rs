@@ -12,11 +12,15 @@ use timelens_ipc::{
 use super::{
     Refusal, Result, Storage, StorageError, SwitchFailure,
     database::{DATABASE_FILE, shm_path, wal_path},
-    keys::{KEY_FILE, PENDING_KEY_FILE, settle_pending_key},
+    faults::fault,
+    keys::{KEY_FILE, PENDING_KEY_FILE, settled_key_file},
     maintenance::remove_quarantined_collector_state,
     migrations::BACKUP_FILE,
     snapshot_container,
-    staging::{MOVE_STAGE_PREFIX, StageDir, copy_and_sync, partial_path, remove_file_if_present},
+    staging::{
+        MOVE_STAGE_PREFIX, STAGE_MARKER, StageDir, copy_and_sync, partial_path,
+        remove_file_if_present,
+    },
     wide,
 };
 
@@ -170,7 +174,8 @@ impl Storage {
         // The copy takes the database file and one key file, so everything must be
         // in the one and that must be the key it has.
         self.maintenance().checkpoint()?;
-        settle_pending_key(&self.key_path, &self.database_path)?;
+        let key_path = settled_key_file(&self.data_directory.join(KEY_FILE), &self.database_path)?;
+        self.key_file.replace(key_path.clone());
         // Only referenced containers are copied and later removed here, so an old
         // file a postponed deletion cleanup still holds would stay behind for good.
         self.settle_snapshot_files()?;
@@ -192,7 +197,7 @@ impl Storage {
         names.extend(legacy);
         let mut files = vec![
             (self.database_path.clone(), stage.path().join(DATABASE_FILE)),
-            (self.key_path.clone(), stage.path().join(KEY_FILE)),
+            (key_path, stage.path().join(KEY_FILE)),
         ];
         files.extend(names.iter().map(|name| {
             (
@@ -228,18 +233,29 @@ impl Storage {
         }
         progress(RelocationStep::Switching, 0, 1);
         stage.move_contents_into(destination)?;
-        let mut replacement = Storage::open(destination)?;
-        replacement.set_control_directory(&self.control_directory)?;
-        replacement.maintenance().checkpoint()?;
-        if let Err(error) = publish(destination) {
-            return Err(StorageError::Refused(Refusal::SwitchIncomplete {
+        // From here on a whole, checked copy is in the destination, so whatever goes
+        // wrong says where it is.
+        let switched = (|| {
+            fault("open_moved")?;
+            let mut replacement = Storage::open(destination)?;
+            replacement.set_control_directory(&self.control_directory)?;
+            replacement.maintenance().checkpoint()?;
+            Ok(replacement)
+        })()
+        .map_err(|error: StorageError| (SwitchFailure::CopyUnusable, error))
+        .and_then(|replacement| {
+            publish(destination).map_err(|error| (SwitchFailure::of(&error), error))?;
+            Ok(replacement)
+        });
+        let replacement = switched.map_err(|(cause, error)| {
+            eprintln!("switching to the moved dataset failed: {error}");
+            StorageError::Refused(Refusal::SwitchIncomplete {
                 verified_copy: destination.to_path_buf(),
-                cause: SwitchFailure::of(&error),
-            }));
-        }
+                cause,
+            })
+        })?;
         let old = std::mem::replace(self, replacement);
         let old_database = old.database_path.clone();
-        let old_key = old.key_path.clone();
         let old_directory = old.data_directory.clone();
         drop(old);
         // Only known product-owned files are removed. Other files, including user
@@ -249,7 +265,8 @@ impl Storage {
             &old_database,
             &wal_path(&old_database),
             &shm_path(&old_database),
-            &old_key,
+            &old_directory.join(KEY_FILE),
+            &old_directory.join(PENDING_KEY_FILE),
         ] {
             if remove_file_if_present(file).is_err() {
                 residual_files += 1;
@@ -321,6 +338,7 @@ impl Storage {
             COLLECTOR_RESET_REQUEST_FILE,
             COLLECTOR_RESET_PAUSED_FILE,
             timelens_ipc::COLLECTOR_STOP_REQUEST_FILE,
+            STAGE_MARKER,
         ] {
             remove_file_if_present(&directory.join(name))?;
         }
@@ -328,7 +346,7 @@ impl Storage {
             remove_file_if_present(&partial_path(&directory.join(copy)))?;
         }
         remove_quarantined_collector_state(&directory)?;
-        Storage::remove_unfinished_work(&directory);
+        Storage::remove_unfinished_work(&directory)?;
         let _ = fs::remove_dir(directory);
         Ok(())
     }
@@ -342,6 +360,7 @@ mod tests {
         faults::{fail_after, failed},
         fixtures,
         keys::load_key,
+        staging::tests::{left_stage, open_alone},
     };
     #[test]
     fn failed_pointer_publish_preserves_source_and_verified_destination() {
@@ -487,7 +506,7 @@ mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
@@ -502,6 +521,50 @@ mod tests {
         storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap();
         assert!(!source.path().join("snapshots").exists());
         assert_eq!(fs::read_dir(target.join("snapshots")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_move_that_fails_with_the_copy_in_place_says_where_it_is() {
+        let (source, mut storage) = fixtures::storage();
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("new-dataset");
+        fail_after("open_moved", 0);
+        assert!(matches!(
+            storage.relocate(&target, |_| Ok(()), |_, _, _| {}),
+            Err(StorageError::Refused(Refusal::SwitchIncomplete { verified_copy, .. }))
+                if verified_copy == target
+        ));
+        assert!(failed());
+        assert_eq!(storage.data_directory(), source.path());
+        storage.maintenance().verify_integrity().unwrap();
+        assert!(Storage::holds_dataset(&target));
+    }
+
+    #[test]
+    fn a_move_takes_the_key_in_use_even_while_its_file_cannot_be_put_in_place() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (source, mut storage) = fixtures::storage();
+        fail_after("replace_file", 1);
+        storage.maintenance().clear_all().unwrap();
+        assert!(failed());
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(source.path().join(KEY_FILE))
+            .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("moved");
+        // Only the old key file, which is held, stays behind.
+        assert_eq!(
+            storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap(),
+            1
+        );
+        drop(held);
+        assert!(!source.path().join(PENDING_KEY_FILE).exists());
+        assert!(!target.join(PENDING_KEY_FILE).exists());
+        storage.maintenance().verify_integrity().unwrap();
+        drop(storage);
+        Storage::open(&target).unwrap();
     }
 
     #[test]
@@ -546,7 +609,7 @@ mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM collector_runs;")
@@ -598,9 +661,11 @@ mod tests {
         ] {
             fs::write(source.path().join(name), b"a copy").unwrap();
         }
-        let stage = source.path().join("timelens-move-a1B2c3");
-        fs::create_dir(&stage).unwrap();
-        fs::write(stage.join(DATABASE_FILE), b"a copy").unwrap();
+        let stage = left_stage(source.path(), MOVE_STAGE_PREFIX);
+        // Data that is still there must not pass for deleted.
+        let held = open_alone(&stage.join(DATABASE_FILE));
+        assert!(Storage::delete_owned_dataset(source.path()).is_err());
+        drop(held);
         Storage::delete_owned_dataset(source.path()).unwrap();
         assert!(!source.path().exists());
     }

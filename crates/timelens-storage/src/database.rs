@@ -9,33 +9,46 @@ use super::{Refusal, Result, StorageError};
 
 pub(crate) const DATABASE_FILE: &str = "timelens.sqlite3";
 
+/// Why a dataset takes no more writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Quarantine {
+    /// What is stored is damaged: the way on is recovery.
+    Damaged,
+    /// Which key the file ended up with after a change of the key could not be
+    /// confirmed. Nothing is damaged, and the next start finds out.
+    KeyUnconfirmed,
+}
+
 /// Before the next database access, latch corruption reported by any statement.
 /// All storage entrypoints use this connection, including UI operations.
 pub(crate) struct GuardedConnection {
     raw: Connection,
-    quarantined: std::cell::Cell<bool>,
+    quarantined: std::cell::Cell<Option<Quarantine>>,
 }
 
 impl From<Connection> for GuardedConnection {
     fn from(raw: Connection) -> Self {
         Self {
             raw,
-            quarantined: std::cell::Cell::new(false),
+            quarantined: Default::default(),
         }
     }
 }
 
 impl GuardedConnection {
-    pub(crate) fn quarantine(&self) {
-        if !self.quarantined.replace(true) {
+    /// Stop writing. The first reason stays: under a key that was not confirmed,
+    /// sound pages read as damaged ones.
+    pub(crate) fn quarantine(&self, reason: Quarantine) {
+        if self.quarantined.get().is_none() {
+            self.quarantined.set(Some(reason));
             let _ = self.raw.execute_batch("PRAGMA query_only=ON;");
         }
     }
-    pub(crate) fn is_quarantined(&self) -> bool {
+    pub(crate) fn quarantined(&self) -> Option<Quarantine> {
         // SAFETY: `self.raw` owns an open connection, so its handle is valid for this read-only query.
         let code = unsafe { rusqlite::ffi::sqlite3_errcode(self.raw.handle()) };
         if means_damage(code) {
-            self.quarantine();
+            self.quarantine(Quarantine::Damaged);
         }
         self.quarantined.get()
     }
@@ -44,14 +57,14 @@ impl GuardedConnection {
 impl std::ops::Deref for GuardedConnection {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        self.is_quarantined();
+        self.quarantined();
         &self.raw
     }
 }
 
 impl std::ops::DerefMut for GuardedConnection {
     fn deref_mut(&mut self) -> &mut Connection {
-        self.is_quarantined();
+        self.quarantined();
         &mut self.raw
     }
 }
@@ -270,7 +283,7 @@ mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM collector_runs;")

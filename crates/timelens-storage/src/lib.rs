@@ -41,6 +41,7 @@ pub use views::{
 };
 
 pub use coverage::CoverageGap;
+pub use database::Quarantine;
 pub use ingest::WindowBatchOutcome;
 pub use maintenance::{ClearReport, RetentionPolicy, RetentionReport};
 pub use snapshots::{
@@ -57,7 +58,7 @@ use std::{
 };
 
 use database::{DATABASE_FILE, GuardedConnection, cipher_version, open_encrypted, schema_version};
-use keys::{KEY_FILE, load_effective_key, load_or_create_key, settle_pending_key};
+use keys::{KEY_FILE, key_file_in_use, load_key, load_or_create_key, settled_key_file};
 use migrations::{
     BACKUP_FILE, LATEST_SCHEMA_VERSION, MIGRATIONS, inspect_database, migrate_database,
     recover_interrupted_migration,
@@ -131,7 +132,9 @@ pub struct Storage {
     connection: GuardedConnection,
     data_directory: PathBuf,
     control_directory: PathBuf,
-    key_path: PathBuf,
+    /// The file that holds the data key: the pending one while a finished change of
+    /// the key could not put it in its place yet.
+    key_file: std::cell::RefCell<PathBuf>,
     database_path: PathBuf,
     cipher_version: String,
 }
@@ -140,11 +143,10 @@ impl Storage {
     pub fn open(data_directory: impl AsRef<Path>) -> Result<Self> {
         let data_directory = data_directory.as_ref();
         fs::create_dir_all(data_directory)?;
-        let key_path = data_directory.join(KEY_FILE);
         let database_path = data_directory.join(DATABASE_FILE);
         let backup_path = data_directory.join(BACKUP_FILE);
         // First of all: until this is done, the key may not be the database's.
-        settle_pending_key(&key_path, &database_path)?;
+        let key_path = settled_key_file(&data_directory.join(KEY_FILE), &database_path)?;
         if database_path.exists() && !key_path.exists() {
             return Err(StorageError::InvalidKeyFile);
         }
@@ -164,7 +166,7 @@ impl Storage {
             connection: connection.into(),
             data_directory: data_directory.to_owned(),
             control_directory: data_directory.to_owned(),
-            key_path,
+            key_file: key_path.into(),
             database_path,
             cipher_version,
         };
@@ -177,13 +179,14 @@ impl Storage {
         Ok(storage)
     }
 
-    /// Open a dataset only to look at it: nothing is created, migrated, settled or
-    /// cleaned up, and writing fails. It must already have this version's schema.
+    /// Open a dataset only to look at it: nothing in it is created, migrated, settled
+    /// or cleaned up, and writing fails. Only SQLite's own `-shm` and an empty `-wal`
+    /// may appear beside the database. It must already have this version's schema.
     pub fn open_read_only(data_directory: impl AsRef<Path>) -> Result<Self> {
         let data_directory = data_directory.as_ref();
-        let key_path = data_directory.join(KEY_FILE);
         let database_path = data_directory.join(DATABASE_FILE);
-        let key = load_effective_key(&key_path, &database_path)?;
+        let key_path = key_file_in_use(&data_directory.join(KEY_FILE), &database_path)?;
+        let key = load_key(&key_path)?;
         let connection = open_encrypted(&database_path, &key, true)?;
         connection.execute_batch("PRAGMA query_only = ON;")?;
         let found = schema_version(&connection)?;
@@ -206,7 +209,7 @@ impl Storage {
             connection: connection.into(),
             data_directory: data_directory.to_owned(),
             control_directory: data_directory.to_owned(),
-            key_path,
+            key_file: key_path.into(),
             database_path,
         })
     }
@@ -221,6 +224,11 @@ impl Storage {
 
     pub fn database_path(&self) -> &Path {
         &self.database_path
+    }
+
+    /// The file that holds the key the database is encrypted with.
+    pub(crate) fn key_path(&self) -> PathBuf {
+        self.key_file.borrow().clone()
     }
 
     pub fn record_component_health(
@@ -276,7 +284,12 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::contains_bytes;
+    use crate::{
+        faults::{fail_after, failed},
+        fixtures::contains_bytes,
+        keys::PENDING_KEY_FILE,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn creates_reopens_and_encrypts_the_database() {
@@ -355,6 +368,69 @@ mod tests {
         assert!(looked.record_component_health("core", 1, None).is_err());
         drop(looked);
         assert_eq!(contents(directory.path()), before);
+    }
+
+    #[test]
+    fn looking_reads_what_is_only_in_the_log_and_leaves_it_there() {
+        let (directory, storage) = crate::fixtures::storage();
+        let expected = storage.timeline().between(1000, 6000).unwrap();
+        // The files as they are while the log is not folded in yet.
+        let copy = tempfile::tempdir().unwrap();
+        for (path, bytes) in contents(directory.path()) {
+            let name = path.strip_prefix(directory.path()).unwrap();
+            fs::create_dir_all(copy.path().join(name).parent().unwrap()).unwrap();
+            fs::write(copy.path().join(name), bytes).unwrap();
+        }
+        let before = contents(copy.path());
+        assert!(before.iter().any(|(path, bytes)| {
+            path.to_string_lossy().ends_with("-wal") && !bytes.is_empty()
+        }));
+        let looked = Storage::open_read_only(copy.path()).unwrap();
+        assert_eq!(
+            looked.timeline().between(1000, 6000).unwrap().applications,
+            expected.applications
+        );
+        drop(looked);
+        assert_eq!(contents(copy.path()), before);
+    }
+
+    #[test]
+    fn a_key_file_that_cannot_be_replaced_does_not_keep_the_dataset_from_opening() {
+        let (directory, storage) = crate::fixtures::storage();
+        // The change of the key is done but for the last step, putting its file in place.
+        fail_after("replace_file", 1);
+        storage.maintenance().clear_all().unwrap();
+        assert!(failed());
+        drop(storage);
+        // Another program holds the old key file, start after start.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(directory.path().join(KEY_FILE))
+            .unwrap();
+        let request = crate::snapshot_container::tests::request(1_700_000_000_000, 10);
+        for _ in 0..2 {
+            assert!(
+                Storage::pending_upgrade(directory.path())
+                    .unwrap()
+                    .is_none()
+            );
+            let storage = Storage::open(directory.path()).unwrap();
+            assert!(directory.path().join(PENDING_KEY_FILE).exists());
+            storage.record_component_health("core", 1, None).unwrap();
+            storage.snapshots().store(&request).unwrap();
+        }
+        drop(held);
+        let storage = Storage::open(directory.path()).unwrap();
+        assert!(!directory.path().join(PENDING_KEY_FILE).exists());
+        // What was stored meanwhile is under the key that is the dataset's now.
+        let slot = storage
+            .connection
+            .query_row("SELECT MIN(slot_id) FROM snapshot_slots", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        storage.snapshots().load_image(slot).unwrap();
     }
 
     #[test]

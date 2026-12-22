@@ -4,18 +4,27 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
-use tempfile::TempDir;
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
-use super::{Result, Storage, faults::fault, keys::is_unfinished_key_file, wide};
+use super::{
+    Result, Storage,
+    database::DATABASE_FILE,
+    faults::fault,
+    keys::{KEY_FILE, is_unfinished_key_file},
+    relocation::owned_snapshot_name,
+    snapshot_container::owned_container_name,
+    wide,
+};
 
 // The names of the folders a dataset is put together in, in front of a random
-// part. A process that ends midway leaves such a folder behind.
+// part. A process that ends midway leaves such a folder behind, and its
+// `STAGE_MARKER` tells it from one the user made.
 
 /// A restore's unpacked backup, beside the data directory or in the control
 /// directory, until it is checked and installed.
@@ -34,50 +43,174 @@ const STAGE_PREFIXES: &[&str] = &[
     RECOVERED_STAGE_PREFIX,
 ];
 
-/// Whether `name` is one of these folders. The parent is often a folder of the
-/// user's, so only the exact shape of a name made here counts.
-fn is_stage_name(name: &str) -> bool {
-    STAGE_PREFIXES.iter().any(|prefix| {
-        name.strip_prefix(prefix).is_some_and(|random| {
-            random.len() == STAGE_RANDOM_BYTES && random.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
+/// How long the random part of a stage's name is.
+const STAGE_RANDOM_BYTES: usize = 6;
+
+/// The random part of `name` when it has the shape of a stage's.
+fn stage_random<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    name.strip_prefix(prefix).filter(|random| {
+        random.len() == STAGE_RANDOM_BYTES && random.bytes().all(|b| b.is_ascii_alphanumeric())
     })
 }
 
-/// How long the random part of a stage's name is.
-const STAGE_RANDOM_BYTES: usize = 6;
+/// The file in every stage that says it is one. The stage keeps it open for itself
+/// alone, so nobody takes work that is still going on for left over, such as that
+/// of another Windows user whose data is in the same folder.
+pub(crate) const STAGE_MARKER: &str = "timelens-unfinished.txt";
+
+/// What the marker says. It names its stage, so a folder renamed to be kept, or
+/// one that has become a dataset, is no stage any more.
+fn marker_text(stage: &str) -> String {
+    format!("Timelens unfinished work v1\n{stage}\n")
+}
+
+fn open_marker(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    options.share_mode(0).open(path.join(STAGE_MARKER))
+}
+
+/// Remove the folder `stage` if it is a stage nobody works in any more. The
+/// folders around it are the user's, so one that cannot be told for sure stays.
+fn remove_left_stage(stage: &Path, name: &str) -> io::Result<()> {
+    let marker = match open_marker(stage, OpenOptions::new().read(true)) {
+        Ok(marker) => marker,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if stage_random(name, RESTORE_STAGE_PREFIX).is_some_and(looks_random)
+                && holds_only_a_restore(stage)?
+            {
+                fs::remove_dir_all(stage)?;
+                eprintln!("removed what an earlier version left: {}", stage.display());
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    // Read as text, anything else is somebody's own file.
+    if (&marker).take(1024).read_to_string(&mut text).is_err() || text != marker_text(name) {
+        return Ok(());
+    }
+    clear_stage(stage)?;
+    drop(marker);
+    fs::remove_file(stage.join(STAGE_MARKER))?;
+    fs::remove_dir(stage)?;
+    eprintln!("removed unfinished work: {}", stage.display());
+    Ok(())
+}
+
+/// Remove everything in `stage` but its marker, which goes last: a stage that can
+/// only be removed in part is still one.
+fn clear_stage(stage: &Path) -> io::Result<()> {
+    let mut result = Ok(());
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        if entry.file_name() == STAGE_MARKER {
+            continue;
+        }
+        result = result.and(if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        });
+    }
+    result
+}
+
+/// Whether six letters and digits read as made at random and not as a word, a
+/// year and month or a numbered name. A few random ones do not either and stay.
+fn looks_random(random: &str) -> bool {
+    let changes = random
+        .as_bytes()
+        .windows(2)
+        .filter(|pair| {
+            pair[0].is_ascii_digit() != pair[1].is_ascii_digit()
+                || (pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+        })
+        .count();
+    changes >= 2
+}
+
+/// Whether a folder without a marker holds what a restore of an earlier version
+/// unpacked and nothing else. A dataset that was ever opened, and so a copy
+/// somebody made of one, also has its collection policy.
+fn holds_only_a_restore(stage: &Path) -> io::Result<bool> {
+    let mut any = false;
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let ours = match name.to_str() {
+            Some("snapshots") if kind.is_dir() => {
+                let mut images = fs::read_dir(entry.path())?;
+                images.try_fold(true, |ours, image| {
+                    let image = image?;
+                    let file = image.file_type()?.is_file();
+                    Ok::<_, io::Error>(
+                        ours && file
+                            && image.file_name().to_str().is_some_and(|name| {
+                                owned_snapshot_name(name) || owned_container_name(name)
+                            }),
+                    )
+                })?
+            }
+            Some(name) if kind.is_file() => {
+                name == KEY_FILE
+                    || name
+                        .strip_prefix(DATABASE_FILE)
+                        .is_some_and(|rest| matches!(rest, "" | "-wal" | "-shm" | "-journal"))
+            }
+            _ => false,
+        };
+        if !ours {
+            return Ok(false);
+        }
+        any = true;
+    }
+    Ok(any)
+}
+
+/// Whether the disk or share `path` is on is there just now.
+fn disk_is_connected(path: &Path) -> bool {
+    path.ancestors().last().is_some_and(Path::exists)
+}
 
 impl Storage {
     /// Remove what a process that ended midway left unfinished directly inside
     /// `directory`: folders a restore, a move or a recovery put a dataset together
-    /// in, which hold a whole copy with its key, and half-written key files. Only
-    /// for when no such work can be running. Returns whether all of it is gone.
-    pub fn remove_unfinished_work(directory: &Path) -> bool {
+    /// in, which hold a whole copy with its key, and half-written key files. Work
+    /// that is still going on is left alone. An error is the first thing that could
+    /// not be removed, after trying all of them; `false` means that the disk is not
+    /// connected, so nobody can tell.
+    pub fn remove_unfinished_work(directory: &Path) -> io::Result<bool> {
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
-            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+            Err(error) if !disk_is_connected(directory) => {
+                eprintln!("{} is not connected: {error}", directory.display());
+                return Ok(false);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
         };
-        let mut gone = true;
+        let mut result = Ok(true);
         for entry in entries {
-            let Ok(entry) = entry else {
-                gone = false;
-                continue;
-            };
+            let entry = entry?;
             let name = entry.file_name();
             // Links are neither, so nothing outside the folder is ever followed.
             let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else {
                 continue;
             };
-            let removed = if kind.is_dir() && is_stage_name(name) {
-                fs::remove_dir_all(entry.path())
+            let removed = if kind.is_dir()
+                && STAGE_PREFIXES
+                    .iter()
+                    .any(|prefix| stage_random(name, prefix).is_some())
+            {
+                remove_left_stage(&entry.path(), name)
             } else if kind.is_file() && is_unfinished_key_file(name) {
                 fs::remove_file(entry.path())
             } else {
                 continue;
             };
-            gone &= removed.is_ok();
+            result = result.and_then(|gone| removed.map(|()| gone));
         }
-        gone
+        result
     }
 }
 
@@ -226,20 +359,34 @@ pub(crate) fn remove_file_if_present(path: &Path) -> Result<()> {
 
 /// A folder a dataset is put together in before it moves to its place. It is
 /// removed when dropped, with whatever it still holds.
-pub(crate) struct StageDir(TempDir);
+pub(crate) struct StageDir {
+    path: PathBuf,
+    /// Open for as long as the folder is a stage.
+    marker: Option<File>,
+}
 
 impl StageDir {
     pub(crate) fn new(parent: &Path, prefix: &str) -> Result<Self> {
-        Ok(Self(
-            tempfile::Builder::new()
-                .prefix(prefix)
-                .rand_bytes(STAGE_RANDOM_BYTES)
-                .tempdir_in(parent)?,
-        ))
+        let folder = tempfile::Builder::new()
+            .prefix(prefix)
+            .rand_bytes(STAGE_RANDOM_BYTES)
+            .tempdir_in(parent)?;
+        let name = folder.path().file_name().unwrap_or_default();
+        let text = marker_text(&name.to_string_lossy());
+        let mut marker = open_marker(
+            folder.path(),
+            OpenOptions::new().write(true).create_new(true),
+        )?;
+        marker.write_all(text.as_bytes())?;
+        marker.sync_all()?;
+        Ok(Self {
+            path: folder.keep(),
+            marker: Some(marker),
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        self.0.path()
+        &self.path
     }
 
     /// Move everything the stage holds into the existing folder `destination`. A
@@ -248,6 +395,7 @@ impl StageDir {
         let stage = self.path();
         let names = fs::read_dir(stage)?
             .map(|entry| entry.map(|entry| entry.file_name()))
+            .filter(|name| !matches!(name, Ok(name) if name == STAGE_MARKER))
             .collect::<io::Result<Vec<_>>>()?;
         for (index, name) in names.iter().enumerate() {
             let moved = fault("move_stage_entry")
@@ -263,20 +411,32 @@ impl StageDir {
     }
 
     /// Turn the stage itself into the folder `destination`, which must not exist.
-    pub(crate) fn become_directory(self, destination: &Path) -> Result<()> {
+    pub(crate) fn become_directory(mut self, destination: &Path) -> Result<()> {
         fault("rename_stage")?;
-        fs::rename(self.path(), destination)?;
-        // Nothing is left under the stage's own name to remove.
-        let _ = self.0.keep();
+        // Windows renames no folder with an open file in it. Closed, the marker still
+        // names the stage, so it says nothing about the folder under its new name.
+        self.marker = None;
+        fs::rename(&self.path, destination)?;
+        let _ = fs::remove_file(destination.join(STAGE_MARKER));
         Ok(())
     }
 }
 
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        // What cannot be removed now keeps its marker, and the next start tries again.
+        if clear_stage(&self.path).is_ok() {
+            self.marker = None;
+            let _ = fs::remove_file(self.path.join(STAGE_MARKER));
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::faults::{fail_after, fail_at, failed};
-    use std::os::windows::fs::OpenOptionsExt;
 
     fn names(directory: &Path) -> Vec<String> {
         let mut names = fs::read_dir(directory)
@@ -363,7 +523,7 @@ mod tests {
         assert!(stage.move_contents_into(&destination).is_err());
         assert!(failed());
         assert_eq!(names(&destination), [""; 0]);
-        assert_eq!(names(stage.path()), ["a", "b", "c"]);
+        assert_eq!(names(stage.path()), ["a", "b", "c", STAGE_MARKER]);
         drop(stage);
         assert_eq!(names(directory.path()), ["destination"]);
     }
@@ -386,43 +546,154 @@ mod tests {
         assert_eq!(names(&destination), ["a"]);
     }
 
+    /// A stage as a process that ends midway leaves it, with a dataset in it.
+    pub(crate) fn left_stage(parent: &Path, prefix: &str) -> PathBuf {
+        let mut stage = StageDir::new(parent, prefix).unwrap();
+        fs::write(stage.path().join(DATABASE_FILE), b"data").unwrap();
+        fs::create_dir(stage.path().join("snapshots")).unwrap();
+        stage.marker = None;
+        let path = stage.path.clone();
+        std::mem::forget(stage);
+        path
+    }
+
+    /// Open the file at `path` as a program does that shares it with nobody.
+    pub(crate) fn open_alone(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
     #[test]
     fn unfinished_work_is_removed_and_nothing_that_only_looks_like_it() {
         let directory = tempfile::tempdir().unwrap();
-        let make = |name: &str| {
-            let folder = directory.path().join(name);
-            fs::create_dir(&folder).unwrap();
-            fs::write(folder.join("data-key.dpapi"), b"key").unwrap();
-        };
         for prefix in STAGE_PREFIXES {
-            // Left behind the way a process that ends leaves it.
-            let stage = StageDir::new(directory.path(), prefix).unwrap();
-            fs::write(stage.path().join("timelens.sqlite3"), b"data").unwrap();
-            let _ = stage.0.keep();
+            left_stage(directory.path(), prefix);
         }
         for name in ["data-key.dpapi.new.41", "data-key.dpapi.next.new.41"] {
             fs::write(directory.path().join(name), b"key").unwrap();
         }
-        let kept = [
+        // Folders of the user's own, whose names fit by chance or by design.
+        for name in [
+            "timelens-move-202612",
+            "timelens-move-a1B2c3",
+            "timelens-move-my-old-folder",
+            "timelens-recovered-backup",
+            "timelens-restore-",
+        ] {
+            fs::create_dir(directory.path().join(name)).unwrap();
+            fs::write(directory.path().join(name).join(KEY_FILE), b"key").unwrap();
+        }
+        // A stage somebody renamed to keep.
+        fs::rename(
+            left_stage(directory.path(), RESTORE_STAGE_PREFIX),
+            directory.path().join("timelens-restore-k3Ep1t"),
+        )
+        .unwrap();
+        for name in [
             "data-key.dpapi",
             "data-key.dpapi.new.mine",
             "data-key.dpapi.next",
             "timelens-move-abcdef",
-            "timelens-move-my-old-folder",
-            "timelens-restore-",
-        ];
-        for name in kept {
-            if name.starts_with("timelens-move-my") || name.ends_with('-') {
-                make(name);
-            } else {
-                // A file named like a stage is not one.
-                fs::write(directory.path().join(name), b"kept").unwrap();
-            }
+        ] {
+            fs::write(directory.path().join(name), b"kept").unwrap();
         }
-        assert!(Storage::remove_unfinished_work(directory.path()));
-        assert_eq!(names(directory.path()), kept);
-        assert!(Storage::remove_unfinished_work(
-            &directory.path().join("missing")
-        ));
+        assert!(Storage::remove_unfinished_work(directory.path()).unwrap());
+        assert_eq!(
+            names(directory.path()),
+            [
+                "data-key.dpapi",
+                "data-key.dpapi.new.mine",
+                "data-key.dpapi.next",
+                "timelens-move-202612",
+                "timelens-move-a1B2c3",
+                "timelens-move-abcdef",
+                "timelens-move-my-old-folder",
+                "timelens-recovered-backup",
+                "timelens-restore-",
+                "timelens-restore-k3Ep1t",
+            ]
+        );
+        assert!(Storage::remove_unfinished_work(&directory.path().join("missing")).unwrap());
+    }
+
+    #[test]
+    fn a_restore_an_earlier_version_left_is_removed_and_a_copy_of_a_dataset_is_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let make = |name: &str, extra: Option<&str>| {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(folder.join("snapshots")).unwrap();
+            for file in [
+                DATABASE_FILE,
+                "timelens.sqlite3-wal",
+                KEY_FILE,
+                "snapshots/0123456789abcdef0123456789abcdef.tlsday",
+            ]
+            .into_iter()
+            .chain(extra)
+            {
+                fs::write(folder.join(file), b"data").unwrap();
+            }
+        };
+        make("timelens-restore-a1B2c3", None);
+        let kept = [
+            // Names a person gives, whatever is inside.
+            ("timelens-restore-202612", None),
+            ("timelens-restore-Monday", None),
+            ("timelens-restore-backup", None),
+            ("timelens-restore-data01", None),
+            // Anything a restore never unpacked.
+            (
+                "timelens-restore-x9Yz1a",
+                Some(timelens_ipc::privacy::POLICY_FILE),
+            ),
+            ("timelens-restore-x9Yz1b", Some("notes.txt")),
+            ("timelens-restore-x9Yz1c", Some("snapshots/holiday.png")),
+        ];
+        for (name, extra) in kept {
+            make(name, extra);
+        }
+        assert!(Storage::remove_unfinished_work(directory.path()).unwrap());
+        assert_eq!(names(directory.path()), kept.map(|(name, _)| name));
+        for (name, _) in kept {
+            assert!(directory.path().join(name).join(DATABASE_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn work_that_is_still_going_on_is_left_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let stage = StageDir::new(directory.path(), RESTORE_STAGE_PREFIX).unwrap();
+        fs::write(stage.path().join(DATABASE_FILE), b"data").unwrap();
+        assert!(Storage::remove_unfinished_work(directory.path()).is_err());
+        assert!(stage.path().join(DATABASE_FILE).exists());
+        drop(stage);
+        assert_eq!(names(directory.path()), [""; 0]);
+    }
+
+    #[test]
+    fn a_stage_that_can_only_be_removed_in_part_is_removed_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = left_stage(directory.path(), RECOVERED_STAGE_PREFIX);
+        let held = open_alone(&path.join(DATABASE_FILE));
+        assert!(Storage::remove_unfinished_work(directory.path()).is_err());
+        assert_eq!(names(&path), [STAGE_MARKER, DATABASE_FILE]);
+        drop(held);
+        assert!(Storage::remove_unfinished_work(directory.path()).unwrap());
+        assert_eq!(names(directory.path()), [""; 0]);
+    }
+
+    #[test]
+    fn a_disk_that_is_not_connected_is_not_taken_for_clean() {
+        let missing = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| format!("{}:\\", char::from(letter)))
+            .find(|root| !Path::new(root).exists())
+            .unwrap();
+        for directory in [missing.clone(), format!("{missing}Timelens")] {
+            assert!(!Storage::remove_unfinished_work(Path::new(&directory)).unwrap());
+        }
     }
 }

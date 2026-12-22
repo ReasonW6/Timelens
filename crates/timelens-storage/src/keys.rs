@@ -8,6 +8,7 @@
 //! still opens with one of the two; [`settle_pending_key`] finds out which.
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     ptr::null_mut,
 };
@@ -104,52 +105,68 @@ pub(crate) fn store_pending_key(key_path: &Path, key: &[u8]) -> Result<()> {
 }
 
 /// Finish or undo a key change that was cut short, by which key the database
-/// opens with. Where that cannot tell, both files stay as they are.
+/// opens with. Where that cannot tell, both files stay as they are. Until the
+/// pending file is gone, [`key_file_in_use`] says which of the two counts.
 pub(crate) fn settle_pending_key(key_path: &Path, database_path: &Path) -> Result<()> {
     let pending = pending_key_path(key_path);
     if !pending.try_exists()? {
         return Ok(());
     }
-    match key_in_use(key_path, database_path)?.0 {
+    match key_in_use(key_path, database_path)? {
         KeyInUse::Current => remove_file_if_present(&pending),
         KeyInUse::Pending => Ok(replace_file(&pending, key_path)?),
         KeyInUse::Neither => Ok(()),
     }
 }
 
-/// The key the database opens with, without settling anything on disk.
-pub(crate) fn load_effective_key(
-    key_path: &Path,
-    database_path: &Path,
-) -> Result<Zeroizing<Vec<u8>>> {
-    if pending_key_path(key_path).try_exists()?
-        && let (KeyInUse::Pending, Some(key)) = key_in_use(key_path, database_path)?
-    {
-        return Ok(key);
+/// The file that holds the key the database opens with, without settling
+/// anything on disk. Where nothing can be told, it is the current key's.
+pub(crate) fn key_file_in_use(key_path: &Path, database_path: &Path) -> Result<PathBuf> {
+    let pending = pending_key_path(key_path);
+    if pending.try_exists()? && key_in_use(key_path, database_path)? == KeyInUse::Pending {
+        return Ok(pending);
     }
-    load_key(key_path)
+    Ok(key_path.to_owned())
 }
 
-/// Which stored key the database opens with, and that key.
-pub(crate) fn key_in_use(
-    key_path: &Path,
-    database_path: &Path,
-) -> Result<(KeyInUse, Option<Zeroizing<Vec<u8>>>)> {
-    if !database_path.metadata().is_ok_and(|file| file.len() > 0) {
-        return Ok((KeyInUse::Neither, None));
+/// Settle a key change that was cut short, then say which file holds the key.
+/// Settling only tidies up: a key file that is read-only or held by another
+/// program can stop it, and the database opens all the same.
+pub(crate) fn settled_key_file(key_path: &Path, database_path: &Path) -> Result<PathBuf> {
+    if let Err(error) = settle_pending_key(key_path, database_path) {
+        eprintln!("the change of the data key is not settled yet: {error}");
     }
+    key_file_in_use(key_path, database_path)
+}
+
+/// Which stored key the database opens with.
+pub(crate) fn key_in_use(key_path: &Path, database_path: &Path) -> Result<KeyInUse> {
+    if !database_path.metadata().is_ok_and(|file| file.len() > 0) {
+        return Ok(KeyInUse::Neither);
+    }
+    let mut unread = None;
     for (path, answer) in [
         (key_path.to_owned(), KeyInUse::Current),
         (pending_key_path(key_path), KeyInUse::Pending),
     ] {
-        // A key file that cannot be read opens nothing.
-        if let Ok(key) = load_key(&path)
-            && opens_with(database_path, &key)?
-        {
-            return Ok((answer, Some(key)));
+        match load_key(&path) {
+            Ok(key) => {
+                if opens_with(database_path, &key)? {
+                    return Ok(answer);
+                }
+            }
+            // A file that is missing or torn opens nothing.
+            Err(StorageError::InvalidKeyFile) => {}
+            Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+            // One that cannot be read just now may be the very key in use, so
+            // nobody may take it for useless.
+            Err(error) => unread = Some(error),
         }
     }
-    Ok((KeyInUse::Neither, None))
+    match unread {
+        Some(error) => Err(error),
+        None => Ok(KeyInUse::Neither),
+    }
 }
 
 fn write_key_file(path: &Path, key: &[u8]) -> Result<()> {
@@ -196,6 +213,7 @@ mod tests {
         faults::{fail_at, failed},
         fixtures::contains_bytes,
     };
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
 
     #[test]
     fn the_key_file_does_not_show_the_key() {
@@ -229,10 +247,8 @@ mod tests {
             let (key_path, database_path, keys) = changing(directory.path(), changed);
             let expected = &keys[usize::from(changed)];
             // Looking does not settle anything.
-            assert_eq!(
-                *load_effective_key(&key_path, &database_path).unwrap(),
-                **expected
-            );
+            let file = key_file_in_use(&key_path, &database_path).unwrap();
+            assert_eq!(*load_key(&file).unwrap(), **expected);
             assert!(pending_key_path(&key_path).exists());
             settle_pending_key(&key_path, &database_path).unwrap();
             assert_eq!(*load_key(&key_path).unwrap(), **expected);
@@ -251,6 +267,26 @@ mod tests {
         // Even with the current key file unreadable, the pending one is found.
         fs::write(&key_path, b"torn").unwrap();
         settle_pending_key(&key_path, &database_path).unwrap();
+        assert_eq!(*load_key(&key_path).unwrap(), *keys[1]);
+    }
+
+    #[test]
+    fn a_pending_key_that_cannot_be_read_just_now_is_not_taken_for_useless() {
+        let directory = tempfile::tempdir().unwrap();
+        let (key_path, database_path, keys) = changing(directory.path(), true);
+        let pending = pending_key_path(&key_path);
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&pending)
+            .unwrap();
+        assert!(key_in_use(&key_path, &database_path).is_err());
+        assert!(settle_pending_key(&key_path, &database_path).is_err());
+        drop(held);
+        assert_eq!(
+            settled_key_file(&key_path, &database_path).unwrap(),
+            key_path
+        );
         assert_eq!(*load_key(&key_path).unwrap(), *keys[1]);
     }
 

@@ -19,8 +19,8 @@ use super::{
     Backup, Refusal, Result, Storage, StorageError,
     crypto::{encrypt_snapshot, random_snapshot_file_name, sha256},
     database::{
-        DATABASE_FILE, cipher_version, full_check, open_encrypted, row_u64, schema_version,
-        with_raw_key,
+        DATABASE_FILE, Quarantine, cipher_version, full_check, open_encrypted, row_u64,
+        schema_version, with_raw_key,
     },
     keys::{KEY_FILE, load_key, load_or_create_key, random_key},
     migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS},
@@ -137,13 +137,20 @@ impl Storage {
         &self.data_directory
     }
     pub fn is_quarantined(&self) -> bool {
-        self.connection.is_quarantined()
+        self.quarantine().is_some()
+    }
+    /// Why the dataset takes no more writes, if it does not.
+    pub fn quarantine(&self) -> Option<Quarantine> {
+        self.connection.quarantined()
     }
     pub(crate) fn ensure_writable(&self) -> Result<()> {
-        if self.is_quarantined() {
-            return Err(StorageError::Refused(Refusal::Quarantined));
+        match self.quarantine() {
+            None => Ok(()),
+            Some(Quarantine::Damaged) => Err(StorageError::Refused(Refusal::Quarantined)),
+            Some(Quarantine::KeyUnconfirmed) => {
+                Err(StorageError::Refused(Refusal::KeyChangeFailed))
+            }
         }
-        Ok(())
     }
 
     /// All validation happens before this returns. Stage contents are encrypted with
@@ -260,7 +267,7 @@ impl Storage {
             connection: open_encrypted(&database, &key, false)?.into(),
             data_directory: directory.path().into(),
             control_directory: directory.path().into(),
-            key_path: directory.path().join(KEY_FILE),
+            key_file: directory.path().join(KEY_FILE).into(),
             database_path: database,
             cipher_version,
         };
@@ -486,7 +493,7 @@ impl Backup<'_> {
             return Err(StorageError::Refused(Refusal::ReplaceNeedsConfirmation));
         }
         prepared.storage.verify_snapshot_containers()?;
-        let stage_key = load_key(&prepared.storage.key_path)?;
+        let stage_key = load_key(&prepared.storage.key_path())?;
         fs::create_dir_all(self.storage.snapshot_directory())?;
         let containers = prepared
             .storage
@@ -532,7 +539,7 @@ impl Backup<'_> {
                 snapshot_container::read_payload(
                     &prepared.storage.connection,
                     &self.storage.snapshot_directory(),
-                    FileKey::Dataset(&prepared.storage.key_path),
+                    FileKey::Dataset(&prepared.storage.key_path()),
                     blob,
                     Some(id),
                 )?;
@@ -589,11 +596,28 @@ impl Backup<'_> {
             let _ = self.storage.reconcile_snapshot_files();
         }
         replace?;
-        detach?;
-        self.storage.maintenance().checkpoint()?;
-        self.storage.reconcile_snapshot_files()?;
-        self.storage.collection().sync_policy()?;
-        Ok(())
+        // The dataset is replaced. What is left only tidies up and the next start
+        // does it too, so none of it may make the restore look undone.
+        for (step, result) in [
+            (
+                "letting go of the backup",
+                detach.map_err(StorageError::from),
+            ),
+            (
+                "folding the log in",
+                self.storage.maintenance().checkpoint(),
+            ),
+            (
+                "removing the previous images",
+                self.storage.reconcile_snapshot_files(),
+            ),
+        ] {
+            if let Err(error) = result {
+                eprintln!("after the restore, {step} failed: {error}");
+            }
+        }
+        // But until this one is done the collector goes by the previous rules.
+        self.storage.collection().sync_policy()
     }
 
     /// Exports the statistics of a range: each application's time and input,
@@ -741,8 +765,8 @@ mod tests {
             source.timeline().between(1000, 6000).unwrap().applications
         );
         assert_ne!(
-            *load_key(&target.key_path).unwrap(),
-            *load_key(&source.key_path).unwrap()
+            *load_key(&target.key_path()).unwrap(),
+            *load_key(&source.key_path()).unwrap()
         );
         assert!(
             !fs::read(target.database_path())
@@ -760,6 +784,44 @@ mod tests {
         let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
         target.backup().replace(prepared, true).unwrap();
         target.maintenance().verify_integrity().unwrap();
+    }
+    #[test]
+    fn a_restore_that_is_committed_is_not_called_undone_when_a_reader_holds_up_the_log() {
+        let (_source, mut source) = fixtures::storage();
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut target = Storage::open(directory.path()).unwrap();
+        target
+            .connection
+            .execute_batch("PRAGMA busy_timeout=0")
+            .unwrap();
+        let key = load_key(&target.key_path()).unwrap();
+        let reader = open_encrypted(&target.database_path, &key, true).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM collector_runs;")
+            .unwrap();
+        // The next start would write it again, but the collector reads it before.
+        let policy = directory.path().join(timelens_ipc::privacy::POLICY_FILE);
+        fs::remove_file(&policy).unwrap();
+        let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
+        target.backup().replace(prepared, false).unwrap();
+        assert!(target.maintenance().checkpoint().is_err());
+        assert!(policy.exists());
+        assert_eq!(
+            target.timeline().between(1000, 6000).unwrap().applications,
+            source.timeline().between(1000, 6000).unwrap().applications
+        );
     }
     #[test]
     fn password_and_tampering_fail_before_replacement() {

@@ -36,6 +36,8 @@ pub enum Refusal {
     CollectorDidNotPause,
     /// The data is cleared but still under the old data key; restart and clear again.
     KeyChangeFailed,
+    /// An earlier change of the data key could not be finished, so nothing was cleared.
+    KeyChangeUnsettled,
     /// Database integrity check failed.
     DatabaseIntegrityFailed,
     /// Database referential integrity check failed.
@@ -156,6 +158,8 @@ pub enum SwitchFailure {
     InUse,
     /// The disk holding the control directory is full.
     DiskFull,
+    /// The copy could not be opened in its new place.
+    CopyUnusable,
     /// Anything else.
     Other,
 }

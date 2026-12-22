@@ -10,7 +10,7 @@ use super::{
         DATABASE_FILE, check_integrity, checkpoint, cipher_version, open_encrypted, schema_version,
     },
     keys::{
-        KEY_FILE, PENDING_KEY_FILE, load_key, load_or_create_key, random_key, settle_pending_key,
+        KEY_FILE, PENDING_KEY_FILE, load_key, load_or_create_key, random_key, settled_key_file,
     },
     migrations::{
         BACKUP_FILE, LATEST_SCHEMA_VERSION, MIGRATIONS, migrate_database,
@@ -77,9 +77,7 @@ impl Storage {
         if !database.exists() && !backup.exists() {
             return Ok(None);
         }
-        let key_path = directory.join(KEY_FILE);
-        settle_pending_key(&key_path, &database)?;
-        let key = load_key(&key_path)?;
+        let key = load_key(&settled_key_file(&directory.join(KEY_FILE), &database)?)?;
         // A previous interrupted upgrade must roll back before deciding whether
         // another schema upgrade needs consent in the recovery window.
         recover_interrupted_migration(&database, &backup, &key)?;
@@ -134,7 +132,9 @@ impl Storage {
         // The original keeps its key files as they are; only this copy settles. When
         // damage keeps that from being decided, the current key is the one to try.
         let original_key_path = working.path().join(KEY_FILE);
-        let _ = settle_pending_key(&original_key_path, &working.path().join(DATABASE_FILE));
+        let original_key_path =
+            settled_key_file(&original_key_path, &working.path().join(DATABASE_FILE))
+                .unwrap_or(original_key_path);
         let original_key = load_key(&original_key_path)?;
         let original = open_encrypted(&working.path().join(DATABASE_FILE), &original_key, false)?;
         original.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
@@ -292,7 +292,7 @@ impl Storage {
             connection: connection.into(),
             data_directory: stage.path().into(),
             control_directory: stage.path().into(),
-            key_path,
+            key_file: key_path.into(),
             database_path: database,
         };
         fs::create_dir_all(stage.path().join("snapshots"))?;
@@ -594,6 +594,30 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn history_kept_after_a_recovery_has_room_under_the_space_limit() {
+        let (_directory, s) = fixtures::storage();
+        s.connection
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+                 INSERT INTO applications SELECT 'path:c:\\apps\\an-application-'||i||'.exe',1,0,0 FROM n;",
+            )
+            .unwrap();
+        s.maintenance()
+            .set_retention_policy(crate::RetentionPolicy {
+                days: Some(1),
+                max_bytes: 1024 * 1024,
+            })
+            .unwrap();
+        let live = s.live_database_bytes().unwrap();
+        assert!(live > 1024 * 1024);
+        s.keep_recovered_history(&BTreeSet::from(["retention_policy"]), 0)
+            .unwrap();
+        let policy = s.maintenance().retention_policy().unwrap();
+        assert_eq!(policy.days, None);
+        assert!(policy.max_bytes >= live * 2);
     }
 
     #[test]

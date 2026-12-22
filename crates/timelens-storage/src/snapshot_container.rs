@@ -373,7 +373,7 @@ impl Storage {
         read_payload(
             &self.connection,
             &self.snapshot_directory(),
-            FileKey::Dataset(&self.key_path),
+            FileKey::Dataset(&self.key_path()),
             blob_id,
             slot_id,
         )
@@ -1155,7 +1155,7 @@ pub(crate) mod tests {
             let hash: [u8; 32] = hash.try_into().unwrap();
             let plain = storage.read_snapshot_payload(id, None).unwrap();
             let bytes =
-                encrypt_snapshot(&load_key(&storage.key_path).unwrap(), &plain, &hash).unwrap();
+                encrypt_snapshot(&load_key(&storage.key_path()).unwrap(), &plain, &hash).unwrap();
             let path = storage.snapshot_directory().join(name);
             crate::staging::write_new_file(&path, &bytes).unwrap();
             originals.push((path, bytes));
@@ -1209,7 +1209,7 @@ pub(crate) mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_ne!(keys[0], keys[1]);
-        assert_ne!(keys[0], load_key(&storage.key_path).unwrap().as_slice());
+        assert_ne!(keys[0], load_key(&storage.key_path()).unwrap().as_slice());
     }
 
     #[test]
@@ -1364,7 +1364,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
