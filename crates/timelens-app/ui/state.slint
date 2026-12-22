@@ -117,14 +117,13 @@ export global TimelineState {
     // Selects the activity before (-1) or after (1) the selected one.
     callback step(int);
     callback detail-ready;
-    // On the activity with this key: 0 show its snapshots, 2 select its
-    // application, 3 stop recording it, 4 ask to delete its history.
+    // Does this with the activity of this key. The rules only select its
+    // application, which the rules page shows as it opens; deleting asks first.
     callback act(string, ItemAction);
 }
 
 // The statistics page: the application totals and the application picked.
 export global StatsState {
-    // 0 applications, 1 keys and system, 2 trend.
     in-out property <StatsTab> tab: StatsTab.apps;
     // Statistics cover all records unless narrowed to the shared range.
     in-out property <bool> all: true;
@@ -177,7 +176,7 @@ export global StatsState {
     // Select the application shown by this identity, wherever it is listed
     // now; whether it still is.
     callback app-identity-selected(string) -> bool;
-    // Saves the statistics of the chosen range: 0 JSON, 1 CSV.
+    // Saves the statistics of the chosen range to a file.
     callback export(StatsFormat);
 
     // The statistics gather again after their scope or range changes.
@@ -268,8 +267,6 @@ export global SnapshotState {
 // CategoryState and DataState as well.
 export global SettingsState {
     in-out property <bool> open: false;
-    // 0 recording and privacy, 1 snapshots, 2 application rules, 3 data and
-    // storage, 4 categories, 5 about, 6 general.
     in-out property <SettingsTab> tab: SettingsTab.general;
 
     // General.

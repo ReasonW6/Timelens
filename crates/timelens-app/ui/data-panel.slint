@@ -13,7 +13,7 @@ export global DataState {
     in-out property <bool> backup-open;
     // The last integrity check's result, in words.
     in-out property <string> integrity;
-    // The confirmation open over the window: 1 replace from backup, 2 repair tool.
+    // The confirmation open over the window.
     in-out property <RestoreConfirm> restore-confirm;
     in-out property <bool> snapshots: false;
     in-out property <bool> sensitive-confirmed: false;
@@ -23,7 +23,7 @@ export global DataState {
     in-out property <string> current-directory;
     in-out property <string> destination;
     in-out property <bool> recovery-needed: false;
-    // Moving the data: 0 idle, 1 moving, 2 moved, 3 failed.
+    // Moving the data; the dialog is up unless this is idle.
     in-out property <MovePhase> move-phase;
     in-out property <float> move-progress: 0;
     in-out property <string> move-step;

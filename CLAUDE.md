@@ -66,9 +66,9 @@ UI：`build.rs` 用 `slint-build` 编译入口 `ui/app.slint`（导出 `AppWindo
 
 ## 界面线程与后台任务
 
-- **界面线程不阻塞。** 回调和定时刷新里只做内存里的事；读写数据库、解码图片、扫目录、等文件对话框或别的进程，都放到后台线程，结果经 `mpsc` 或 `upgrade_in_event_loop` 送回来。global 的句柄不能带进别的线程，在闭包里用 `window.global::<…>()` 重新取。
+- **界面线程不阻塞。** 回调和定时刷新里只做内存里的事；读写数据库、解码图片、扫目录、等文件对话框或别的进程，都放到后台线程，结果经 `mpsc` 或 `upgrade_in_event_loop` 送回来。现有代码还有没做到的（例如 `apps_ui.rs` 导出统计的保存对话框仍在界面线程上弹、`ui_tick.rs` 每 2 秒的刷新仍在界面线程上查询），是已知遗留，新代码不要照着写。global 的句柄不能带进别的线程，在闭包里用 `window.global::<…>()` 重新取。
 - **点一下就开始的长任务用 `background.rs`。** `Actions::begin()`（或会提示「正在处理数据」的 `begin_or_report()`）占住唯一的名额，`Action::run` 在后台排队拿锁、做完放开名额再报结果，要回到界面线程收尾的用 `run_then`。没有名额之分的后台工作直接用 `with_storage`。不要再手写「占用标志 + 开线程 + 取锁 + 发状态」。
-- **界面线程上取存储锁只用 `storage_lock.rs` 里不会久等的两种：** 定时刷新用 `try_lock_storage`，拿不到就跳过这一轮；一次点击里很快的读写可以用 `lock_storage_now`，最多等 300 毫秒，拿不到就说正在处理数据。`lock_storage` 会一直等，只给后台线程用。新代码优先把查询挪到后台，而不是用 `lock_storage_now`。
+- **界面线程上取存储锁只用 `storage_lock.rs` 里不会久等的两种：** 定时刷新用 `try_lock_storage`，拿不到就跳过这一轮；一次点击里很快的读写可以用 `lock_storage_now`，最多等 300 毫秒，拿不到就说正在处理数据。`lock_storage` 会一直等，给后台线程用；例外是启动时搭建主窗口（`run_window`、`data_ui::install`、`collection_ui::install`），那时窗口还没显示。新代码优先把查询挪到后台，而不是用 `lock_storage_now`。
 - **后台失败要退避。** 会自己重来的循环、定时刷新和重连，连续失败时间隔要逐次拉长并有上限，成功一次就复位，做法参照 `snapshot.rs` 的 `failure_backoff`（1 秒起，翻倍到 5 分钟）。同一个原因只提示或记录一次，不要每轮弹一次。用户亲手点的动作失败了只报告，不自动重试。
 
 ## 必须遵守的产品约束

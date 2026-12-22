@@ -153,7 +153,6 @@ component AppStack inherits Rectangle {
 
 // Today without any activity yet: what recording is doing, and what to do.
 component EmptyToday inherits Rectangle {
-    // 0 recording, 1 connecting, 2 collector offline, 3 paused.
     in property <RecordingState> recording;
     callback resume;
     callback open-settings;
@@ -194,10 +193,7 @@ export component HistoryRow inherits Rectangle {
     // For today's empty row; see EmptyToday.
     in property <RecordingState> recording;
     callback select;
-    // On this row's activity: 0 show its snapshots, 1 summarize it, 2 open its
-    // application's rules, 3 stop recording the application, 4 ask to delete
-    // its history, 5 ask to delete this stretch of it. The row need not be
-    // selected.
+    // Does this with the row's activity, which need not be selected.
     callback act(ItemAction);
     // Right-click, or the menu key, asks for the activity's menu here, in
     // window coordinates.

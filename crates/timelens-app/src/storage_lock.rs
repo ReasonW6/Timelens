@@ -8,8 +8,9 @@ use timelens_storage::Storage;
 use crate::i18n::tr;
 
 /// Lock storage, waiting until any long task that holds it lets go. Worker
-/// threads use this, and so do a few one-off UI actions; the UI thread's
-/// periodic refresh uses `try_lock_storage` instead.
+/// threads use this, and so does building the main window at startup, before
+/// there is anything to freeze; later the UI thread uses `try_lock_storage` or
+/// `lock_storage_now` instead.
 pub(crate) fn lock_storage(storage: &Arc<Mutex<Storage>>) -> Result<MutexGuard<'_, Storage>> {
     storage.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
 }
