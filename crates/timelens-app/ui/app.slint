@@ -1,9 +1,12 @@
-// The windows Timelens shows. build.rs compiles this file with the bundled
-// translations from ../lang.
-export { AppWindow, AppRow, WindowRow, SegmentRow, SnapshotRow,
-         HistoryItem, DayAnchor, Participant, ShareSlice, StackApp, DataState,
-         CollectionState, KeyCell, ButtonHeat, SystemRow, AppIcons, Theme,
-         TrendState, TrendBar, TrendPart, TrendCategory, CategoryState, CategoryItem,
-         ShellState, RangeState, TimelineState, StatsState, SnapshotState, SettingsState, ModalState }
-    from "main-window.slint";
+// The windows Timelens shows, and the types and states the Rust side uses.
+// build.rs compiles this file with the bundled translations from ../lang.
+export { AppWindow } from "main-window.slint";
 export { RecoveryWindow } from "recovery.slint";
+export { Theme, AppIcons } from "theme.slint";
+export { AppRow, WindowRow, SegmentRow, SnapshotRow,
+         HistoryItem, DayAnchor, Participant, ShareSlice, StackApp } from "models.slint";
+export { ShellState, RangeState, TimelineState, StatsState, SnapshotState, SettingsState, ModalState } from "state.slint";
+export { DataState } from "data-panel.slint";
+export { CollectionState, KeyCell, ButtonHeat, SystemRow } from "collection-panel.slint";
+export { TrendState, TrendBar, TrendPart, TrendCategory } from "trend-panel.slint";
+export { CategoryState, CategoryItem } from "category-panel.slint";

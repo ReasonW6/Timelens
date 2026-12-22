@@ -1,0 +1,298 @@
+// Choosing the days and hours a page looks at.
+import { LineEdit } from "std-widgets.slint";
+import { Theme, Action, Note, Eyebrow, Rule, Segmented, Segment } from "theme.slint";
+
+// One entry in the picker's list of quick ranges.
+export component QuickRange inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked;
+    height: 34px;
+    border-radius: 8px;
+    background: root.selected ? Theme.brand-soft : touch.has-hover ? Theme.hover-tint : transparent;
+    border-width: key.has-focus ? 2px : 0px;
+    border-color: Theme.focus;
+    forward-focus: key;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Text { x: 12px; text: root.text; color: root.selected ? Theme.brand-ink : Theme.ink; font-size: 13px; font-weight: root.selected ? 600 : 400; vertical-alignment: center; }
+    if root.selected : Image { x: parent.width - 26px; width: 14px; height: 14px; source: @image-url("icons/check.svg"); colorize: Theme.brand-ink; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    key := FocusScope { width: 0px; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.clicked(); return accept; } return reject; } }
+}
+
+// A month to pick a day from. Days after today, or before the earliest the
+// caller allows, are not offered.
+component MonthGrid inherits VerticalLayout {
+    in property <int> today-ymd;
+    in property <int> earliest-ymd: 0;
+    // The day shown as chosen, or 0.
+    in property <int> chosen-ymd: 0;
+    in-out property <int> view-y: 2026;
+    in-out property <int> view-m: 1;
+    callback picked(string);
+    private property <[int]> month-offsets: [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    private property <[string]> month-names: [@tr("1月"), @tr("2月"), @tr("3月"), @tr("4月"), @tr("5月"), @tr("6月"),
+        @tr("7月"), @tr("8月"), @tr("9月"), @tr("10月"), @tr("11月"), @tr("12月")];
+    private property <int> lead: root.first-weekday(root.view-y, root.view-m);
+    private property <int> days: root.month-days(root.view-y, root.view-m);
+    private property <bool> can-next-month: root.view-y * 100 + root.view-m < floor(root.today-ymd / 100);
+    private property <bool> can-previous-month: root.view-y * 100 + root.view-m > floor(root.earliest-ymd / 100);
+    pure function two(value: int) -> string { return (value < 10 ? "0" : "") + value; }
+    pure function leap(y: int) -> bool { return (Math.mod(y, 4) == 0 && Math.mod(y, 100) != 0) || Math.mod(y, 400) == 0; }
+    pure function month-days(y: int, m: int) -> int {
+        return m == 2 ? (root.leap(y) ? 29 : 28) : (m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31;
+    }
+    // The weekday of the month's first day, 0 for Monday (Sakamoto's method).
+    pure function first-weekday(y: int, m: int) -> int {
+        return Math.mod(root.sunday-based(m < 3 ? y - 1 : y, m) + 6, 7);
+    }
+    pure function sunday-based(yy: int, m: int) -> int {
+        return Math.mod(yy + floor(yy / 4) - floor(yy / 100) + floor(yy / 400) + root.month-offsets[m - 1] + 1, 7);
+    }
+    function move-month(offset: int) {
+        root.view-m += offset;
+        if root.view-m < 1 { root.view-m = 12; root.view-y -= 1; }
+        if root.view-m > 12 { root.view-m = 1; root.view-y += 1; }
+    }
+    spacing: 6px;
+    HorizontalLayout {
+        height: 26px;
+        Text { text: @tr("{0}年{1}", root.view-y, root.month-names[root.view-m - 1]); color: Theme.ink; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        Action { height: 26px; quiet: true; icon: @image-url("icons/chevron-left.svg"); accessible-label: @tr("上个月"); enabled: root.can-previous-month; clicked => { root.move-month(-1); } }
+        Action { height: 26px; quiet: true; icon: @image-url("icons/chevron-right.svg"); accessible-label: @tr("下个月"); enabled: root.can-next-month; clicked => { root.move-month(1); } }
+    }
+    HorizontalLayout {
+        for name in [@tr("一"), @tr("二"), @tr("三"), @tr("四"), @tr("五"), @tr("六"), @tr("日")] : Text { horizontal-stretch: 1; text: name; color: Theme.ink-3; font-size: 11px; horizontal-alignment: center; }
+    }
+    calendar := Rectangle {
+        height: 6 * 34px;
+        for cell in 42 : day-cell := Rectangle {
+            property <int> date: cell - root.lead + 1;
+            property <int> ymd: root.view-y * 10000 + root.view-m * 100 + self.date;
+            property <bool> real: self.date >= 1 && self.date <= root.days;
+            property <bool> off: self.ymd > root.today-ymd || self.ymd < root.earliest-ymd;
+            property <bool> chosen: root.chosen-ymd > 0 && self.ymd == root.chosen-ymd;
+            x: Math.mod(cell, 7) * calendar.width / 7;
+            y: floor(cell / 7) * 34px;
+            width: calendar.width / 7; height: 34px;
+            if day-cell.real : day-button := Rectangle {
+                function pick() {
+                    root.picked(root.view-y + "-" + root.two(root.view-m) + "-" + root.two(day-cell.date));
+                }
+                width: 30px; height: 30px; border-radius: 15px;
+                background: day-cell.chosen ? Theme.primary : day-touch.has-hover && !day-cell.off ? Theme.hover-tint : transparent;
+                border-width: day-key.has-focus ? 2px : day-cell.ymd == root.today-ymd && !day-cell.chosen ? 1.5px : 0px;
+                border-color: day-key.has-focus ? Theme.focus : Theme.brand;
+                forward-focus: day-key;
+                accessible-role: button;
+                accessible-label: @tr("{0}{1}日", root.month-names[root.view-m - 1], day-cell.date);
+                accessible-enabled: !day-cell.off;
+                accessible-action-default => { if !day-cell.off { day-button.pick(); } }
+                Text {
+                    text: day-cell.date;
+                    color: day-cell.chosen ? Theme.on-primary : day-cell.off ? Theme.ink-4 : Theme.ink;
+                    font-size: 13px; font-weight: day-cell.chosen ? 600 : 400;
+                }
+                day-touch := TouchArea {
+                    enabled: !day-cell.off;
+                    mouse-cursor: pointer;
+                    clicked => { day-button.pick(); }
+                }
+                day-key := FocusScope {
+                    width: 0px;
+                    enabled: !day-cell.off;
+                    key-pressed(event) => { if event.text == " " || event.text == "\n" { day-button.pick(); return accept; } return reject; }
+                }
+            }
+        }
+    }
+}
+
+// The range a page looks at. The arrows step a day at a time; the button opens
+// a picker with quick ranges, a month calendar and part of the day. The picker
+// floats over the page, so nothing beneath it moves.
+export component RangePicker inherits HorizontalLayout {
+    in property <string> label;
+    // Whether "all records" is offered, and chosen.
+    in property <bool> allow-all;
+    in property <bool> all;
+    in property <bool> can-next;
+    in property <bool> is-today;
+    // Dates as yyyymmdd: today, and the day the range lies in, or 0 for a
+    // recent stretch that spans several days.
+    in property <int> today-ymd;
+    in property <int> selected-ymd;
+    in-out property <string> start: "09:00";
+    in-out property <string> end: "18:00";
+    callback step(int);
+    callback today;
+    callback choose-all;
+    callback days-ago(int);
+    callback horizon(int);
+    callback day(string);
+    callback span(string, string);
+    private property <int> view-y: 2026;
+    private property <int> view-m: 1;
+    private property <bool> day-chosen: !root.all && root.selected-ymd > 0;
+    function show-month(ymd: int) {
+        root.view-y = floor(ymd / 10000);
+        root.view-m = Math.mod(floor(ymd / 100), 100);
+    }
+    spacing: 4px;
+    VerticalLayout { alignment: center; Action { quiet: true; icon: @image-url("icons/chevron-left.svg"); accessible-label: @tr("前一天"); enabled: !root.all; clicked => { root.step(-1); } } }
+    VerticalLayout {
+        alignment: center;
+        trigger := Action {
+            text: root.label;
+            icon: @image-url("icons/calendar.svg");
+            accessible-label: @tr("选择范围，当前 {}", root.label);
+            clicked => {
+                root.show-month(root.selected-ymd > 0 ? root.selected-ymd : root.today-ymd);
+                picker.show();
+            }
+        }
+    }
+    VerticalLayout { alignment: center; Action { quiet: true; icon: @image-url("icons/chevron-right.svg"); accessible-label: @tr("后一天"); enabled: !root.all && root.can-next; clicked => { root.step(1); } } }
+    VerticalLayout { alignment: center; Action { text: @tr("今天"); enabled: root.all || !root.is-today; clicked => { root.today(); } } }
+
+    picker := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 6px;
+        width: 568px;
+        height: sheet.preferred-height;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 14px;
+            border-width: 1px; border-color: Theme.line-strong;
+            drop-shadow-blur: 28px; drop-shadow-offset-y: 10px; drop-shadow-color: Theme.shadow-strong;
+            sheet := VerticalLayout {
+                padding: 14px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 16px;
+                    // Quick ranges.
+                    VerticalLayout {
+                        width: 156px; spacing: 2px; alignment: LayoutAlignment.start;
+                        Eyebrow { text: @tr("快速选择"); height: 26px; vertical-alignment: center; }
+                        // Choose before closing: closing tears down this conditional row first.
+                        if root.allow-all : QuickRange { text: @tr("全部记录"); selected: root.all; clicked => { root.choose-all(); picker.close(); } }
+                        QuickRange { text: @tr("今天"); selected: !root.all && root.is-today; clicked => { picker.close(); root.today(); } }
+                        QuickRange { text: @tr("昨天"); clicked => { picker.close(); root.days-ago(1); } }
+                        QuickRange { text: @tr("最近 7 天"); clicked => { picker.close(); root.horizon(168); } }
+                        QuickRange { text: @tr("最近 30 天"); clicked => { picker.close(); root.horizon(720); } }
+                    }
+                    Rectangle { width: 1px; background: Theme.line; }
+                    MonthGrid {
+                        horizontal-stretch: 1;
+                        today-ymd: root.today-ymd;
+                        chosen-ymd: root.day-chosen ? root.selected-ymd : 0;
+                        view-y <=> root.view-y;
+                        view-m <=> root.view-m;
+                        picked(date) => { picker.close(); root.day(date); }
+                    }
+                }
+                Rule { }
+                // Part of the chosen day.
+                HorizontalLayout {
+                    spacing: 8px;
+                    Eyebrow { text: @tr("当天时段"); vertical-alignment: center; }
+                    Segmented {
+                        Segment { text: @tr("全天"); enabled: root.day-chosen; clicked => { picker.close(); root.span("00:00", "24:00"); } }
+                        Segment { text: @tr("上午"); enabled: root.day-chosen; clicked => { picker.close(); root.span("00:00", "12:00"); } }
+                        Segment { text: @tr("下午"); enabled: root.day-chosen; clicked => { picker.close(); root.span("12:00", "18:00"); } }
+                        Segment { text: @tr("晚上"); enabled: root.day-chosen; clicked => { picker.close(); root.span("18:00", "24:00"); } }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    LineEdit { width: 72px; height: 34px; text <=> root.start; placeholder-text: "HH:MM"; enabled: root.day-chosen; }
+                    Text { text: "–"; color: Theme.ink-3; vertical-alignment: center; }
+                    LineEdit { width: 72px; height: 34px; text <=> root.end; placeholder-text: "HH:MM"; enabled: root.day-chosen; accepted => { picker.close(); root.span(root.start, root.end); } }
+                    Action { text: @tr("range" => "应用"); enabled: root.day-chosen; clicked => { picker.close(); root.span(root.start, root.end); } }
+                }
+                if !root.day-chosen : Note { text: @tr("先在日历中选择一天，再缩小到当天的某个时段。"); font-size: 12px; }
+            }
+        }
+    }
+}
+
+// Jumps the history to a day picked from a month calendar. It floats over the
+// list, so nothing beneath it moves.
+export component JumpPicker inherits Rectangle {
+    in property <bool> compact;
+    in property <int> today-ymd;
+    in property <int> earliest-ymd;
+    // The day the history shows now, where the calendar opens.
+    in property <int> current-ymd;
+    // Opens the calendar each time it grows, as when a day header is clicked.
+    in property <int> requests;
+    changed requests => { root.open(); }
+    callback jump(string);
+    private property <int> view-y: 2026;
+    private property <int> view-m: 1;
+    public function open() {
+        let ymd = root.current-ymd > 0 ? root.current-ymd : root.today-ymd;
+        root.view-y = floor(ymd / 10000);
+        root.view-m = Math.mod(floor(ymd / 100), 100);
+        popup.show();
+    }
+    width: trigger.min-width;
+    height: 34px;
+    trigger := Action {
+        width: parent.width;
+        text: root.compact ? "" : @tr("跳到日期");
+        icon: @image-url("icons/calendar.svg");
+        accessible-label: @tr("跳到日期");
+        clicked => { root.open(); }
+    }
+    popup := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 6px;
+        width: 300px;
+        height: jump-sheet.preferred-height;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 14px;
+            border-width: 1px; border-color: Theme.line-strong;
+            drop-shadow-blur: 28px; drop-shadow-offset-y: 10px; drop-shadow-color: Theme.shadow-strong;
+            jump-sheet := VerticalLayout {
+                padding: 14px; spacing: 8px;
+                MonthGrid {
+                    today-ymd: root.today-ymd;
+                    earliest-ymd: root.earliest-ymd;
+                    chosen-ymd: root.current-ymd;
+                    view-y <=> root.view-y;
+                    view-m <=> root.view-m;
+                    picked(date) => { popup.close(); root.jump(date); }
+                }
+                Note { text: @tr("灰色的日子早于最早的记录或晚于今天。"); font-size: 12px; }
+            }
+        }
+    }
+}
+
+// Where a page's range came from when another page set it, with a way back.
+export component OriginTag inherits Rectangle {
+    in property <string> text;
+    callback clear;
+    height: 28px;
+    width: tag.preferred-width;
+    border-radius: 14px;
+    background: Theme.brand-soft;
+    border-width: 1px; border-color: Theme.brand-line;
+    tag := HorizontalLayout {
+        padding-left: 12px; padding-right: 4px; spacing: 4px;
+        Text { text: @tr("来自时间线：{}", root.text); color: Theme.brand-ink; font-size: 12px; vertical-alignment: center; }
+        Rectangle {
+            width: 22px; height: 22px; y: 3px; border-radius: 11px;
+            background: clear-touch.has-hover ? Theme.hover-tint : transparent;
+            accessible-role: button;
+            accessible-label: @tr("恢复原来的范围");
+            accessible-action-default => { root.clear(); }
+            Image { width: 12px; height: 12px; source: @image-url("icons/x.svg"); colorize: Theme.brand-ink; }
+            clear-touch := TouchArea { mouse-cursor: pointer; clicked => { root.clear(); } }
+        }
+    }
+}
