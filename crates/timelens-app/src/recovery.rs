@@ -139,7 +139,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                         let mut info=tr!("已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。", report.copied_rows, report.discarded_rows, report.unreadable_tables, report.unavailable_images);
                         if report.retention_unknown {
                             info.push('\n');
-                            info.push_str(tr!("原来的保留设置读不出来，现在设为永久保留，恢复的记录不会被自动清理。请到设置里重新选择保留多久。"));
+                            info.push_str(tr!("原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"));
                         }
                         Ok(Update::Ready(storage,info))
                     },

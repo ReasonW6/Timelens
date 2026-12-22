@@ -33,6 +33,10 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         Refusal::KeyChangeFailed => {
             tr!("数据已经清空，但数据密钥没有换成。请重新启动 Timelens，再清空一次").to_owned()
         }
+        Refusal::KeyChangeUnsettled => tr!(
+            "上一次更换的数据密钥还没有存到位，没有清空任何数据。请确认数据目录里的密钥文件不是只读、也没有被其他程序占用，重新启动 Timelens 后再试"
+        )
+        .to_owned(),
         Refusal::DatabaseIntegrityFailed => tr!("数据库完整性检查失败").to_owned(),
         Refusal::DatabaseReferencesFailed => tr!("数据库引用完整性检查失败").to_owned(),
         Refusal::BackupSchemaVersionInvalid => tr!("备份数据库版本无效").to_owned(),
@@ -110,6 +114,7 @@ fn switch_failure(cause: SwitchFailure) -> &'static str {
         SwitchFailure::AccessDenied => tr!("没有权限写入数据位置记录。"),
         SwitchFailure::InUse => tr!("数据位置记录正被其他程序占用。"),
         SwitchFailure::DiskFull => tr!("磁盘空间不足。"),
+        SwitchFailure::CopyUnusable => tr!("新位置的副本打不开。"),
         SwitchFailure::Other => tr!("无法更新数据位置记录。"),
     }
 }

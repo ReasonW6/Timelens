@@ -82,7 +82,8 @@ slint::include_modules!();
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// How long after the start its first run waits. Opening the dataset has just
-/// checked it, and an hour's worth of history more or less is nothing urgent.
+/// checked it, and history that expired while Timelens was off can wait a little
+/// longer. Runs shorter than this leave it to the next longer one.
 const MAINTENANCE_DELAY: Duration = Duration::from_secs(3 * 60);
 
 /// Timelens runs as the signed-in user; only the collector is elevated.
@@ -153,8 +154,15 @@ fn run() -> Result<()> {
             SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
         let data = options.data_directory()?;
         let control = options.control_directory()?;
-        data_ui::remove_unfinished_work(&control, &data);
-        // These live only in the control directory; a moved dataset may hold
+        // One left behind would be a whole dataset with its key.
+        data_ui::remove_unfinished_work(&control, &data)
+            .context("unfinished work could not be cleaned up")?;
+        Storage::delete_owned_dataset(&data)?;
+        if data != control {
+            Storage::delete_owned_dataset(&control)?;
+        }
+        // Last, so a deletion that is tried again still knows where to look. These
+        // live only in the control directory; a moved dataset may hold
         // unrelated files of the same names.
         for name in [
             diagnostics::CORE_LOG_FILE,
@@ -166,10 +174,6 @@ fn run() -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-        }
-        Storage::delete_owned_dataset(&data)?;
-        if data != control {
-            Storage::delete_owned_dataset(&control)?;
         }
         local_config::delete_pointer(&control)?;
         return Ok(());
@@ -222,14 +226,21 @@ fn run() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let mut storage = recovery::open(
-        options.data_directory(),
-        &control_directory,
-        options.recover,
-    )?;
+    let data_directory = options.data_directory();
+    // Before the recovery window can open: work cut short there would otherwise
+    // pile up, a whole dataset each time, until the disk is full. A headless QA run
+    // has no singleton to say that nothing is running.
+    if !qa_headless {
+        let data = data_directory.as_ref().unwrap_or(&control_directory);
+        if let Err(error) = data_ui::remove_unfinished_work(&control_directory, data) {
+            diagnostics::record(&format!(
+                "unfinished work could not be cleaned up yet: {error}"
+            ));
+        }
+    }
+    let mut storage = recovery::open(data_directory, &control_directory, options.recover)?;
     storage.set_control_directory(&control_directory)?;
     let data_directory = storage.data_directory().to_path_buf();
-    data_ui::remove_unfinished_work(&control_directory, &data_directory);
     storage.record_component_health("core", PROTOCOL_VERSION, None)?;
     let collector_task = options.collector_task();
     if let Some(task) = &collector_task {

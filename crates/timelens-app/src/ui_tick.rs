@@ -10,7 +10,7 @@ use std::{
 };
 
 use slint::{ComponentHandle, Timer, TimerMode};
-use timelens_storage::Storage;
+use timelens_storage::{Quarantine, Storage};
 
 use crate::background::Actions;
 use crate::collector_link::{self, CollectorStatus};
@@ -143,7 +143,7 @@ impl UiTick {
         if ui_active {
             self.gather_statistics(window);
         }
-        if !self.recovery_shown && self.storage.try_lock().is_ok_and(|s| s.is_quarantined()) {
+        if !self.recovery_shown && self.stopped_by(Quarantine::Damaged) {
             self.recovery_shown = true;
             show_recovery_needed(window);
         }
@@ -295,8 +295,17 @@ impl UiTick {
             Ok(true) => self.ui_refresh.refreshed(Instant::now()),
             // Storage is busy with a long task; try again on a later tick.
             Ok(false) => {}
+            // Until the restart it was told to do, nothing may read; saying so
+            // every time would only cover that up.
+            Err(_) if self.stopped_by(Quarantine::KeyUnconfirmed) => {}
             Err(error) => show_status(window, tr!("刷新失败：{}", error)),
         }
+    }
+
+    fn stopped_by(&self, reason: Quarantine) -> bool {
+        self.storage
+            .try_lock()
+            .is_ok_and(|storage| storage.quarantine() == Some(reason))
     }
 }
 

@@ -298,41 +298,69 @@ pub fn remember_work_directory(control: &Path, directory: &Path) {
     if directory == control {
         return;
     }
-    let list = control.join(WORK_DIRECTORIES_FILE);
-    let mut noted = fs::read_to_string(&list).unwrap_or_default();
     let line = directory.display().to_string();
-    if !noted.lines().any(|known| known == line) {
-        noted.push_str(&line);
-        noted.push('\n');
-        let _ = fs::create_dir_all(control).and_then(|()| fs::write(&list, noted));
+    let known =
+        noted_work_directories(control).is_ok_and(|noted| noted.lines().any(|known| known == line));
+    if known {
+        return;
+    }
+    // Added at the end, so a list that cannot be read keeps what it has.
+    let added = fs::create_dir_all(control)
+        .and_then(|()| {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(control.join(WORK_DIRECTORIES_FILE))
+        })
+        .and_then(|mut list| list.write_all(format!("{line}\n").as_bytes()));
+    if let Err(error) = added {
+        eprintln!("work in {line} could not be noted: {error}");
+    }
+}
+
+fn noted_work_directories(control: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(control.join(WORK_DIRECTORIES_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        noted => noted,
     }
 }
 
 /// Removes what a restore, a move or a recovery cut short by the process ending
-/// left behind: a whole dataset with its key. For startup and uninstalling, when
-/// none is running, so every one found is stale: in the control directory, in or
-/// beside the data directory, or wherever one was noted. A noted directory that
-/// cannot be cleaned now, as on a disk that is not connected, stays noted.
-pub fn remove_unfinished_work(control: &Path, data: &Path) {
-    let list = control.join(WORK_DIRECTORIES_FILE);
-    let noted = fs::read_to_string(&list).unwrap_or_default();
-    for directory in [Some(control), Some(data), data.parent()]
-        .into_iter()
-        .flatten()
-    {
-        Storage::remove_unfinished_work(directory);
+/// left behind: a whole dataset with its key. It looks in the control directory,
+/// in or beside the data directory, and wherever one was noted. A noted directory
+/// stays noted until it is clean, also while its disk is not connected. Beside the
+/// data directory, where versions without these notes unpacked, there may be
+/// another user's work too, so there it only tries. Returns the first failure,
+/// after trying everywhere; a disk that is not connected is none.
+pub fn remove_unfinished_work(control: &Path, data: &Path) -> std::io::Result<()> {
+    if let Some(parent) = data.parent() {
+        let _ = Storage::remove_unfinished_work(parent);
     }
-    let left = noted
-        .lines()
-        .filter(|line| !line.is_empty() && !Storage::remove_unfinished_work(Path::new(line)))
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-    let _ = if left.is_empty() {
-        fs::remove_file(&list)
-    } else {
-        fs::write(&list, left)
-    };
+    let mut result = Ok(());
+    for directory in [control, data] {
+        result = result.and(Storage::remove_unfinished_work(directory).map(|_| ()));
+    }
+    let noted = noted_work_directories(control)?;
+    let mut left = String::new();
+    for line in noted.lines().filter(|line| !line.is_empty()) {
+        let cleaned = Storage::remove_unfinished_work(Path::new(line));
+        if !matches!(cleaned, Ok(true)) {
+            left.push_str(line);
+            left.push('\n');
+        }
+        result = result.and(cleaned.map(|_| ()));
+    }
+    if left != noted {
+        let list = control.join(WORK_DIRECTORIES_FILE);
+        result = result.and(if left.is_empty() {
+            fs::remove_file(&list)
+        } else {
+            fs::write(&list, left)
+        });
+    }
+    result
 }
+
 pub fn install(
     w: &AppWindow,
     storage: Arc<Mutex<Storage>>,
@@ -498,8 +526,9 @@ pub fn install(
                             let directory =
                                 lock_storage(&storage)?.control_directory().to_path_buf();
                             let _collector = pause_collector(&directory)?;
-                            lock_storage(&storage)?.backup().replace(prepared, true)?;
+                            let replaced = lock_storage(&storage)?.backup().replace(prepared, true);
                             dataset_changed();
+                            replaced?;
                             Ok(Update::Done(tr!("数据集已恢复。").into()))
                         })
                     }
@@ -528,7 +557,8 @@ pub fn install(
                     }),
                     DataAction::Move => {
                         let moved = (|| {
-                            let target = move_target(&destination)?;
+                            let target =
+                                Storage::validate_data_destination(&move_target(&destination)?)?;
                             crate::snapshot::run_heavy_task(|| {
                                 let control =
                                     lock_storage(&storage)?.control_directory().to_path_buf();
@@ -675,19 +705,15 @@ mod tests {
         let control = root.path().join("control");
         let data = root.path().join("data");
         let elsewhere = root.path().join("elsewhere");
-        let copies = [
-            control.join("timelens-restore-a1B2c3"),
-            data.join("timelens-move-a1B2c3"),
-            root.path().join("timelens-recovered-a1B2c3"),
-            elsewhere.join("timelens-recovery-read-a1B2c3"),
-        ];
+        let copies = [&control, &data, root.path(), &elsewhere]
+            .map(|directory: &Path| directory.join("timelens-restore-a1B2c3"));
         for copy in &copies {
             fs::create_dir_all(copy).unwrap();
             fs::write(copy.join("data-key.dpapi"), b"key").unwrap();
         }
         fs::write(elsewhere.join("notes.txt"), b"mine").unwrap();
         remember_work_directory(&control, &elsewhere);
-        remove_unfinished_work(&control, &data);
+        remove_unfinished_work(&control, &data).unwrap();
         assert!(copies.iter().all(|copy| !copy.exists()));
         assert!(elsewhere.join("notes.txt").exists());
         assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
@@ -699,7 +725,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let control = root.path().join("control");
         let elsewhere = tempfile::tempdir().unwrap();
-        let copy = elsewhere.path().join("timelens-move-a1B2c3");
+        let copy = elsewhere.path().join("timelens-restore-a1B2c3");
         fs::create_dir(&copy).unwrap();
         fs::write(copy.join("timelens.sqlite3"), b"data").unwrap();
         remember_work_directory(&control, elsewhere.path());
@@ -709,12 +735,41 @@ mod tests {
             .share_mode(0)
             .open(copy.join("timelens.sqlite3"))
             .unwrap();
-        remove_unfinished_work(&control, &control);
+        assert!(remove_unfinished_work(&control, &control).is_err());
         assert!(copy.exists());
         assert!(control.join(WORK_DIRECTORIES_FILE).exists());
         drop(held);
-        remove_unfinished_work(&control, &control);
+        remove_unfinished_work(&control, &control).unwrap();
         assert!(!copy.exists());
         assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
+    }
+
+    #[test]
+    fn a_directory_on_a_disk_that_is_not_connected_stays_noted_and_is_no_failure() {
+        let control = tempfile::tempdir().unwrap();
+        let missing = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| format!("{}:\\Timelens", char::from(letter)))
+            .find(|path| !Path::new(&path[..3]).exists())
+            .unwrap();
+        remember_work_directory(control.path(), Path::new(&missing));
+        remove_unfinished_work(control.path(), control.path()).unwrap();
+        assert_eq!(
+            noted_work_directories(control.path()).unwrap(),
+            format!("{missing}\n")
+        );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_loses_nothing() {
+        let control = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let list = control.path().join(WORK_DIRECTORIES_FILE);
+        fs::write(&list, b"\xff\xfe\n").unwrap();
+        remember_work_directory(control.path(), elsewhere.path());
+        assert!(remove_unfinished_work(control.path(), control.path()).is_err());
+        let kept = fs::read(&list).unwrap();
+        assert!(kept.starts_with(b"\xff\xfe\n"));
+        assert!(kept.len() > 3);
     }
 }

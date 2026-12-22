@@ -1926,8 +1926,8 @@ msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "Switch incomplete; the original data stays in use. The verified copy is at {}. {}"
 
 #: recovery.rs
-msgid "原来的保留设置读不出来，现在设为永久保留，恢复的记录不会被自动清理。请到设置里重新选择保留多久。"
-msgstr "The original retention settings couldn't be read, so history is now kept forever and the recovered records won't be cleaned up automatically. Choose how long to keep them in Settings."
+msgid "原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"
+msgstr "The original retention settings couldn't be read, so history is now kept forever and the recovered records won't be cleaned up for being old. Past the space limit, the oldest are still deleted first. Choose how long to keep history and the space limit in Settings."
 
 #: storage_errors.rs
 msgid "快照间隔、保留天数或空间上限超出支持的范围"
@@ -1964,3 +1964,11 @@ msgstr "This backup has a password, and the one entered is wrong"
 #: storage_errors.rs
 msgid "采集器没有确认暂停，没有清空任何数据。请稍后再试"
 msgstr "The collector didn't confirm the pause, so nothing was cleared. Try again in a moment"
+
+#: storage_errors.rs
+msgid "上一次更换的数据密钥还没有存到位，没有清空任何数据。请确认数据目录里的密钥文件不是只读、也没有被其他程序占用，重新启动 Timelens 后再试"
+msgstr "The new data key from last time isn't in place yet, so nothing was cleared. Make sure the key files in the data folder aren't read-only or in use by another program, restart Timelens, then try again"
+
+#: storage_errors.rs
+msgid "新位置的副本打不开。"
+msgstr "The copy in the new location can't be opened."
