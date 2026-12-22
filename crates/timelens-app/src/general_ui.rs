@@ -1,5 +1,5 @@
 use crate::i18n::tr;
-use crate::{AppWindow, startup};
+use crate::{AppWindow, SettingsState, startup};
 use slint::ComponentHandle;
 use std::{
     cell::Cell,
@@ -27,14 +27,15 @@ fn request(
     let Some(task) = task.clone() else {
         return;
     };
+    let settings = window.global::<SettingsState>();
     if busy.swap(true, Ordering::AcqRel) {
         return;
     }
     // Opening the page re-reads the setting each time. Once a state is shown it
     // stays put meanwhile, so the switch and its status line do not flicker.
-    if enabled.is_some() || window.get_startup_status().is_empty() {
-        window.set_startup_busy(true);
-        window.set_startup_status(
+    if enabled.is_some() || settings.get_startup_status().is_empty() {
+        settings.set_startup_busy(true);
+        settings.set_startup_status(
             if enabled.is_some() {
                 tr!("等待管理员确认…")
             } else {
@@ -59,21 +60,24 @@ fn request(
         });
         let state = startup::read(&task).map_err(|error| format!("{error:#}"));
         let _ = sender.send(Update { state, message });
-        let _ = weak.upgrade_in_event_loop(|window| window.invoke_startup_ready());
+        let _ = weak.upgrade_in_event_loop(|window| {
+            window.global::<SettingsState>().invoke_startup_ready();
+        });
     });
 }
 
 pub fn install(window: &AppWindow, task: Option<String>) {
+    let settings = window.global::<SettingsState>();
     let (sender, receiver) = mpsc::channel::<Update>();
     let busy = Arc::new(AtomicBool::new(false));
     if task.is_none() {
-        window.set_startup_status(tr!("开机自启动仅在安装版中可用").into());
+        settings.set_startup_status(tr!("开机自启动仅在安装版中可用").into());
     }
     let weak = window.as_weak();
     let read_task = task.clone();
     let read_busy = Arc::clone(&busy);
     let read_sender = sender.clone();
-    window.on_general_opened(move || {
+    settings.on_general_opened(move || {
         if let Some(window) = weak.upgrade() {
             request(&window, &read_task, None, &read_busy, &read_sender);
         }
@@ -85,14 +89,16 @@ pub fn install(window: &AppWindow, task: Option<String>) {
     let change_busy = Arc::clone(&busy);
     let change_sender = sender.clone();
     let change_pending = Rc::clone(&pending);
-    window.on_startup_changed(move |enabled| {
-        if let Some(window) = weak.upgrade()
-            && window.get_startup_available()
-        {
+    settings.on_startup_changed(move |enabled| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let settings = window.global::<SettingsState>();
+        if settings.get_startup_available() {
             if change_busy.load(Ordering::Acquire) {
                 change_pending.set(Some(enabled));
-                window.set_startup_busy(true);
-                window.set_startup_status(tr!("等待管理员确认…").into());
+                settings.set_startup_busy(true);
+                settings.set_startup_status(tr!("等待管理员确认…").into());
                 return;
             }
             request(
@@ -106,13 +112,14 @@ pub fn install(window: &AppWindow, task: Option<String>) {
     });
     request(window, &task, None, &busy, &sender);
     let weak = window.as_weak();
-    window.on_startup_ready(move || {
+    settings.on_startup_ready(move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
+        let settings = window.global::<SettingsState>();
         for update in receiver.try_iter() {
             busy.store(false, Ordering::Release);
-            window.set_startup_busy(false);
+            settings.set_startup_busy(false);
             match update.state {
                 Ok(state)
                     if pending
@@ -120,14 +127,14 @@ pub fn install(window: &AppWindow, task: Option<String>) {
                         .is_some_and(|enabled| enabled != state.enabled) =>
                 {
                     pending.set(None);
-                    window.set_startup_enabled(state.enabled);
-                    window.set_startup_available(true);
+                    settings.set_startup_enabled(state.enabled);
+                    settings.set_startup_available(true);
                     request(&window, &task, Some(!state.enabled), &busy, &sender);
                 }
                 Ok(state) => {
                     pending.set(None);
-                    window.set_startup_enabled(state.enabled);
-                    window.set_startup_available(true);
+                    settings.set_startup_enabled(state.enabled);
+                    settings.set_startup_available(true);
                     let message = update.message.unwrap_or_else(|| {
                         if !state.consistent {
                             tr!("主程序与采集器的自启动状态不一致，请开启开关同步设置")
@@ -138,12 +145,12 @@ pub fn install(window: &AppWindow, task: Option<String>) {
                         }
                         .to_owned()
                     });
-                    window.set_startup_status(message.into());
+                    settings.set_startup_status(message.into());
                 }
                 Err(error) => {
                     pending.set(None);
-                    window.set_startup_available(false);
-                    window.set_startup_status(error.into());
+                    settings.set_startup_available(false);
+                    settings.set_startup_status(error.into());
                 }
             }
         }

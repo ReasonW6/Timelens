@@ -1169,10 +1169,6 @@ msgstr "Unknown reason"
 msgid "未知恢复操作"
 msgstr "Unknown recovery action"
 
-#: collection_ui.rs data_ui.rs
-msgid "未知操作"
-msgstr "Unknown action"
-
 #: apps_ui.rs
 msgid "未观察 {}"
 msgstr "Unobserved {}"

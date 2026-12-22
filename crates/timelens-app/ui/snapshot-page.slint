@@ -1,0 +1,281 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, Note, Action } from "theme.slint";
+import { SnapshotRow } from "models.slint";
+import { SettingsTab, DataAction } from "actions.slint";
+import { DataState } from "data-panel.slint";
+import { ShellState, RangeState, SnapshotState, SettingsState } from "state.slint";
+import { PageHeader } from "parts.slint";
+import { RangePicker, OriginTag } from "range-picker.slint";
+
+enum TileKey { left, right, up, down, delete }
+
+// A snapshot in the grid: its thumbnail above its time. While selecting, a
+// click ticks it and Shift extends the ticks over the span from the last one.
+component SnapshotTile inherits Rectangle {
+    in property <SnapshotRow> item;
+    in property <bool> current;
+    in property <bool> selecting;
+    callback activate(bool);
+    // Arrow keys and Delete, handed to the grid.
+    callback key(TileKey);
+    private property <bool> shift;
+    private property <bool> clicked-focus;
+    private property <bool> marked: root.selecting ? root.item.checked : root.current;
+    // Nothing to tick where there is no image.
+    private property <bool> inert: root.selecting && !root.item.success;
+    opacity: root.inert ? 0.45 : 1;
+    border-radius: 10px;
+    background: root.marked ? Theme.brand-soft : touch.has-hover && !root.inert ? Theme.hover-tint : transparent;
+    border-width: (key.has-focus && !root.clicked-focus) || root.marked ? 2px : 0px;
+    border-color: key.has-focus && !root.clicked-focus ? Theme.focus : Theme.brand;
+    forward-focus: key;
+    accessible-role: button;
+    accessible-checkable: root.selecting && root.item.success;
+    accessible-checked: root.selecting && root.item.checked;
+    accessible-label: @tr("{}，{}，{}", root.item.time, root.item.display, root.item.result);
+    accessible-enabled: !Theme.modal-open;
+    accessible-action-default => { if !Theme.modal-open { root.activate(false); } }
+    VerticalLayout {
+        padding: 4px; spacing: 4px;
+        Rectangle {
+            height: (root.width - 8px) * 9 / 16;
+            border-radius: 6px;
+            background: root.item.success ? Theme.photo-bg : Theme.surface-2;
+            border-width: root.item.success ? 0px : 1px;
+            border-color: Theme.line-strong;
+            clip: true;
+            if root.item.thumb.width > 0 : Image { width: parent.width; height: parent.height; source: root.item.thumb; image-fit: cover; }
+            if root.item.thumb.width == 0 && root.item.success : Image {
+                width: 16px; height: 16px;
+                source: @image-url("icons/photo.svg");
+                colorize: #ffffff59;
+            }
+            // Why nothing was captured, right on the tile.
+            if !root.item.success : VerticalLayout {
+                alignment: center; spacing: 4px; padding: 6px;
+                HorizontalLayout { alignment: center; Image { width: 14px; height: 14px; source: @image-url("icons/ban.svg"); colorize: Theme.ink-4; } }
+                Text { text: root.item.note; color: Theme.ink-3; font-size: 11px; horizontal-alignment: center; wrap: word-wrap; }
+            }
+            if root.item.badge != "" : Rectangle {
+                x: parent.width - self.width - 5px; y: 5px;
+                width: badge-text.preferred-width + 10px; height: 16px; border-radius: 8px;
+                background: #0d111b99;
+                badge-text := Text { text: root.item.badge; color: #ffffff; font-size: 10px; }
+            }
+            if root.selecting && root.item.success : Rectangle {
+                x: 6px; y: 6px; width: 18px; height: 18px; border-radius: 9px;
+                background: root.item.checked ? Theme.brand : #0d111b80;
+                border-width: 1.5px; border-color: #ffffff;
+                if root.item.checked : Image { width: 12px; height: 12px; source: @image-url("icons/check.svg"); colorize: #ffffff; }
+            }
+        }
+        Text { text: root.item.time; color: root.item.success ? Theme.ink-2 : Theme.ink-4; font-size: 11px; horizontal-alignment: center; overflow: elide; }
+    }
+    touch := TouchArea {
+        mouse-cursor: root.inert ? MouseCursor.not-allowed : MouseCursor.pointer;
+        pointer-event(event) => { if event.kind == PointerEventKind.down { root.shift = event.modifiers.shift; } }
+        clicked => { root.clicked-focus = true; key.focus(); if !root.inert { root.activate(root.shift); } }
+    }
+    key := FocusScope {
+        width: 0px;
+        focus-lost(reason) => { if reason != FocusReason.window-activation { root.clicked-focus = false; } }
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" { if !root.inert { root.activate(event.modifiers.shift); } return accept; }
+            if event.text == Key.LeftArrow { root.key(TileKey.left); return accept; }
+            if event.text == Key.RightArrow { root.key(TileKey.right); return accept; }
+            if event.text == Key.UpArrow { root.key(TileKey.up); return accept; }
+            if event.text == Key.DownArrow { root.key(TileKey.down); return accept; }
+            if event.text == Key.Delete { root.key(TileKey.delete); return accept; }
+            return reject;
+        }
+    }
+}
+
+// The snapshots of the shared range: a grid beside a preview of the one picked.
+export component SnapshotPage inherits VerticalLayout {
+    spacing: 14px;
+
+    if SnapshotState.selecting : PageHeader {
+        title: @tr("已选 {} 张", SnapshotState.checked-count);
+        subtitle: @tr("点选图片；按住 Shift 再点另一张可选中这段时间。全选只含列表中已显示的快照。");
+        VerticalLayout { alignment: center; Action { quiet: true; text: @tr("全选"); clicked => { SnapshotState.check-all(true); } } }
+        VerticalLayout { alignment: center; Action { quiet: true; text: @tr("全不选"); enabled: SnapshotState.checked-count > 0; clicked => { SnapshotState.check-all(false); } } }
+        VerticalLayout { alignment: center; Action { text: @tr("删除…"); icon: @image-url("icons/trash.svg"); danger: true; enabled: SnapshotState.checked-count > 0 && !ShellState.action-busy; clicked => { SnapshotState.delete-checked-confirm = true; } } }
+        VerticalLayout { alignment: center; Action { text: @tr("取消"); accessible-label: @tr("取消选择（Esc）"); clicked => { SnapshotState.stop-selecting(); } } }
+    }
+    if !SnapshotState.selecting : PageHeader {
+        title: @tr("快照");
+        subtitle: SnapshotState.summary;
+        if RangeState.origin != "" : VerticalLayout { alignment: center; OriginTag { text: RangeState.origin; clear => { RangeState.origin-restore(); } } }
+        RangePicker {
+            label: RangeState.title; can-next: RangeState.can-next-day; is-today: RangeState.is-today;
+            today-ymd: RangeState.today-ymd; selected-ymd: RangeState.selected-ymd;
+            start <=> RangeState.manual-start; end <=> RangeState.manual-end;
+            step(offset) => { RangeState.day-selected(offset); }
+            today => { RangeState.today-selected(); }
+            days-ago(days) => { RangeState.days-ago-selected(days); }
+            horizon(hours) => { RangeState.horizon-selected(hours); }
+            day(date) => { RangeState.date-selected(date); }
+            span(a, b) => { RangeState.time-range-selected(a, b); }
+        }
+        Rectangle { width: 6px; }
+        VerticalLayout { alignment: center; Action { quiet: true; icon: @image-url("icons/settings.svg"); accessible-label: @tr("快照设置"); clicked => { SettingsState.show(SettingsTab.snapshots); } } }
+        if SnapshotState.snapshots.length > 0 : VerticalLayout {
+            alignment: center;
+            Action { text: @tr("选择"); icon: @image-url("icons/checkbox.svg"); clicked => { SnapshotState.selecting = true; } }
+        }
+        VerticalLayout { alignment: center; Action { text: @tr("立即拍摄"); icon: @image-url("icons/camera.svg"); accent: true; enabled: !ShellState.action-busy; clicked => { SnapshotState.capture-now(); } } }
+    }
+    if SnapshotState.snapshots.length > 0 : snapshot-split := HorizontalLayout {
+        vertical-stretch: 1;
+        init => { SnapshotState.room = self.width; }
+        changed width => { SnapshotState.room = self.width; }
+        snapshot-list := VerticalLayout {
+            width: SnapshotState.list-shown;
+            spacing: 8px;
+            grid-keys := FocusScope {
+                width: 0px; height: 0px;
+                focus-on-click: false;
+                key-pressed(event) => {
+                    if SnapshotState.selecting && event.modifiers.control && (event.text == "a" || event.text == "A") { SnapshotState.check-all(true); return accept; }
+                    if SnapshotState.selecting || SnapshotState.selected-index < 0 { return reject; }
+                    if event.text == Key.LeftArrow { snapshot-grid.move-by(SnapshotState.selected-index, -1); return accept; }
+                    if event.text == Key.RightArrow { snapshot-grid.move-by(SnapshotState.selected-index, 1); return accept; }
+                    if event.text == Key.UpArrow { snapshot-grid.move-by(SnapshotState.selected-index, -snapshot-grid.columns); return accept; }
+                    if event.text == Key.DownArrow { snapshot-grid.move-by(SnapshotState.selected-index, snapshot-grid.columns); return accept; }
+                    if event.text == Key.Delete && SnapshotState.deletable { SnapshotState.delete-confirm = true; return accept; }
+                    return reject;
+                }
+            }
+            snapshot-grid := ListView {
+                vertical-stretch: 1;
+                // As many columns of about 128px as fit, clear of the scroll
+                // bar. Rows have fixed heights, so the visible snapshots
+                // follow from the scroll position.
+                property <int> columns: max(1, floor((self.visible-width - 12px) / 132px));
+                property <length> tile-width: (self.visible-width - 16px - (self.columns - 1) * 4px) / self.columns;
+                property <length> row-height: (self.tile-width - 8px) * 9 / 16 + 31px;
+                property <int> first-row: max(0, floor(-self.viewport-y / self.row-height));
+                property <int> last-row: floor((-self.viewport-y + self.visible-height) / self.row-height);
+                function report-visible() { SnapshotState.visible(self.first-row * self.columns, (self.last-row + 1) * self.columns - 1); }
+                // Moves the selection with the arrow keys and keeps it in view.
+                function move-by(from: int, step: int) {
+                    let to = from + step;
+                    if to < 0 || to >= SnapshotState.snapshots.length { return; }
+                    SnapshotState.row-selected(to);
+                    let top = floor(to / self.columns) * self.row-height;
+                    if top < -self.viewport-y { self.viewport-y = -top; }
+                    if top + self.row-height > -self.viewport-y + self.visible-height { self.viewport-y = -(top + self.row-height - self.visible-height); }
+                    grid-keys.focus();
+                }
+                changed first-row => { self.report-visible(); }
+                changed last-row => { self.report-visible(); }
+                changed columns => { self.report-visible(); }
+                for row in Math.ceil(SnapshotState.snapshots.length / snapshot-grid.columns) : Rectangle {
+                    height: snapshot-grid.row-height;
+                    for column in snapshot-grid.columns : cell := Rectangle {
+                        property <int> index: row * snapshot-grid.columns + column;
+                        x: column * (snapshot-grid.tile-width + 4px);
+                        width: snapshot-grid.tile-width;
+                        if cell.index < SnapshotState.snapshots.length : SnapshotTile {
+                            width: parent.width; height: parent.height - 4px;
+                            item: SnapshotState.snapshots[cell.index];
+                            current: cell.index == SnapshotState.selected-index;
+                            selecting: SnapshotState.selecting;
+                            activate(shift) => {
+                                if SnapshotState.selecting { SnapshotState.check(cell.index, shift); } else { SnapshotState.row-selected(cell.index); }
+                            }
+                            key(code) => {
+                                if code == TileKey.delete {
+                                    if SnapshotState.selecting { if SnapshotState.checked-count > 0 { SnapshotState.delete-checked-confirm = true; } }
+                                    else if SnapshotState.deletable && cell.index == SnapshotState.selected-index { SnapshotState.delete-confirm = true; }
+                                } else if !SnapshotState.selecting {
+                                    snapshot-grid.move-by(SnapshotState.selected-index < 0 ? cell.index : SnapshotState.selected-index,
+                                        code == TileKey.left ? -1 : code == TileKey.right ? 1 : code == TileKey.up ? -snapshot-grid.columns : snapshot-grid.columns);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if SnapshotState.truncated : Note { text: @tr("只显示最近 500 条。缩小时段可以查看更早的快照。"); font-size: 12px; }
+        }
+        // The divider: drag to resize the list, double-click for the default.
+        Rectangle {
+            width: 16px;
+            divider := TouchArea {
+                mouse-cursor: MouseCursor.col-resize;
+                moved => {
+                    if self.pressed {
+                        SnapshotState.list-width = max(176px, min(snapshot-split.width - 356px, snapshot-list.width + self.mouse-x - self.pressed-x));
+                        SnapshotState.list-shown = SnapshotState.list-width;
+                    }
+                }
+                double-clicked => { SnapshotState.list-width = 432px; }
+            }
+            Rectangle {
+                width: divider.pressed || divider.has-hover ? 4px : 2px;
+                height: 40px;
+                border-radius: 2px;
+                background: divider.pressed ? Theme.brand : divider.has-hover ? Theme.ink-4 : Theme.line-strong;
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 14px;
+            background: Theme.photo-bg;
+            clip: true;
+            Image {
+                x: 14px; y: 14px; width: parent.width - 28px; height: parent.height - 76px;
+                source: SnapshotState.preview; image-fit: contain;
+                if SnapshotState.preview.width > 0 : TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { SnapshotState.viewer-open = true; }
+                }
+            }
+            if SnapshotState.preview.width == 0 : VerticalLayout {
+                y: 0px; height: parent.height - 62px;
+                alignment: center; spacing: 10px;
+                HorizontalLayout { alignment: center; Image { width: 30px; height: 30px; source: @image-url("icons/photo.svg"); colorize: #ffffff66; } }
+                Text { text: SnapshotState.selected-index < 0 ? @tr("从左侧选择一张快照预览") : SnapshotState.detail; color: #ffffffb3; font-size: 14px; horizontal-alignment: center; wrap: word-wrap; }
+            }
+            Rectangle {
+                y: parent.height - 62px; height: 62px;
+                background: #0d111bcc;
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 12px; spacing: 8px;
+                    Text { text: SnapshotState.selecting ? @tr("已选 {} 张，可在上方删除", SnapshotState.checked-count) : SnapshotState.detail; color: #ffffffd9; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    // Icons only while the preview is narrow, so the size still shows.
+                    if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("放大"); accessible-label: @tr("放大"); icon: @image-url("icons/search.svg"); enabled: SnapshotState.preview.width > 0; clicked => { SnapshotState.viewer-open = true; } } }
+                    if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("导出"); accessible-label: @tr("导出"); icon: @image-url("icons/download.svg"); enabled: SnapshotState.deletable && !DataState.busy; clicked => { DataState.action(DataAction.export-snapshot); } } }
+                    if !SnapshotState.selecting : VerticalLayout { alignment: center; Action { text: SnapshotState.preview-narrow ? "" : @tr("删除…"); accessible-label: @tr("删除…"); icon: @image-url("icons/trash.svg"); danger: true; enabled: SnapshotState.deletable; clicked => { SnapshotState.delete-confirm = true; } } }
+                }
+            }
+        }
+    }
+    if SnapshotState.snapshots.length == 0 : Rectangle {
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: min(420px, parent.width); height: self.preferred-height;
+            x: (parent.width - self.width) / 2; y: max(0px, (parent.height - self.height) * 0.36);
+            spacing: 12px;
+            Rectangle {
+                height: 64px;
+                Rectangle {
+                    width: 64px; height: 64px; border-radius: 32px; background: Theme.surface-2;
+                    Image { width: 28px; height: 28px; source: @image-url("icons/camera.svg"); colorize: Theme.ink-3; }
+                }
+            }
+            Text { text: @tr("这段时间没有快照"); color: Theme.ink; font-size: 17px; font-weight: 600; horizontal-alignment: center; }
+            Note {
+                text: SnapshotState.enabled ? @tr("定时快照已开启，新的快照会按设置的间隔出现在这里。快照只保存在本机。") : @tr("定时快照已关闭，可以在快照设置中开启，或者现在拍一张。");
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center; spacing: 8px;
+                Action { text: @tr("快照设置"); clicked => { SettingsState.show(SettingsTab.snapshots); } }
+                Action { text: @tr("立即拍摄"); icon: @image-url("icons/camera.svg"); enabled: !ShellState.action-busy; clicked => { SnapshotState.capture-now(); } }
+            }
+        }
+    }
+}

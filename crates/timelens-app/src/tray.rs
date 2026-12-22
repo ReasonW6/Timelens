@@ -1,5 +1,7 @@
 use crate::i18n::tr;
-use crate::{AppWindow, CollectionState};
+use crate::{
+    AppWindow, CollectionAction, CollectionState, ShellState, SnapshotState, status_ui::show_status,
+};
 use anyhow::{Result, anyhow};
 use slint::ComponentHandle;
 use std::{
@@ -91,7 +93,7 @@ fn emit(event: Event) {
                 // allows this process to take foreground focus.
                 let _ = sink.window.upgrade_in_event_loop(move |w| {
                     if let Err(error) = crate::window_chrome::show_and_activate(&w) {
-                        w.set_action_status(tr!("打开窗口失败：{}", error).into());
+                        show_status(&w, tr!("打开窗口失败：{}", error));
                     }
                 });
             }
@@ -99,7 +101,7 @@ fn emit(event: Event) {
                 let _ = sink.sender.send(event);
                 let _ = sink
                     .window
-                    .upgrade_in_event_loop(|w| w.invoke_tray_events_ready());
+                    .upgrade_in_event_loop(|w| w.global::<ShellState>().invoke_tray_events_ready());
             }
         }
     }
@@ -556,7 +558,7 @@ pub fn install(
         }
     });
     let weak = w.as_weak();
-    w.on_tray_events_ready(move || {
+    w.global::<ShellState>().on_tray_events_ready(move || {
         let Some(w) = weak.upgrade() else {
             return;
         };
@@ -567,7 +569,7 @@ pub fn install(
                     let state = w.global::<CollectionState>();
                     if !quitting.get() && !state.get_busy() {
                         state.set_paused(paused);
-                        state.invoke_action(0);
+                        state.invoke_action(CollectionAction::SetPaused);
                     }
                 }
                 Event::PauseFor(minutes) => {
@@ -577,7 +579,7 @@ pub fn install(
                 }
                 Event::Capture => {
                     if !quitting.get() {
-                        w.invoke_snapshot_capture_now();
+                        w.global::<SnapshotState>().invoke_capture_now();
                     }
                 }
                 Event::Quit { shutdown } => {
@@ -586,7 +588,7 @@ pub fn install(
                     }
                     quitting.set(true);
                     crate::collector_task::suspend();
-                    w.set_action_status(tr!("正在保存并退出 Timelens…").into());
+                    show_status(&w, tr!("正在保存并退出 Timelens…"));
                     let storage = Arc::clone(&storage);
                     thread::spawn(move || {
                         let result: Result<()> = crate::snapshot::run_heavy_task(|| {
@@ -631,7 +633,7 @@ pub fn install(
                 Event::QuitFailed(error) => {
                     quitting.set(false);
                     crate::collector_task::resume();
-                    w.set_action_status(tr!("退出未完成：{}", error).into());
+                    show_status(&w, tr!("退出未完成：{}", error));
                 }
                 Event::SettingChanged => crate::appearance::follow_system(&w),
             }

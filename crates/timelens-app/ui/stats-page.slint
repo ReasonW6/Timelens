@@ -1,0 +1,296 @@
+import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Note, Eyebrow, Figure, Rule, Card, Dot, AppIcon, Action, Segmented, Segment, DetailRow, SettingsHeader } from "theme.slint";
+import { AppRow, WindowRow } from "models.slint";
+import { Page, SettingsTab, StatsTab, StatsFormat, CollectionPage, CollectionAction } from "actions.slint";
+import { CollectionState, CollectionPanel } from "collection-panel.slint";
+import { TrendPanel } from "trend-panel.slint";
+import { ShellState, RangeState, TimelineState, StatsState, SettingsState } from "state.slint";
+import { PageHeader, ShareBar, Metric, DetailPane, DetailDrawer } from "parts.slint";
+import { RangePicker, OriginTag } from "range-picker.slint";
+
+component WindowItem inherits Rectangle {
+    in property <WindowRow> item;
+    private property <bool> expanded: false;
+    height: root.expanded ? 96px : 36px;
+    vertical-stretch: 0;
+    forward-focus: key;
+    accessible-role: button;
+    accessible-label: @tr("{}，聚焦 {}", root.item.label, root.item.focused);
+    accessible-action-default => { root.expanded = !root.expanded; }
+    border-radius: 8px;
+    border-width: key.has-focus ? 2px : 0px;
+    border-color: Theme.focus;
+    background: touch.has-hover ? Theme.hover-tint : transparent;
+    Image { x: 8px; y: 10px; width: 16px; height: 16px; source: @image-url("icons/app-window.svg"); colorize: Theme.ink-3; }
+    Text { x: 32px; y: 0px; width: parent.width - 150px; height: 36px; text: root.item.label; color: Theme.ink; font-size: 13px; vertical-alignment: center; overflow: elide; }
+    Text { x: parent.width - 136px; y: 0px; width: 104px; height: 36px; text: root.item.focused; color: Theme.ink-2; font-size: 13px; horizontal-alignment: right; vertical-alignment: center; }
+    Image { x: parent.width - 24px; y: 10px; width: 16px; height: 16px; source: @image-url("icons/chevron-right.svg"); colorize: Theme.ink-4; transform-rotation: root.expanded ? 90deg : 0deg; animate transform-rotation { duration: 120ms; } }
+    if root.expanded : Note { x: 32px; y: 38px; width: parent.width - 44px; height: 52px; text: root.item.summary; font-size: 12px; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { key.focus(); root.expanded = !root.expanded; } }
+    key := FocusScope { width: 0px; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.expanded = !root.expanded; return accept; } return reject; } }
+}
+
+// Applications: totals for all records or the chosen range, then the list.
+component AppTotals inherits VerticalLayout {
+    in property <bool> detail-shown;
+    callback open-app-menu(AppRow, Point);
+    spacing: 14px;
+
+    Card {
+        height: overview.preferred-height;
+        opacity: StatsState.loading && StatsState.apps.length > 0 ? 0.5 : 1;
+        overview := VerticalLayout {
+            padding: 18px; spacing: 14px;
+            // Four equal columns, so the dividers stay put as the counts grow.
+            HorizontalLayout {
+                spacing: 18px;
+                Metric { label: @tr("聚焦总计"); value: StatsState.focus-total; icon: @image-url("icons/clock.svg"); horizontal-stretch: 1; preferred-width: 0px; }
+                Rectangle { width: 1px; background: Theme.line; }
+                Metric { label: @tr("应用"); value: StatsState.apps.length; icon: @image-url("icons/layout-grid.svg"); horizontal-stretch: 1; preferred-width: 0px; }
+                Rectangle { width: 1px; background: Theme.line; }
+                Metric { label: @tr("键盘"); value: StatsState.keyboard-total; count: StatsState.keyboard-count; icon: @image-url("icons/keyboard.svg"); horizontal-stretch: 1; preferred-width: 0px; }
+                Rectangle { width: 1px; background: Theme.line; }
+                Metric { label: @tr("鼠标点击"); value: StatsState.mouse-total; count: StatsState.mouse-count; icon: @image-url("icons/mouse.svg"); horizontal-stretch: 1; preferred-width: 0px; }
+            }
+            if StatsState.apps.length > 0 : HorizontalLayout {
+                height: 8px; spacing: 2px;
+                for app in StatsState.apps : Rectangle { horizontal-stretch: app.focus-ratio; min-width: 0px; border-radius: 2px; background: app.tint; }
+            }
+            // What the range is missing; opens the list of stretches.
+            if StatsState.coverage != "" : Rectangle {
+                height: coverage-row.preferred-height;
+                accessible-role: button;
+                accessible-label: StatsState.gaps.length == 0 ? @tr("数据覆盖 {}，{}", StatsState.coverage, StatsState.coverage-note) : StatsState.gaps-open ? @tr("数据覆盖 {}，{}，收起明细", StatsState.coverage, StatsState.coverage-note) : @tr("数据覆盖 {}，{}，查看明细", StatsState.coverage, StatsState.coverage-note);
+                accessible-action-default => { StatsState.gaps-open = !StatsState.gaps-open; }
+                coverage-row := HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout { alignment: center; Dot { tone: StatsState.gaps.length > 0 ? Theme.warn-line : Theme.ok; } }
+                    Text { text: @tr("数据覆盖 {}", StatsState.coverage); color: Theme.ink-2; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                    Text { text: StatsState.coverage-note; color: gaps-touch.has-hover && StatsState.gaps.length > 0 ? Theme.brand-ink : Theme.ink-3; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    if StatsState.gaps.length > 0 : VerticalLayout { alignment: center; Image { width: 12px; height: 12px; source: StatsState.gaps-open ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg"); colorize: Theme.ink-3; } }
+                }
+                gaps-touch := TouchArea { enabled: StatsState.gaps.length > 0; mouse-cursor: pointer; clicked => { StatsState.gaps-open = !StatsState.gaps-open; } }
+            }
+        }
+    }
+    if StatsState.gaps-open && StatsState.gaps.length > 0 : Card {
+        height: min(gap-list.preferred-height, 180px);
+        ScrollView {
+            gap-list := VerticalLayout {
+                padding: 12px; padding-left: 16px; spacing: 4px;
+                for gap in StatsState.gaps : Text { text: gap; color: Theme.ink-2; font-size: 12px; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 34px;
+        LineEdit { width: 280px; text <=> StatsState.search; placeholder-text: @tr("查找应用"); edited => { StatsState.search-changed(); } }
+        Rectangle { horizontal-stretch: 1; }
+        Note { text: StatsState.loading ? @tr("正在统计…") : @tr("{} · 点选应用查看详情", StatsState.range) + (StatsState.hidden-note == "" ? "" : " · " + StatsState.hidden-note); vertical-alignment: center; }
+    }
+    if StatsState.filtered-apps.length > 0 : ListView {
+        vertical-stretch: 1;
+        opacity: StatsState.loading ? 0.5 : 1;
+        for app in StatsState.filtered-apps : Rectangle {
+            height: 64px;
+            Rectangle {
+                y: 2px; height: 60px;
+                border-radius: 12px;
+                background: root.detail-shown && StatsState.selected-index == app.original-index ? Theme.surface : app-touch.has-hover ? Theme.hover-tint : transparent;
+                border-width: app-key.has-focus ? 2px : root.detail-shown && StatsState.selected-index == app.original-index ? 1px : 0px;
+                border-color: app-key.has-focus ? Theme.focus : Theme.line;
+                drop-shadow-blur: root.detail-shown && StatsState.selected-index == app.original-index ? 10px : 0px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: Theme.shadow-soft;
+                forward-focus: app-key;
+                accessible-role: button;
+                accessible-label: @tr("{}，聚焦 {}", app.name, app.focused);
+                accessible-action-default => { StatsState.detail-open = true; StatsState.app-selected(app.original-index); }
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 18px; spacing: 14px;
+                    VerticalLayout { alignment: center; AppIcon { size: 34px; icon: app.icon; tint: app.tint; } }
+                    VerticalLayout {
+                        alignment: center; spacing: 3px; horizontal-stretch: 1;
+                        Text { text: app.name; color: Theme.ink; font-size: 14px; font-weight: 600; overflow: elide; }
+                        Text { text: app.summary; color: Theme.ink-3; font-size: 12px; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: 7px; width: 200px;
+                        HorizontalLayout {
+                            Text { text: app.focused; color: Theme.ink; font-size: 14px; font-weight: 600; font-family: Theme.font-display; }
+                            Text { text: round(app.focus-ratio * 100) + "%"; color: Theme.ink-3; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        ShareBar { ratio: app.focus-ratio; tint: app.tint; }
+                    }
+                }
+                app-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { app-key.focus(); StatsState.windows-expanded = false; StatsState.detail-open = true; StatsState.app-selected(app.original-index); }
+                    // Right-click acts on the application.
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                            root.open-app-menu(app, { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y });
+                        }
+                    }
+                }
+                app-key := FocusScope {
+                    width: 0px;
+                    key-pressed(event) => {
+                        if event.text == " " || event.text == "\n" { StatsState.windows-expanded = false; StatsState.detail-open = true; StatsState.app-selected(app.original-index); return accept; }
+                        if event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift) {
+                            root.open-app-menu(app, { x: app-touch.absolute-position.x + 60px, y: app-touch.absolute-position.y + 30px });
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+            }
+        }
+    }
+    if StatsState.filtered-apps.length == 0 : Rectangle {
+        vertical-stretch: 1;
+        Note {
+            y: 40px; horizontal-alignment: center;
+            text: StatsState.loading && StatsState.apps.length == 0 ? (StatsState.all ? @tr("正在统计全部记录…") : @tr("正在统计这段时间…"))
+                : StatsState.search == "" ? (StatsState.all ? @tr("还没有应用记录。") : @tr("这段时间没有应用记录。")) : @tr("没有匹配的应用，试试其他名称。");
+        }
+    }
+}
+
+// The statistics: application totals, the trend and the keys, over all records
+// or the shared range.
+export component StatsPage inherits VerticalLayout {
+    // Whether the detail of the selected application is open beside the list.
+    in property <bool> detail-shown;
+    // Asks for an application's menu here, in window coordinates.
+    callback open-app-menu(AppRow, Point);
+    spacing: 14px;
+
+    PageHeader {
+        title: @tr("统计");
+        subtitle: @tr("由本机记录直接计算");
+        if RangeState.origin != "" && !StatsState.all : VerticalLayout { alignment: center; OriginTag { text: RangeState.origin; clear => { RangeState.origin-restore(); } } }
+        // One picker for both tabs.
+        RangePicker {
+            label: StatsState.all ? @tr("全部记录") : RangeState.title;
+            allow-all: true;
+            all: StatsState.all;
+            can-next: RangeState.can-next-day; is-today: RangeState.is-today;
+            today-ymd: RangeState.today-ymd; selected-ymd: RangeState.selected-ymd;
+            start <=> RangeState.manual-start; end <=> RangeState.manual-end;
+            choose-all => { StatsState.all = true; StatsState.range-changed(); }
+            step(offset) => { StatsState.all = false; RangeState.day-selected(offset); StatsState.range-changed(); }
+            today => { StatsState.all = false; RangeState.today-selected(); StatsState.range-changed(); }
+            days-ago(days) => { StatsState.all = false; RangeState.days-ago-selected(days); StatsState.range-changed(); }
+            horizon(hours) => { StatsState.all = false; RangeState.horizon-selected(hours); StatsState.range-changed(); }
+            day(date) => { StatsState.all = false; RangeState.date-selected(date); StatsState.range-changed(); }
+            span(a, b) => { StatsState.all = false; RangeState.time-range-selected(a, b); StatsState.range-changed(); }
+        }
+    }
+    HorizontalLayout {
+        height: 34px; spacing: 8px;
+        Segmented {
+            Segment { text: @tr("应用"); icon: @image-url("icons/layout-grid.svg"); selected: StatsState.tab == StatsTab.apps; clicked => { StatsState.tab = StatsTab.apps; } }
+            Segment { text: @tr("趋势"); icon: @image-url("icons/chart-bar.svg"); selected: StatsState.tab == StatsTab.trend; clicked => { StatsState.detail-open = false; StatsState.tab = StatsTab.trend; } }
+            Segment { text: @tr("键位与系统"); icon: @image-url("icons/keyboard.svg"); selected: StatsState.tab == StatsTab.keys; clicked => { StatsState.detail-open = false; StatsState.tab = StatsTab.keys; CollectionState.page = CollectionPage.keys; CollectionState.action(CollectionAction.load-keys); } }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if StatsState.tab == StatsTab.apps && StatsState.coverage != "" : Action { quiet: true; text: @tr("导出 JSON"); icon: @image-url("icons/download.svg"); enabled: !ShellState.action-busy; clicked => { StatsState.export(StatsFormat.json); } }
+        if StatsState.tab == StatsTab.apps && StatsState.coverage != "" : Action { quiet: true; text: @tr("导出 CSV"); icon: @image-url("icons/download.svg"); enabled: !ShellState.action-busy; clicked => { StatsState.export(StatsFormat.csv); } }
+        if StatsState.tab == StatsTab.apps : Action { text: @tr("应用规则"); icon: @image-url("icons/adjustments-horizontal.svg"); clicked => { SettingsState.show(SettingsTab.rules); } }
+        if StatsState.tab == StatsTab.trend : Action { text: @tr("管理分类"); icon: @image-url("icons/tag.svg"); clicked => { SettingsState.show(SettingsTab.categories); } }
+    }
+    if StatsState.tab == StatsTab.apps : AppTotals {
+        vertical-stretch: 1;
+        detail-shown: root.detail-shown;
+        open-app-menu(app, at) => { root.open-app-menu(app, at); }
+    }
+    if StatsState.tab == StatsTab.keys : CollectionPanel { vertical-stretch: 1; }
+    if StatsState.tab == StatsTab.trend : TrendPanel { vertical-stretch: 1; manage-categories => { SettingsState.show(SettingsTab.categories); } }
+}
+
+// The application picked in the list.
+export component AppDetail inherits DetailDrawer {
+    callback close;
+    width: 360px;
+    DetailPane {
+        x: 0px;
+        title: @tr("应用详情");
+        close => { root.close(); }
+        HorizontalLayout {
+            spacing: 12px;
+            AppIcon { size: 44px; icon: StatsState.selected-icon; tint: StatsState.selected-tint; }
+            VerticalLayout { alignment: center; spacing: 3px; Text { text: StatsState.selected-name; color: Theme.ink; font-size: 16px; font-weight: 600; wrap: word-wrap; } Note { text: StatsState.range; } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            // The timeline's search finds this application's activities.
+            Action {
+                text: @tr("在时间线中查看"); icon: @image-url("icons/clock.svg");
+                clicked => {
+                    StatsState.detail-open = false;
+                    TimelineState.query = StatsState.selected-name;
+                    ShellState.navigate(Page.timeline);
+                    TimelineState.search(StatsState.selected-name);
+                }
+            }
+            Action { text: @tr("规则"); icon: @image-url("icons/adjustments-horizontal.svg"); accessible-label: @tr("这个应用的规则"); clicked => { SettingsState.show(SettingsTab.rules); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Card {
+            height: focus-card.preferred-height;
+            focus-card := VerticalLayout {
+                padding: 16px; spacing: 8px;
+                Eyebrow { text: StatsState.all ? @tr("累计聚焦") : @tr("所选范围聚焦"); }
+                Figure { text: StatsState.focused-value; }
+                // Where in the range the application was open, shown and focused.
+                Rectangle {
+                    height: 16px; border-radius: 4px; background: Theme.surface-2; clip: true;
+                    for segment in StatsState.segments : Rectangle {
+                        x: segment.offset * parent.width; width: max(1px, segment.width * parent.width);
+                        y: segment.kind == 2 ? 0px : segment.kind == 1 ? 4px : 7px;
+                        height: segment.kind == 2 ? parent.height : segment.kind == 1 ? 8px : 2px;
+                        background: segment.kind == 2 ? StatsState.selected-tint : segment.kind == 1 ? StatsState.selected-tint.with-alpha(0.35) : Theme.ink-4;
+                    }
+                }
+                HorizontalLayout {
+                    Text { text: StatsState.segments-start; color: Theme.ink-3; font-size: 11px; }
+                    Text { text: StatsState.segments-end; color: Theme.ink-3; font-size: 11px; horizontal-alignment: right; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    HorizontalLayout { spacing: 5px; VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 2px; background: StatsState.selected-tint; } } Note { text: @tr("聚焦"); font-size: 11px; } }
+                    HorizontalLayout { spacing: 5px; VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 2px; background: StatsState.selected-tint.with-alpha(0.35); } } Note { text: @tr("显示"); font-size: 11px; } }
+                    HorizontalLayout { spacing: 5px; VerticalLayout { alignment: center; Rectangle { width: 10px; height: 2px; background: Theme.ink-4; } } Note { text: @tr("后台"); font-size: 11px; } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        Card {
+            height: app-facts.preferred-height;
+            app-facts := VerticalLayout {
+                padding-left: 14px; padding-right: 14px; padding-top: 6px; padding-bottom: 6px;
+                DetailRow { label: @tr("duration" => "打开"); value: StatsState.opened-value; }
+                DetailRow { label: @tr("显示"); value: StatsState.displayed-value; }
+                DetailRow { label: @tr("后台"); value: StatsState.background-value; }
+                Rule { }
+                DetailRow { label: @tr("键盘"); value: StatsState.keyboard-value; }
+                DetailRow { label: @tr("鼠标"); value: StatsState.mouse-value; }
+            }
+        }
+        // Windows by when they were open, longest focus first.
+        if StatsState.windows-total > 0 : VerticalLayout {
+            spacing: 4px;
+            SettingsHeader { text: @tr("窗口（{}）", StatsState.windows-total); }
+            VerticalLayout { spacing: 2px; for item in StatsState.windows : WindowItem { item: item; } }
+            if StatsState.windows-total > StatsState.windows.length || StatsState.windows-expanded : HorizontalLayout {
+                Action {
+                    quiet: true;
+                    text: StatsState.windows-expanded ? @tr("只显示聚焦最长的几个") : @tr("显示全部 {} 个窗口", StatsState.windows-total);
+                    clicked => { StatsState.windows-expanded = !StatsState.windows-expanded; StatsState.app-selected(StatsState.selected-index); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}

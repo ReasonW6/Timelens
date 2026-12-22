@@ -1,0 +1,71 @@
+// The pages, the states and the actions the window and the Rust side name to
+// each other.
+
+// The pages in the sidebar.
+export enum Page { timeline, snapshots, stats }
+
+// The settings' own pages, in the order they are listed.
+export enum SettingsTab { general, recording, snapshots, rules, categories, data, about }
+
+// What the statistics page shows.
+export enum StatsTab { apps, trend, keys }
+
+// How the collector is doing: nothing delivered yet since the start,
+// delivering, or silent for too long.
+export enum CollectorState { waiting, delivering, silent }
+
+// What today's empty row says of recording.
+export enum RecordingState { recording, connecting, offline, paused }
+
+// How a status reads: a result that fades by itself, work still going, or a
+// failure that stays until dismissed.
+export enum StatusKind { result, progress, failure }
+
+// What can be done with an activity on the timeline or an application in the
+// statistics. `view` is an activity's snapshots or an application's details;
+// `delete-stretch` deletes only the stretch of history on screen.
+export enum ItemAction { view, rules, stop-recording, delete-history, delete-stretch }
+
+// The file the statistics are exported to.
+export enum StatsFormat { json, csv }
+
+// The two pages of the collection panel.
+export enum CollectionPage { rules, keys }
+
+// What the collection panel asks the Rust side to do.
+export enum CollectionAction {
+    // Pause or resume, as `paused` now says.
+    set-paused,
+    // Pick an application by its file.
+    choose-app,
+    save-rules,
+    merge,
+    unmerge,
+    delete-history,
+    delete-stretch,
+    // Read the key statistics of the range.
+    load-keys,
+}
+
+// The collection panel's confirmation over the window.
+export enum CollectionConfirm { none, merge, delete-history, delete-stretch }
+
+// What the data page asks the Rust side to do.
+export enum DataAction {
+    choose-backup,
+    create-backup,
+    check-backup,
+    restore,
+    export-snapshot,
+    verify-integrity,
+    choose-folder,
+    move,
+    open-recovery-tool,
+}
+
+// The data page's confirmation over the window: replacing everything with the
+// checked backup, or leaving for the recovery tool.
+export enum RestoreConfirm { none, replace, recovery-tool }
+
+// How far moving the data has come.
+export enum MovePhase { idle, moving, moved, failed }

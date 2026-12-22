@@ -1,0 +1,125 @@
+// Pieces the pages share: headers, figures, detail panes and menu entries.
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Action, Note, PageTitle, Eyebrow } from "theme.slint";
+
+// A page header: title, subtitle and actions on the right.
+export component PageHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    height: 54px;
+    spacing: 8px;
+    VerticalLayout {
+        alignment: center; spacing: 5px;
+        PageTitle { text: root.title; }
+        Note { text: root.subtitle; wrap: no-wrap; overflow: elide; }
+    }
+    Rectangle { horizontal-stretch: 1; }
+    @children
+}
+
+// A share bar: a recessed track with a tinted fill.
+export component ShareBar inherits Rectangle {
+    in property <float> ratio;
+    in property <color> tint: Theme.ink-2;
+    height: 6px;
+    vertical-stretch: 0;
+    border-radius: 3px;
+    background: Theme.surface-3;
+    Rectangle { x: 0px; width: max(0, min(1, root.ratio)) * parent.width; border-radius: 3px; background: root.tint; }
+}
+
+// A compact metric: label above a figure.
+export component Metric inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <image> icon;
+    // A count `value` spells out: it rolls to each new one, digit by digit,
+    // and `value` shows once it arrives.
+    in property <float> count: -1;
+    private property <float> rolling: root.count;
+    animate rolling { duration: 700ms; easing: ease-out; }
+    pure function three(part: int) -> string { return (part < 100 ? "0" : "") + (part < 10 ? "0" : "") + part; }
+    // Grouped by thousands with commas, as the counts are everywhere else.
+    pure function grouped(value: float) -> string {
+        return value < 1000 ? "" + floor(value)
+            : value < 1000000 ? floor(value / 1000) + "," + root.three(mod(floor(value), 1000))
+            : value < 1000000000 ? floor(value / 1000000) + "," + root.three(mod(floor(value / 1000), 1000)) + "," + root.three(mod(floor(value), 1000))
+            : floor(value / 1000000000) + "," + root.three(mod(floor(value / 1000000), 1000)) + "," + root.three(mod(floor(value / 1000), 1000)) + "," + root.three(mod(floor(value), 1000));
+    }
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 6px;
+        if root.icon.width > 0 : Rectangle { width: 14px; Image { width: 14px; height: 14px; source: root.icon; colorize: Theme.ink-3; } }
+        Eyebrow { text: root.label; }
+    }
+    Text { text: root.count < 0 || root.rolling == root.count ? root.value : root.grouped(root.rolling); color: Theme.ink; font-family: Theme.font-display; font-size: 22px; font-weight: 600; overflow: elide; }
+}
+
+// The detail of something the user selected. It appears only on selection and
+// closes with its button or Escape, so lists keep the full width otherwise.
+export component DetailPane inherits Rectangle {
+    in property <string> title;
+    callback close;
+    width: 360px;
+    background: Theme.pane;
+    Rectangle { x: 0px; width: 1px; background: Theme.line; }
+    VerticalLayout {
+        HorizontalLayout {
+            height: 56px;
+            padding-left: 24px; padding-right: 12px; padding-top: 14px;
+            Eyebrow { text: root.title; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Action { quiet: true; icon: @image-url("icons/x.svg"); accessible-label: @tr("关闭详情"); clicked => { root.close(); } }
+        }
+        detail-scroll := ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.visible-width;
+            VerticalLayout {
+                width: detail-scroll.visible-width;
+                alignment: start;
+                padding-left: 24px; padding-right: 24px; padding-top: 4px; padding-bottom: 24px;
+                spacing: 14px;
+                @children
+            }
+        }
+    }
+}
+
+// Holds a detail pane against the right edge of the content sheet. It takes no
+// room from the content itself; while floating over it, a shadow sets it apart.
+export component DetailDrawer inherits Rectangle {
+    in property <bool> floating;
+    Rectangle {
+        background: Theme.pane;
+        drop-shadow-blur: root.floating && root.width > 0 ? 28px : 0px;
+        drop-shadow-offset-x: -6px;
+        drop-shadow-color: Theme.shadow-strong;
+    }
+    // Clicks and wheel turns on the pane must not reach the list beneath it.
+    TouchArea { scroll-event(event) => { return accept; } }
+    Rectangle { clip: true; @children }
+}
+
+// One action in a right-click menu; a dangerous one reads in red.
+export component MenuAction inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> danger;
+    // Where the menu's arrow keys are.
+    in property <bool> active;
+    callback clicked;
+    height: 32px;
+    border-radius: 8px;
+    background: touch.has-hover || key.has-focus || root.active ? (root.danger ? Theme.danger-soft : Theme.hover-tint) : transparent;
+    forward-focus: key;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 12px; spacing: 10px;
+        VerticalLayout { alignment: center; Image { width: 15px; height: 15px; source: root.icon; colorize: root.danger ? Theme.danger : Theme.ink-3; } }
+        Text { text: root.text; color: root.danger ? Theme.danger : Theme.ink; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    key := FocusScope { width: 0px; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.clicked(); return accept; } return reject; } }
+}

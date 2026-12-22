@@ -1146,10 +1146,6 @@ msgstr "원인 미상"
 msgid "未知恢复操作"
 msgstr "미확인 복구 작업"
 
-#: collection_ui.rs data_ui.rs
-msgid "未知操作"
-msgstr "미확인 작업"
-
 #: apps_ui.rs
 msgid "未观察 {}"
 msgstr "관찰 안 됨 {}"

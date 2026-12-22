@@ -14,7 +14,7 @@ use timelens_ipc::{
 };
 use timelens_storage::Storage;
 
-use crate::{AppWindow, i18n::tr, live_input, storage_lock::lock_storage};
+use crate::{AppWindow, CollectorState, i18n::tr, live_input, storage_lock::lock_storage};
 
 /// The collector's executable names the pipe handshake accepts.
 pub(crate) const COLLECTOR_NAMES: &[&str] = &["timelens-collector.exe", "Timelens.Collector.exe"];
@@ -123,18 +123,18 @@ fn batch_rejection(error: timelens_storage::StorageError) -> BatchRejection {
 /// A healthy collector delivers a batch or heartbeat at least every 30 seconds.
 const COLLECTOR_SILENCE: Duration = Duration::from_secs(90);
 
-/// 0: delivering, 1: still waiting for the first delivery, 2: silent. A
-/// maintenance pause is intentional, so it never reads as a failure.
+/// How the collector is doing. A maintenance pause is intentional, so it never
+/// reads as a failure.
 pub(crate) fn collector_state(
     since_start: Duration,
     since_delivery: Option<Duration>,
     resetting: bool,
-) -> i32 {
+) -> CollectorState {
     match since_delivery {
-        _ if resetting => 0,
-        Some(elapsed) if elapsed < COLLECTOR_SILENCE => 0,
-        None if since_start < COLLECTOR_SILENCE => 1,
-        _ => 2,
+        _ if resetting => CollectorState::Delivering,
+        Some(elapsed) if elapsed < COLLECTOR_SILENCE => CollectorState::Delivering,
+        None if since_start < COLLECTOR_SILENCE => CollectorState::Waiting,
+        _ => CollectorState::Silent,
     }
 }
 
@@ -154,10 +154,25 @@ mod tests {
     #[test]
     fn collector_state_waits_then_reports_silence() {
         let second = Duration::from_secs(1);
-        assert_eq!(collector_state(5 * second, None, false), 1);
-        assert_eq!(collector_state(120 * second, None, false), 2);
-        assert_eq!(collector_state(120 * second, Some(10 * second), false), 0);
-        assert_eq!(collector_state(600 * second, Some(100 * second), false), 2);
-        assert_eq!(collector_state(600 * second, None, true), 0);
+        assert_eq!(
+            collector_state(5 * second, None, false),
+            CollectorState::Waiting
+        );
+        assert_eq!(
+            collector_state(120 * second, None, false),
+            CollectorState::Silent
+        );
+        assert_eq!(
+            collector_state(120 * second, Some(10 * second), false),
+            CollectorState::Delivering
+        );
+        assert_eq!(
+            collector_state(600 * second, Some(100 * second), false),
+            CollectorState::Silent
+        );
+        assert_eq!(
+            collector_state(600 * second, None, true),
+            CollectorState::Delivering
+        );
     }
 }

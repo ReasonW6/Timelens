@@ -1,0 +1,58 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Action, Rule, Segmented, Segment, SettingRow, SettingsHeader, SettingsGroup, StatusLine } from "theme.slint";
+import { DataPanel, DataState } from "data-panel.slint";
+import { ShellState, SettingsState } from "state.slint";
+
+// Retention, storage, backups and clearing everything.
+export component DataSettings inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        alignment: start; spacing: 10px; padding-right: 18px; padding-bottom: 20px;
+        SettingsHeader { text: @tr("活动数据保留"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("保留时长");
+                description: SettingsState.retention-value + "\n" + SettingsState.retention-usage;
+                icon: @image-url("icons/history.svg");
+                Segmented {
+                    Segment { text: @tr("7 天"); selected: SettingsState.retention-days == 7; enabled: !ShellState.action-busy; clicked => { SettingsState.choose-retention(7); } }
+                    Segment { text: @tr("30 天"); selected: SettingsState.retention-days == 30; enabled: !ShellState.action-busy; clicked => { SettingsState.choose-retention(30); } }
+                    Segment { text: @tr("90 天"); selected: SettingsState.retention-days == 90; enabled: !ShellState.action-busy; clicked => { SettingsState.choose-retention(90); } }
+                    Segment { text: @tr("永久"); selected: SettingsState.retention-days == 0; enabled: !ShellState.action-busy; clicked => { SettingsState.retention-selected(0); } }
+                }
+            }
+            Rule { }
+            SettingRow {
+                title: @tr("空间上限");
+                description: @tr("无论保留多久，数据库超过上限时都会先清理最早的一天。快照图片另有上限。");
+                icon: @image-url("icons/database.svg");
+                Segmented {
+                    Segment { text: "100 MiB"; selected: SettingsState.retention-mib == 100; enabled: !ShellState.action-busy; clicked => { SettingsState.choose-space(100); } }
+                    Segment { text: "500 MiB"; selected: SettingsState.retention-mib == 500; enabled: !ShellState.action-busy; clicked => { SettingsState.choose-space(500); } }
+                    Segment { text: "2 GiB"; selected: SettingsState.retention-mib == 2048; enabled: !ShellState.action-busy; clicked => { SettingsState.choose-space(2048); } }
+                }
+            }
+            Rule { }
+            SettingRow {
+                title: @tr("按当前策略清理");
+                description: @tr("不会删除你导出到其他位置的文件。");
+                icon: @image-url("icons/refresh.svg");
+                Action { text: @tr("立即清理"); enabled: !ShellState.action-busy; clicked => { SettingsState.run-cleanup(); } }
+            }
+        }
+        Rectangle { height: 10px; }
+        DataPanel { storage-status: SettingsState.storage-status; }
+        Rectangle { height: 10px; }
+        SettingsHeader { text: @tr("危险操作"); color: Theme.danger; }
+        SettingsGroup {
+            border-color: Theme.danger-line;
+            SettingRow {
+                title: @tr("清空全部本地记录");
+                description: @tr("删除活动、输入和快照，并轮换数据密钥。此操作无法撤销。");
+                icon: @image-url("icons/trash.svg");
+                Action { text: @tr("清空…"); danger: true; enabled: !ShellState.action-busy; clicked => { SettingsState.clear-confirm-open = true; } }
+            }
+        }
+        if DataState.busy : StatusLine { busy: true; text: @tr("正在处理，请稍候…"); }
+    }
+}

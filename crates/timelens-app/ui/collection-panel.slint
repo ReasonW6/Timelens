@@ -1,5 +1,6 @@
 import { ComboBox, ScrollView } from "std-widgets.slint";
-import { Theme, Action, Badge, Label, Note, SectionTitle, Rule, CheckBox, StatusLine, Segmented, Segment, Switch, SettingRow, SettingsHeader, SettingsGroup, SettingExpander } from "theme.slint";
+import { Theme, Note, SectionTitle, Rule, Badge, Action, Switch, SettingsHeader, SettingsGroup, SettingExpander, SettingRow, StatusLine } from "theme.slint";
+import { ItemAction, CollectionPage, CollectionAction, CollectionConfirm } from "actions.slint";
 
 // A key's position and size are in key units on the 93-key board.
 // `pulse` changes each time the key or button is pressed, which lights it.
@@ -9,7 +10,7 @@ export struct ButtonHeat { count: string, strength: float, pulse: int }
 export struct SystemRow { label: string, duration: string, share: string, ratio: float }
 export global CollectionState {
     in-out property <bool> open: false;
-    in-out property <int> page: 0;
+    in-out property <CollectionPage> page: CollectionPage.rules;
     in-out property <bool> busy: false;
     in-out property <bool> paused: false;
     // When a timed pause ends, in words; empty when it lasts until resumed.
@@ -31,9 +32,9 @@ export global CollectionState {
     // The chosen application's name, and the rules a merge would leave both.
     in-out property <string> app-name;
     in-out property <string> merge-preview;
-    // The confirmation open over the window: 1 delete history, 2 merge, 3
-    // delete one stretch of history, which `stretch` names.
-    in-out property <int> confirm;
+    // The confirmation open over the window, and the stretch of history that
+    // deleting one names.
+    in-out property <CollectionConfirm> confirm;
     in-out property <string> stretch;
     callback merge-chosen(int);
     // The chosen application's category: by folder (0), none (1), or one of
@@ -42,10 +43,9 @@ export global CollectionState {
     in-out property <int> category-index: 0;
     in-out property <string> category-note;
     callback category-chosen(int);
-    // An application's right-click menu: 0 stop recording its activity, 1 ask
-    // to delete its history, 2 open the rules page on it, 3 ask to delete the
-    // stretch of it on screen.
-    callback app-menu(string, int);
+    // Picked in an application's right-click menu. The rules page selects the
+    // application as it opens, and deleting asks first.
+    callback app-menu(string, ItemAction);
     in-out property <string> status;
     // What the key statistics cover, and whether that is only part of a day,
     // which key and mouse counts, kept per day, cannot show.
@@ -62,7 +62,7 @@ export global CollectionState {
     in-out property <ButtonHeat> mouse-right;
     callback opened;
     callback choose(int);
-    callback action(int);
+    callback action(CollectionAction);
     // A finished action's result is waiting to be applied.
     callback updates-ready;
     // The tray menu and tooltip follow these three.
@@ -178,7 +178,7 @@ export component CollectionPanel inherits Rectangle {
     VerticalLayout {
         spacing: 10px;
 
-        if CollectionState.page == 0 : ScrollView {
+        if CollectionState.page == CollectionPage.rules : ScrollView {
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
                 alignment: start;
@@ -200,7 +200,7 @@ export component CollectionPanel inherits Rectangle {
                                 enabled: !CollectionState.busy && CollectionState.apps.length > 0;
                                 selected(value) => { CollectionState.merge-confirmed = false; CollectionState.delete-confirmed = false; CollectionState.choose(CollectionState.app-index); }
                             }
-                            Action { text: @tr("选择 EXE"); enabled: !CollectionState.busy; clicked => { CollectionState.action(1); } }
+                            Action { text: @tr("选择 EXE"); enabled: !CollectionState.busy; clicked => { CollectionState.action(CollectionAction.choose-app); } }
                         }
                     }
                     Rule { }
@@ -230,7 +230,7 @@ export component CollectionPanel inherits Rectangle {
                             label: @tr("不记录活动");
                             checked: CollectionState.activity;
                             enabled: !CollectionState.busy && CollectionState.app-index >= 0;
-                            toggled(on) => { CollectionState.activity = on; CollectionState.action(2); }
+                            toggled(on) => { CollectionState.activity = on; CollectionState.action(CollectionAction.save-rules); }
                         }
                     }
                     Rule { }
@@ -242,7 +242,7 @@ export component CollectionPanel inherits Rectangle {
                             label: @tr("不记录输入");
                             checked: CollectionState.input;
                             enabled: !CollectionState.busy && CollectionState.app-index >= 0;
-                            toggled(on) => { CollectionState.input = on; CollectionState.action(2); }
+                            toggled(on) => { CollectionState.input = on; CollectionState.action(CollectionAction.save-rules); }
                         }
                     }
                     Rule { }
@@ -254,7 +254,7 @@ export component CollectionPanel inherits Rectangle {
                             label: @tr("不拍摄快照");
                             checked: CollectionState.snapshots;
                             enabled: !CollectionState.busy && CollectionState.app-index >= 0;
-                            toggled(on) => { CollectionState.snapshots = on; CollectionState.action(2); }
+                            toggled(on) => { CollectionState.snapshots = on; CollectionState.action(CollectionAction.save-rules); }
                         }
                     }
                     Rule { }
@@ -285,7 +285,7 @@ export component CollectionPanel inherits Rectangle {
                             Action {
                                 text: @tr("合并…");
                                 enabled: !CollectionState.busy && CollectionState.app-index >= 0 && CollectionState.merge-index >= 0 && CollectionState.merge-index != CollectionState.app-index;
-                                clicked => { CollectionState.confirm = 2; }
+                                clicked => { CollectionState.confirm = CollectionConfirm.merge; }
                             }
                         }
                         Note {
@@ -306,7 +306,7 @@ export component CollectionPanel inherits Rectangle {
                                 text: @tr("解除");
                                 accessible-label: @tr("解除合并 {}", link);
                                 enabled: !CollectionState.busy;
-                                clicked => { CollectionState.link-index = index; CollectionState.action(4); }
+                                clicked => { CollectionState.link-index = index; CollectionState.action(CollectionAction.unmerge); }
                             }
                         }
                         Note { text: @tr("解除后恢复合并前的规则；合并期间新增的排除默认保留给双方。"); font-size: 12px; }
@@ -328,7 +328,7 @@ export component CollectionPanel inherits Rectangle {
                                 text: CollectionState.app-index >= 0 ? @tr("删除「{}」的历史…", CollectionState.app-name) : @tr("删除历史…");
                                 danger: true;
                                 enabled: !CollectionState.busy && CollectionState.app-index >= 0;
-                                clicked => { CollectionState.confirm = 1; }
+                                clicked => { CollectionState.confirm = CollectionConfirm.delete-history; }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -337,7 +337,7 @@ export component CollectionPanel inherits Rectangle {
             }
         }
 
-        if CollectionState.page == 1 : ScrollView {
+        if CollectionState.page == CollectionPage.keys : ScrollView {
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
                 alignment: start;

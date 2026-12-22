@@ -14,7 +14,7 @@ use std::{
 
 use slint::ComponentHandle;
 
-use crate::{AppWindow, Theme};
+use crate::{AppWindow, SettingsState, Theme, status_ui::show_status};
 
 pub const FILE: &str = "language.txt";
 
@@ -167,19 +167,22 @@ pub fn apply_interface(theme: &Theme) {
 /// Shows the saved choice on the General page and switches when it changes;
 /// `relabel` rewrites what Rust wrote in the previous language.
 pub fn install(window: &AppWindow, control: PathBuf, relabel: impl Fn(&AppWindow) + 'static) {
-    window.set_language_choice(load(&control));
+    let settings = window.global::<SettingsState>();
+    window
+        .global::<SettingsState>()
+        .set_language_choice(load(&control));
     apply_interface(&window.global::<Theme>());
     let weak = window.as_weak();
-    window.on_language_selected(move |choice| {
+    settings.on_language_selected(move |choice| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        window.set_language_choice(choice);
+        window.global::<SettingsState>().set_language_choice(choice);
         set(resolve(choice, system_tag));
         apply_interface(&window.global::<Theme>());
         relabel(&window);
         if let Err(error) = save(&control, choice) {
-            window.set_action_status(tr!("语言设置未能保存：{}", error).into());
+            show_status(&window, tr!("语言设置未能保存：{}", error));
         }
     });
 }

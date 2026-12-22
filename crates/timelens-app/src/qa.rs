@@ -25,7 +25,11 @@ use slint::{
     },
 };
 
-use crate::{AppWindow, CategoryState, CollectionState, DataState};
+use crate::{
+    AppWindow, CategoryState, CollectionAction, CollectionPage, CollectionState, DataState,
+    MovePhase, Page, RangeState, SettingsState, SettingsTab, ShellState, SnapshotState, StatsState,
+    StatsTab, TimelineState,
+};
 
 static HEADLESS: AtomicBool = AtomicBool::new(false);
 
@@ -135,18 +139,22 @@ impl EventLoopProxy for Proxy {
 
 type Step = (&'static str, fn(&AppWindow));
 
-fn settings(window: &AppWindow, tab: i32) {
-    window.set_settings_open(true);
-    window.set_settings_tab(tab);
-    window.set_snapshot_open(tab == 1);
+fn settings(window: &AppWindow, tab: SettingsTab) {
+    window.global::<SettingsState>().set_open(true);
+    window.global::<SettingsState>().set_tab(tab);
+    window
+        .global::<SnapshotState>()
+        .set_open(tab == SettingsTab::Snapshots);
     match tab {
-        1 => window.invoke_snapshot_opened(),
-        2 => {
+        SettingsTab::Snapshots => window.global::<SnapshotState>().invoke_opened(),
+        SettingsTab::Rules => {
             // As the settings do: the rules page, not the key statistics.
-            window.global::<CollectionState>().set_page(0);
+            window
+                .global::<CollectionState>()
+                .set_page(CollectionPage::Rules);
             window.global::<CollectionState>().invoke_opened();
         }
-        4 => window.global::<CategoryState>().invoke_opened(),
+        SettingsTab::Categories => window.global::<CategoryState>().invoke_opened(),
         _ => {}
     }
 }
@@ -154,74 +162,92 @@ fn settings(window: &AppWindow, tab: i32) {
 /// Pick the history's first activity that has applications used alongside it,
 /// or else its first activity.
 fn select_activity(window: &AppWindow) {
-    let items = window.get_history().iter().collect::<Vec<_>>();
+    let items = window
+        .global::<TimelineState>()
+        .get_history()
+        .iter()
+        .collect::<Vec<_>>();
     let entry = items
         .iter()
         .find(|item| item.kind == 2 && item.stack.row_count() > 0)
         .or_else(|| items.iter().find(|item| item.kind == 2));
     if let Some(entry) = entry {
-        window.invoke_history_select(entry.key.clone());
+        window
+            .global::<TimelineState>()
+            .invoke_select(entry.key.clone());
     }
 }
 
 const STEPS: &[Step] = &[
-    ("01-timeline", |w| w.invoke_navigate(0)),
+    ("01-timeline", |w| {
+        w.global::<ShellState>().invoke_navigate(Page::Timeline)
+    }),
     ("02-timeline-detail", select_activity),
     ("03-timeline-scrolled", |w| {
-        w.invoke_history_close();
-        w.set_history_follow(false);
-        w.set_history_scroll(-300.0);
+        w.global::<TimelineState>().invoke_close();
+        w.global::<TimelineState>().set_follow(false);
+        w.global::<TimelineState>().set_scroll(-300.0);
     }),
-    ("03a-timeline-top", |w| w.set_history_scroll(0.0)),
+    ("03a-timeline-top", |w| {
+        w.global::<TimelineState>().set_scroll(0.0)
+    }),
     ("03b-apps", |w| {
-        w.set_history_follow(true);
-        w.set_history_to_end(w.get_history_to_end() + 1);
-        w.set_stats_tab(0);
-        w.invoke_navigate(3);
+        w.global::<TimelineState>().set_follow(true);
+        w.global::<TimelineState>()
+            .set_to_end(w.global::<TimelineState>().get_to_end() + 1);
+        w.global::<StatsState>().set_tab(StatsTab::Apps);
+        w.global::<ShellState>().invoke_navigate(Page::Stats);
     }),
     ("04-apps-detail", |w| {
-        w.set_app_detail_open(true);
-        w.invoke_app_selected(1);
+        w.global::<StatsState>().set_detail_open(true);
+        w.global::<StatsState>().invoke_app_selected(1);
     }),
     ("05-snapshots", |w| {
-        w.set_app_detail_open(false);
-        w.invoke_navigate(2);
+        w.global::<StatsState>().set_detail_open(false);
+        w.global::<ShellState>().invoke_navigate(Page::Snapshots);
     }),
     ("05a-snapshots-wide-list", |w| {
-        w.set_snapshot_list_width(760.0);
-        w.invoke_snapshot_step(-1, 1);
+        w.global::<SnapshotState>().set_list_width(760.0);
+        w.global::<SnapshotState>().invoke_step(-1, 1);
     }),
     ("05b-snapshot-viewer", |w| {
-        w.set_snapshot_list_width(432.0);
-        w.set_snapshot_viewer_open(true);
+        w.global::<SnapshotState>().set_list_width(432.0);
+        w.global::<SnapshotState>().set_viewer_open(true);
     }),
     ("05c-stats-keys", |w| {
-        w.set_snapshot_viewer_open(false);
-        w.set_stats_tab(1);
-        w.invoke_navigate(3);
-        w.global::<CollectionState>().set_page(1);
-        w.global::<CollectionState>().invoke_action(7);
+        w.global::<SnapshotState>().set_viewer_open(false);
+        w.global::<StatsState>().set_tab(StatsTab::Keys);
+        w.global::<ShellState>().invoke_navigate(Page::Stats);
+        w.global::<CollectionState>().set_page(CollectionPage::Keys);
+        w.global::<CollectionState>()
+            .invoke_action(CollectionAction::LoadKeys);
     }),
     ("06-stats-gaps", |w| {
-        w.set_stats_tab(0);
-        w.set_app_detail_open(false);
-        w.set_apps_gaps_open(true);
+        w.global::<StatsState>().set_tab(StatsTab::Apps);
+        w.global::<StatsState>().set_detail_open(false);
+        w.global::<StatsState>().set_gaps_open(true);
     }),
     ("06a-stats-trend", |w| {
-        w.set_apps_gaps_open(false);
-        w.set_stats_tab(2);
+        w.global::<StatsState>().set_gaps_open(false);
+        w.global::<StatsState>().set_tab(StatsTab::Trend);
     }),
-    ("08-settings-privacy", |w| settings(w, 0)),
-    ("09-settings-snapshots", |w| settings(w, 1)),
-    ("10-settings-rules", |w| settings(w, 2)),
-    ("10a-settings-categories", |w| settings(w, 4)),
-    ("11-settings-data", |w| settings(w, 3)),
-    ("13-settings-about", |w| settings(w, 5)),
+    ("08-settings-privacy", |w| {
+        settings(w, SettingsTab::Recording)
+    }),
+    ("09-settings-snapshots", |w| {
+        settings(w, SettingsTab::Snapshots)
+    }),
+    ("10-settings-rules", |w| settings(w, SettingsTab::Rules)),
+    ("10a-settings-categories", |w| {
+        settings(w, SettingsTab::Categories)
+    }),
+    ("11-settings-data", |w| settings(w, SettingsTab::Data)),
+    ("13-settings-about", |w| settings(w, SettingsTab::About)),
     ("14-move-progress", |w| {
         let data = w.global::<DataState>();
         data.set_move_progress(0.42);
         data.set_move_step(crate::i18n::tr!("正在复制 {} / {}", "12.4 MB", "29.5 MB").into());
-        data.set_move_phase(1);
+        data.set_move_phase(MovePhase::Moving);
     }),
     ("15-move-failed", |w| {
         let data = w.global::<DataState>();
@@ -230,35 +256,40 @@ const STEPS: &[Step] = &[
 原来的数据没有改动，Timelens 会继续使用原位置。"
                 .into(),
         );
-        data.set_move_phase(3);
+        data.set_move_phase(MovePhase::Failed);
     }),
     ("16-dark-timeline", |w| {
-        w.global::<DataState>().set_move_phase(0);
-        w.set_settings_open(false);
-        w.invoke_theme_mode_selected(2);
-        w.invoke_navigate(0);
+        w.global::<DataState>().set_move_phase(MovePhase::Idle);
+        w.global::<SettingsState>().set_open(false);
+        w.global::<SettingsState>().invoke_theme_mode_selected(2);
+        w.global::<ShellState>().invoke_navigate(Page::Timeline);
         select_activity(w);
     }),
     ("17-dark-apps", |w| {
-        w.invoke_history_close();
-        w.set_stats_tab(0);
-        w.invoke_navigate(3);
+        w.global::<TimelineState>().invoke_close();
+        w.global::<StatsState>().set_tab(StatsTab::Apps);
+        w.global::<ShellState>().invoke_navigate(Page::Stats);
     }),
     ("18-dark-keys", |w| {
-        w.set_stats_tab(1);
-        w.global::<CollectionState>().set_page(1);
-        w.global::<CollectionState>().invoke_action(7);
+        w.global::<StatsState>().set_tab(StatsTab::Keys);
+        w.global::<CollectionState>().set_page(CollectionPage::Keys);
+        w.global::<CollectionState>()
+            .invoke_action(CollectionAction::LoadKeys);
     }),
     // The fixture's day, hour by hour.
     ("18a-dark-trend-day", |w| {
-        w.set_stats_tab(2);
-        w.set_stats_all(false);
-        w.invoke_day_selected(-1);
-        w.invoke_apps_scope_changed();
+        w.global::<StatsState>().set_tab(StatsTab::Trend);
+        w.global::<StatsState>().set_all(false);
+        w.global::<RangeState>().invoke_day_selected(-1);
+        w.global::<StatsState>().invoke_scope_changed();
     }),
-    ("19-dark-snapshots", |w| w.invoke_navigate(2)),
-    ("21-dark-settings-general", |w| settings(w, 6)),
-    ("22-dark-settings-data", |w| settings(w, 3)),
+    ("19-dark-snapshots", |w| {
+        w.global::<ShellState>().invoke_navigate(Page::Snapshots)
+    }),
+    ("21-dark-settings-general", |w| {
+        settings(w, SettingsTab::General)
+    }),
+    ("22-dark-settings-data", |w| settings(w, SettingsTab::Data)),
 ];
 
 pub fn install(window: &AppWindow) -> Option<Timer> {

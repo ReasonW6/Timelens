@@ -12,7 +12,7 @@ use windows::{
     core::w,
 };
 
-use crate::{AppWindow, Theme, window_chrome};
+use crate::{AppWindow, SettingsState, Theme, status_ui::show_status, window_chrome};
 
 pub const FILE: &str = "appearance.txt";
 
@@ -76,19 +76,20 @@ fn show(window: &AppWindow, dark: bool) {
 /// Applies the saved choice and saves new ones. The tray calls
 /// [`follow_system`] when the system's settings change.
 pub fn install(window: &AppWindow, control: PathBuf) {
+    let settings = window.global::<SettingsState>();
     let theme = window.global::<Theme>();
     theme.set_mode(load(&control));
     show(window, dark(theme.get_mode(), system_dark()));
 
     let weak = window.as_weak();
-    window.on_theme_mode_selected(move |mode| {
+    settings.on_theme_mode_selected(move |mode| {
         let Some(window) = weak.upgrade() else {
             return;
         };
         window.global::<Theme>().set_mode(mode);
         show(&window, dark(mode, system_dark()));
         if let Err(error) = save(&control, mode) {
-            window.set_action_status(tr!("主题设置未能保存：{}", error).into());
+            show_status(&window, tr!("主题设置未能保存：{}", error));
         }
     });
 }

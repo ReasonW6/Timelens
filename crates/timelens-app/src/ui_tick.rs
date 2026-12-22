@@ -5,23 +5,22 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 use slint::{ComponentHandle, Timer, TimerMode};
 use timelens_storage::Storage;
 
+use crate::background::Actions;
 use crate::collector_link::{self, CollectorStatus};
 use crate::i18n::tr;
 use crate::state::{ActionStatus, AppsState, SnapshotUiState, UiState};
 use crate::{
-    AppWindow, CategoryState, CollectionState, DataState, Theme, apps_ui, collection_ui, data_ui,
-    history, live_input, snapshot_ui, timeline_ui, tray, trend_ui, ui_refresh, window_chrome,
+    AppWindow, CategoryState, CollectionState, DataState, Page, SettingsState, SettingsTab,
+    ShellState, SnapshotState, StatsState, StatsTab, Theme, apps_ui, collection_ui, data_ui,
+    history, live_input, snapshot_ui, status_ui::show_status, timeline_ui, tray, trend_ui,
+    ui_refresh, window_chrome,
 };
 
 /// How often the UI timer runs while the main window can be seen, and while it
@@ -44,9 +43,9 @@ pub(crate) struct UiTick {
     ui_state: Rc<RefCell<UiState>>,
     snapshot_state: Rc<RefCell<SnapshotUiState>>,
     history_state: Rc<RefCell<history::HistoryState>>,
-    action_busy: Arc<AtomicBool>,
+    actions: Actions,
     collector_statuses: mpsc::Receiver<CollectorStatus>,
-    actions: mpsc::Receiver<ActionStatus>,
+    action_statuses: mpsc::Receiver<ActionStatus>,
     /// Set when the interface language changes; Rust-written words are
     /// rewritten on the next tick.
     relabel_pending: Rc<Cell<bool>>,
@@ -67,9 +66,9 @@ impl UiTick {
         ui_state: Rc<RefCell<UiState>>,
         snapshot_state: Rc<RefCell<SnapshotUiState>>,
         history_state: Rc<RefCell<history::HistoryState>>,
-        action_busy: Arc<AtomicBool>,
+        actions: Actions,
         collector_statuses: mpsc::Receiver<CollectorStatus>,
-        actions: mpsc::Receiver<ActionStatus>,
+        action_statuses: mpsc::Receiver<ActionStatus>,
         relabel_pending: Rc<Cell<bool>>,
     ) -> Self {
         Self {
@@ -78,9 +77,9 @@ impl UiTick {
             ui_state,
             snapshot_state,
             history_state,
-            action_busy,
-            collector_statuses,
             actions,
+            collector_statuses,
+            action_statuses,
             relabel_pending,
             ui_refresh: ui_refresh::UiRefresh::new(Instant::now()),
             recovery_shown: false,
@@ -113,7 +112,7 @@ impl UiTick {
                 timer.set_interval(interval(shown));
             }
             if let Some(window) = weak.upgrade() {
-                window.set_window_shown(shown);
+                window.global::<ShellState>().set_window_shown(shown);
             }
             if !shown {
                 let weak = weak.clone();
@@ -136,7 +135,9 @@ impl UiTick {
                 window_chrome::apply(window.window(), window.global::<Theme>().get_dark());
         }
         show_page_statuses(window);
-        window.set_action_busy(self.action_busy.load(Ordering::Acquire));
+        window
+            .global::<ShellState>()
+            .set_action_busy(self.actions.running());
         let ui_active = window.window().is_visible() && !window.window().is_minimized();
         self.follow_live_input(window, ui_active);
         if ui_active {
@@ -151,23 +152,23 @@ impl UiTick {
         refresh_requested |= self.follow_relabel(window);
         refresh_requested |= self.show_action_results(window);
         self.ui_refresh.request(refresh_requested);
-        if self.ui_refresh.due(
-            ui_active,
-            self.action_busy.load(Ordering::Acquire),
-            Instant::now(),
-        ) {
+        if self
+            .ui_refresh
+            .due(ui_active, self.actions.running(), Instant::now())
+        {
             self.refresh_pages(window);
         }
     }
 
     /// Live input is sent only while the statistics page shows it.
     fn follow_live_input(&self, window: &AppWindow, ui_active: bool) {
+        let stats = window.global::<StatsState>();
         live_input::set_wanted(
-            ui_active && window.get_page() == 3,
-            window.get_stats_tab() == 1,
+            ui_active && window.global::<ShellState>().get_page() == Page::Stats,
+            stats.get_tab() == StatsTab::Keys,
         );
         if live_input::wanted()
-            && window.get_stats_tab() == 1
+            && stats.get_tab() == StatsTab::Keys
             && collection_ui::keys_due(Instant::now())
         {
             collection_ui::refresh_keys(window);
@@ -178,13 +179,13 @@ impl UiTick {
         apps_ui::request_apps(window, &self.storage, &self.ui_state);
         trend_ui::request(window, &self.storage, &self.ui_state.borrow());
         if let Err(error) = apps_ui::poll_apps(window, &self.ui_state) {
-            window.set_action_status(tr!("读取应用统计失败：{}", error).into());
+            show_status(window, tr!("读取应用统计失败：{}", error));
         }
         let state = self.ui_state.borrow();
         let scope = apps_ui::apps_scope(window, &state);
         // Only a scope not shown yet reads as loading; the periodic refresh
         // of the one on screen keeps it as it is instead of dimming it.
-        window.set_apps_loading(
+        window.global::<StatsState>().set_loading(
             state
                 .apps
                 .shown
@@ -194,22 +195,23 @@ impl UiTick {
     }
 
     fn show_collector(&mut self, window: &AppWindow) {
+        let shell = window.global::<ShellState>();
         while let Ok(status) = self.collector_statuses.try_recv() {
             match status {
                 CollectorStatus::Connected(message) => {
                     self.collector_seen = Some(Instant::now());
-                    window.set_collector_status(message.into());
+                    shell.set_collector_status(message.into());
                 }
                 CollectorStatus::Failed(error) => {
                     if collector_link::collector_reset_active(&self.control_directory) {
-                        window.set_collector_status(tr!("正在安全暂停采集器…").into());
+                        shell.set_collector_status(tr!("正在安全暂停采集器…").into());
                     } else {
-                        window.set_collector_status(tr!("握手失败：{}", error).into());
+                        shell.set_collector_status(tr!("握手失败：{}", error).into());
                     }
                 }
             }
         }
-        window.set_collector_state(collector_link::collector_state(
+        shell.set_collector_state(collector_link::collector_state(
             self.started.elapsed(),
             self.collector_seen.map(|seen| seen.elapsed()),
             collector_link::collector_reset_active(&self.control_directory),
@@ -219,30 +221,33 @@ impl UiTick {
     /// Forgets what was read from the dataset once it changed underneath,
     /// for example after a restore or relocation.
     fn follow_data_change(&mut self, window: &AppWindow) -> bool {
+        let snapshots = window.global::<SnapshotState>();
         if data_ui::data_generation() == self.data_generation {
             return false;
         }
         self.data_generation = data_ui::data_generation();
         *self.snapshot_state.borrow_mut() = SnapshotUiState::default();
         snapshot_ui::clear_snapshot_preview(window);
-        window.set_snapshot_selected_index(-1);
-        window.set_snapshot_detail(tr!("数据已变更，请重新选择快照").into());
+        snapshots.set_selected_index(-1);
+        snapshots.set_detail(tr!("数据已变更，请重新选择快照").into());
         self.forget_gathered();
         true
     }
 
     /// Rewrites what Rust wrote after the interface language changed.
     fn follow_relabel(&self, window: &AppWindow) -> bool {
+        let settings = window.global::<SettingsState>();
+        let snapshots = window.global::<SnapshotState>();
         if !self.relabel_pending.take() {
             return false;
         }
         *self.snapshot_state.borrow_mut() = SnapshotUiState::default();
-        window.set_snapshot_selected_index(-1);
-        window.set_snapshot_detail("".into());
+        snapshots.set_selected_index(-1);
+        snapshots.set_detail("".into());
         // The trend's words and preset names follow the language too.
         self.forget_gathered();
-        window.invoke_general_opened();
-        if window.get_settings_open() && window.get_settings_tab() == 2 {
+        settings.invoke_general_opened();
+        if settings.get_open() && settings.get_tab() == SettingsTab::Rules {
             window.global::<CollectionState>().invoke_opened();
         }
         tray::relabel();
@@ -251,8 +256,8 @@ impl UiTick {
 
     fn show_action_results(&self, window: &AppWindow) -> bool {
         let mut refresh_requested = false;
-        while let Ok(status) = self.actions.try_recv() {
-            window.set_action_status(status.message.into());
+        while let Ok(status) = self.action_statuses.try_recv() {
+            show_status(window, status.message);
             if status.refresh {
                 // Cleaning or clearing may have removed earlier days' records.
                 self.forget_gathered();
@@ -272,7 +277,7 @@ impl UiTick {
     fn refresh_pages(&mut self, window: &AppWindow) {
         let result = timeline_ui::refresh_timeline(window, &self.storage, &self.ui_state).and_then(
             |refreshed| {
-                if refreshed && window.get_snapshot_open() {
+                if refreshed && window.global::<SnapshotState>().get_open() {
                     snapshot_ui::refresh_snapshot_panel(
                         window,
                         &self.storage,
@@ -290,7 +295,7 @@ impl UiTick {
             Ok(true) => self.ui_refresh.refreshed(Instant::now()),
             // Storage is busy with a long task; try again on a later tick.
             Ok(false) => {}
-            Err(error) => window.set_action_status(tr!("刷新失败：{}", error).into()),
+            Err(error) => show_status(window, tr!("刷新失败：{}", error)),
         }
     }
 }
@@ -308,7 +313,7 @@ fn show_page_statuses(window: &AppWindow) {
         categories.get_status(),
     ] {
         if !status.is_empty() {
-            window.set_action_status(status);
+            show_status(window, status);
         }
     }
     data.set_status("".into());
@@ -317,9 +322,10 @@ fn show_page_statuses(window: &AppWindow) {
 }
 
 fn show_recovery_needed(window: &AppWindow) {
+    let settings = window.global::<SettingsState>();
     window.global::<DataState>().set_open(true);
-    window.set_settings_open(true);
-    window.set_settings_tab(3);
+    settings.set_open(true);
+    settings.set_tab(SettingsTab::Data);
     window.global::<DataState>().set_recovery_needed(true);
     window.global::<DataState>().set_status(
         tr!("发现数据损坏，已停止写入。请进入恢复界面，保留原件并恢复到新目录。").into(),

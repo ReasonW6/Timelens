@@ -1,0 +1,95 @@
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme, Note, Rule, Segmented, Segment, Switch, SettingRow, SettingsHeader, SettingsGroup } from "theme.slint";
+import { SettingsState } from "state.slint";
+
+// Look, language, short applications and starting with Windows.
+export component GeneralSettings inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        alignment: start; spacing: 10px; padding-right: 18px; padding-bottom: 20px;
+        SettingsHeader { text: @tr("外观"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("主题");
+                description: Theme.mode == 0 ? @tr("跟随 Windows 的应用模式，切换后这里随之改变。") : @tr("固定使用所选外观，不随 Windows 改变。");
+                icon: Theme.dark ? @image-url("icons/moon.svg") : @image-url("icons/sun.svg");
+                Segmented {
+                    Segment { text: @tr("跟随系统"); selected: Theme.mode == 0; clicked => { SettingsState.theme-mode-selected(0); } }
+                    Segment { text: @tr("浅色"); icon: @image-url("icons/sun.svg"); selected: Theme.mode == 1; clicked => { SettingsState.theme-mode-selected(1); } }
+                    Segment { text: @tr("深色"); icon: @image-url("icons/moon.svg"); selected: Theme.mode == 2; clicked => { SettingsState.theme-mode-selected(2); } }
+                }
+            }
+            Rule { }
+            SettingRow {
+                title: @tr("语言");
+                description: @tr("系统默认跟随 Windows 的显示语言，不支持的语言显示为英文。");
+                icon: @image-url("icons/language.svg");
+                ComboBox {
+                    width: 160px; height: 34px;
+                    // Languages go by their own names; only following Windows is translated.
+                    property <string> system-label: @tr("系统默认");
+                    model: [self.system-label, "简体中文", "繁體中文", "English", "日本語", "한국어"];
+                    current-index <=> SettingsState.language-choice;
+                    // The shown text keeps its words once picked, so it follows a new language.
+                    changed system-label => { self.current-value = self.model[self.current-index]; }
+                    selected => { SettingsState.language-selected(self.current-index); }
+                }
+            }
+            Rule { }
+            SettingRow {
+                title: @tr("界面缩放");
+                description: @tr("在 Windows 显示缩放的基础上放大或缩小界面；屏幕放不下时自动减小放大比例。");
+                icon: @image-url("icons/zoom-in.svg");
+                ComboBox {
+                    width: 160px; height: 34px;
+                    model: ["80%", "90%", "100%", "110%", "125%", "150%"];
+                    current-index <=> SettingsState.ui-scale-choice;
+                    selected => { SettingsState.ui-scale-selected(self.current-index); }
+                }
+            }
+        }
+        SettingsHeader { text: @tr("统计"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("隐藏短时应用");
+                description: @tr("统计中不显示打开时间不到设定秒数的应用。它们照常记录，时间线里仍然可见。");
+                icon: @image-url("icons/clock.svg");
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        width: 72px; height: 34px;
+                        input-type: number;
+                        text <=> SettingsState.short-apps-seconds;
+                        enabled: SettingsState.short-apps-hidden;
+                        edited => { SettingsState.short-apps-changed(SettingsState.short-apps-hidden, self.text); }
+                    }
+                    Text { text: @tr("秒"); color: Theme.ink-2; font-size: 13px; vertical-alignment: center; }
+                    Switch {
+                        label: @tr("隐藏短时应用");
+                        checked: SettingsState.short-apps-hidden;
+                        toggled(on) => {
+                            SettingsState.short-apps-hidden = on;
+                            SettingsState.short-apps-changed(on, SettingsState.short-apps-seconds);
+                        }
+                    }
+                }
+            }
+        }
+        SettingsHeader { text: @tr("启动"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("开机自启动");
+                description: @tr("登录 Windows 后在后台启动 Timelens。");
+                icon: @image-url("icons/player-play.svg");
+                Switch {
+                    label: @tr("开机自启动");
+                    checked: SettingsState.startup-enabled;
+                    enabled: SettingsState.startup-available && !SettingsState.startup-busy;
+                    toggled(on) => { SettingsState.startup-changed(on); }
+                }
+            }
+        }
+        Note { text: SettingsState.startup-status; color: Theme.ink-2; font-size: 12px; }
+        Note { text: @tr("更改时需要管理员确认。关闭自启动不会停止当前记录，之后仍可手动打开 Timelens。"); font-size: 12px; }
+    }
+}

@@ -1,0 +1,112 @@
+import { Theme } from "theme.slint";
+import { AppRow } from "models.slint";
+import { SettingsTab, ItemAction } from "actions.slint";
+import { CollectionState } from "collection-panel.slint";
+import { StatsState, SettingsState } from "state.slint";
+import { MenuAction } from "parts.slint";
+
+// The right-click menu of an application in the statistics or of an
+// activity on the timeline, opened where it was asked for. It covers
+// the window it stands in, so the popup keeps within it.
+export component ItemMenu inherits Rectangle {
+    callback act-on-activity(string, ItemAction);
+    // On an activity, or else on an application.
+    private property <bool> on-activity;
+    private property <AppRow> app;
+    private property <string> key;
+    private property <string> name;
+    private property <Point> at;
+    // An activity no application is known for offers its snapshots alone.
+    private property <bool> has-app;
+    // The menu's entries as the actions below, in order, and the one the
+    // arrow keys are on, or -1.
+    private property <[ItemAction]> actions: !root.has-app ? [ItemAction.view]
+        : root.on-activity || !StatsState.all ? [ItemAction.view, ItemAction.stop-recording, ItemAction.rules, ItemAction.delete-stretch, ItemAction.delete-history]
+        : [ItemAction.view, ItemAction.stop-recording, ItemAction.rules, ItemAction.delete-history];
+    private property <int> current: -1;
+    pure function on(action: ItemAction) -> bool {
+        return root.current >= 0 && root.actions[root.current] == action;
+    }
+    public function open-for-app(app: AppRow, at: Point) {
+        root.on-activity = false;
+        root.app = app;
+        root.name = app.name;
+        root.has-app = true;
+        root.at = at;
+        root.current = -1;
+        popup.show();
+    }
+    public function open-for-activity(key: string, name: string, has-app: bool, at: Point) {
+        root.on-activity = true;
+        root.key = key;
+        root.name = name;
+        root.has-app = has-app;
+        root.at = at;
+        root.current = -1;
+        popup.show();
+    }
+    function act(action: ItemAction) {
+        popup.close();
+        if root.on-activity {
+            root.act-on-activity(root.key, action);
+        } else if action == ItemAction.view {
+            // The list may have been sorted again since the menu opened.
+            if StatsState.app-identity-selected(root.app.identity) {
+                StatsState.windows-expanded = false;
+                StatsState.detail-open = true;
+            }
+        } else {
+            CollectionState.app-menu(root.app.identity, action);
+            if action == ItemAction.rules { SettingsState.show(SettingsTab.rules); }
+        }
+    }
+    popup := PopupWindow {
+        x: min(root.at.x, root.width - 244px);
+        y: root.at.y + menu-sheet.preferred-height + 8px > root.height ? max(8px, root.at.y - menu-sheet.preferred-height) : root.at.y;
+        width: 236px;
+        height: menu-sheet.preferred-height;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        // The menu takes the keyboard as it opens: arrows move, Enter or
+        // Space chooses, Escape closes.
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    popup.close();
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.current = Math.mod(root.current + 1, root.actions.length);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.current = root.current <= 0 ? root.actions.length - 1 : root.current - 1;
+                    return accept;
+                }
+                if (event.text == "\n" || event.text == " ") && root.current >= 0 {
+                    root.act(root.actions[root.current]);
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                background: Theme.surface;
+                border-radius: 12px;
+                border-width: 1px; border-color: Theme.line-strong;
+                drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: Theme.shadow-strong;
+                menu-sheet := VerticalLayout {
+                    padding: 6px; spacing: 1px;
+                    Text { x: 10px; height: 28px; text: root.name; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; overflow: elide; }
+                    if !root.on-activity : MenuAction { text: @tr("查看详情"); icon: @image-url("icons/app-window.svg"); active: root.on(ItemAction.view); clicked => { root.act(ItemAction.view); } }
+                    if root.on-activity : MenuAction { text: @tr("查看这段的快照"); icon: @image-url("icons/photo.svg"); active: root.on(ItemAction.view); clicked => { root.act(ItemAction.view); } }
+                    if root.has-app : MenuAction { text: @tr("不再记录这个应用"); icon: @image-url("icons/ban.svg"); active: root.on(ItemAction.stop-recording); clicked => { root.act(ItemAction.stop-recording); } }
+                    if root.has-app : MenuAction { text: @tr("这个应用的规则"); icon: @image-url("icons/adjustments-horizontal.svg"); active: root.on(ItemAction.rules); clicked => { root.act(ItemAction.rules); } }
+                    if root.has-app : Rectangle { height: 9px; Rectangle { x: 6px; width: parent.width - 12px; height: 1px; background: Theme.line; } }
+                    // All records leave no stretch narrower than the whole.
+                    if root.has-app && (root.on-activity || !StatsState.all) : MenuAction { text: @tr("删除本次记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.on(ItemAction.delete-stretch); clicked => { root.act(ItemAction.delete-stretch); } }
+                    if root.has-app : MenuAction { text: @tr("删除这个应用的全部记录…"); icon: @image-url("icons/trash.svg"); danger: true; active: root.on(ItemAction.delete-history); clicked => { root.act(ItemAction.delete-history); } }
+                }
+            }
+        }
+    }
+}

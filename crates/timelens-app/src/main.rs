@@ -4,6 +4,7 @@
 mod app_icon;
 mod appearance;
 mod apps_ui;
+mod background;
 mod categories_ui;
 mod collection_ui;
 mod collector_link;
@@ -48,7 +49,7 @@ use std::{
     env,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -292,8 +293,8 @@ fn run() -> Result<()> {
             // Each step runs on its own, so one that fails (as the integrity check
             // does on a quarantined dataset) does not skip the other; failures are
             // recorded instead of dropped.
-            let checked = snapshot::run_heavy_task(|| {
-                lock_storage(&maintenance_storage)?
+            let checked = background::with_storage(&maintenance_storage, |storage| {
+                storage
                     .maintenance()
                     .periodic_integrity_check(unix_time_ms())?;
                 Ok(())
@@ -301,10 +302,8 @@ fn run() -> Result<()> {
             if let Err(error) = checked {
                 diagnostics::record(&format!("periodic integrity check failed: {error:#}"));
             }
-            let cleaned = snapshot::run_heavy_task(|| {
-                lock_storage(&maintenance_storage)?
-                    .maintenance()
-                    .apply_retention(unix_time_ms())?;
+            let cleaned = background::with_storage(&maintenance_storage, |storage| {
+                storage.maintenance().apply_retention(unix_time_ms())?;
                 Ok(())
             });
             if let Err(error) = cleaned {
@@ -360,11 +359,14 @@ fn run_window(
     });
     let _pause_timer = pause::install(&window, control_directory.clone());
     short_apps::load(&control_directory);
-    window.set_short_apps_hidden(short_apps::current().on);
-    window.set_short_apps_seconds(short_apps::current().seconds.to_string().into());
-    window.set_storage_status(storage_status.into());
-    window.set_collector_status(tr!("等待受信采集器事件…").into());
-    window.set_build_version(env!("CARGO_PKG_VERSION").into());
+    let settings = window.global::<SettingsState>();
+    settings.set_short_apps_hidden(short_apps::current().on);
+    settings.set_short_apps_seconds(short_apps::current().seconds.to_string().into());
+    settings.set_storage_status(storage_status.into());
+    window
+        .global::<ShellState>()
+        .set_collector_status(tr!("等待受信采集器事件…").into());
+    settings.set_build_version(env!("CARGO_PKG_VERSION").into());
 
     let collector_statuses =
         collector_link::spawn(Arc::clone(&storage), pipe_name, window.as_weak());
@@ -372,20 +374,20 @@ fn run_window(
     let ui_state = Rc::new(RefCell::new(timeline_ui::today_state()));
     let snapshot_state = Rc::new(RefCell::new(SnapshotUiState::default()));
     let history_state = Rc::new(RefCell::new(history::HistoryState::new()));
-    let action_busy = Arc::new(AtomicBool::new(false));
     let (action_sender, action_receiver) = mpsc::channel();
+    let actions = background::Actions::new(Arc::clone(&storage), action_sender);
 
     status_ui::install(&window);
     timeline_ui::install(
         &window,
         Arc::clone(&storage),
         Rc::clone(&ui_state),
-        Arc::clone(&action_busy),
+        actions.clone(),
     );
     apps_ui::install(
         &window,
         Rc::clone(&ui_state),
-        Arc::clone(&action_busy),
+        actions.clone(),
         control_directory.clone(),
     );
     history::install(
@@ -394,28 +396,16 @@ fn run_window(
         Rc::clone(&ui_state),
         Rc::clone(&history_state),
     );
-    maintenance_ui::install(
-        &window,
-        Arc::clone(&storage),
-        Arc::clone(&action_busy),
-        action_sender.clone(),
-    );
+    maintenance_ui::install(&window, &actions);
     snapshot_ui::install(
         &window,
         &storage,
         &data_directory,
         &ui_state,
         &snapshot_state,
-        &action_busy,
-        &action_sender,
+        &actions,
     );
-    apps_ui::install_export_callback(
-        &window,
-        Arc::clone(&storage),
-        Rc::clone(&ui_state),
-        Arc::clone(&action_busy),
-        action_sender,
-    );
+    apps_ui::install_export_callback(&window, Rc::clone(&ui_state), actions.clone());
 
     refresh_timeline(&window, &storage, &ui_state)?;
     history::refresh(&window, &storage, &history_state)?;
@@ -440,7 +430,7 @@ fn run_window(
         ui_state,
         snapshot_state,
         history_state,
-        action_busy,
+        actions,
         collector_statuses,
         action_receiver,
         relabel_pending,

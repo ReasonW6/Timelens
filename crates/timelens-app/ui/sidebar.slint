@@ -1,0 +1,114 @@
+import { Theme, Dot, Action, NavItem } from "theme.slint";
+import { Page, CollectorState, CollectionAction } from "actions.slint";
+import { CollectionState } from "collection-panel.slint";
+import { ShellState, RangeState, StatsState, SettingsState } from "state.slint";
+import { QuickRange } from "range-picker.slint";
+
+// The pages, the recording state with its switch, and the settings, beside the
+// content; icons only in a narrow window.
+export component Sidebar inherits VerticalLayout {
+    private property <bool> recording-unavailable: !CollectionState.paused && ShellState.collector-state == CollectorState.silent;
+    public function focus-snapshots() { snapshots-nav.focus(); }
+    public function focus-settings() { settings-nav.focus(); }
+    function navigate(page: Page) {
+        StatsState.detail-open = false;
+        RangeState.origin-restore();
+        ShellState.navigate(page);
+    }
+    // Resuming is one click; pausing asks for how long.
+    function toggle-recording() {
+        if CollectionState.paused {
+            CollectionState.paused = false;
+            CollectionState.action(CollectionAction.set-paused);
+        } else {
+            pause-menu.show();
+        }
+    }
+
+    padding-left: ShellState.rail ? 10px : 14px; padding-right: ShellState.rail ? 6px : 10px; padding-top: 18px; padding-bottom: 14px;
+    spacing: 3px;
+    HorizontalLayout {
+        height: 46px; padding-left: ShellState.rail ? 13px : 8px; spacing: 11px;
+        Rectangle { width: 30px; Image { width: 30px; height: 30px; source: @image-url("icons/logo.svg"); } }
+        if !ShellState.rail : VerticalLayout {
+            alignment: center; spacing: 1px;
+            Text { text: "Timelens"; color: Theme.ink; font-family: Theme.font-display; font-size: 17px; font-weight: 700; }
+            Text { text: @tr("本机时间回看"); color: Theme.ink-3; font-size: 11px; }
+        }
+    }
+    Rectangle { height: 14px; }
+    NavItem { compact: ShellState.rail; text: @tr("时间线"); icon: @image-url("icons/clock.svg"); selected: ShellState.page == Page.timeline; clicked => { root.navigate(Page.timeline); } }
+    NavItem { compact: ShellState.rail; text: @tr("统计"); icon: @image-url("icons/chart-bar.svg"); selected: ShellState.page == Page.stats; clicked => { root.navigate(Page.stats); } }
+    snapshots-nav := NavItem { compact: ShellState.rail; text: @tr("快照"); icon: @image-url("icons/photo.svg"); selected: ShellState.page == Page.snapshots; clicked => { root.navigate(Page.snapshots); } }
+    Rectangle { vertical-stretch: 1; }
+    // A narrow sidebar keeps only the state dot and the switch.
+    if ShellState.rail : VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout { alignment: center; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == CollectorState.delivering; } }
+        Action {
+            height: 34px;
+            icon: CollectionState.paused ? @image-url("icons/player-play.svg") : @image-url("icons/player-pause.svg");
+            accessible-label: CollectionState.paused ? @tr("继续记录") : @tr("暂停记录");
+            accent: CollectionState.paused;
+            enabled: !CollectionState.busy && !ShellState.action-busy;
+            clicked => { root.toggle-recording(); }
+        }
+    }
+    if !ShellState.rail : Rectangle {
+        height: recording.preferred-height;
+        border-radius: 12px;
+        background: Theme.canvas-card;
+        border-width: 1px; border-color: Theme.line;
+        recording := VerticalLayout {
+            padding: 12px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle { width: 16px; Dot { tone: ShellState.recording-tone; halo: !CollectionState.paused && ShellState.collector-state == CollectorState.delivering; } }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: CollectionState.paused ? @tr("已暂停记录") : ShellState.collector-state == CollectorState.silent ? @tr("采集器未连接") : ShellState.collector-state == CollectorState.waiting ? @tr("正在连接采集器") : @tr("正在记录");
+                        color: root.recording-unavailable ? Theme.danger : Theme.ink;
+                        font-size: 13px; font-weight: 600;
+                    }
+                    Text {
+                        text: CollectionState.paused ? (CollectionState.resume-label != "" ? CollectionState.resume-label : @tr("直到手动继续")) : ShellState.collector-state == CollectorState.silent ? @tr("会自动尝试重启采集器") : ShellState.collector-state == CollectorState.waiting ? @tr("等待首次上报…") : @tr("数据只保存在这台电脑");
+                        color: Theme.ink-3; font-size: 11px; wrap: word-wrap;
+                    }
+                }
+            }
+            Action {
+                height: 30px;
+                text: CollectionState.paused ? @tr("继续记录") : @tr("暂停记录");
+                icon: CollectionState.paused ? @image-url("icons/player-play.svg") : @image-url("icons/player-pause.svg");
+                accent: CollectionState.paused;
+                enabled: !CollectionState.busy && !ShellState.action-busy;
+                clicked => { root.toggle-recording(); }
+            }
+        }
+    }
+    Rectangle { height: 8px; }
+    settings-nav := NavItem { compact: ShellState.rail; text: @tr("设置"); icon: @image-url("icons/settings.svg"); selected: SettingsState.open; clicked => { SettingsState.show(SettingsState.tab); } }
+
+    pause-menu := PopupWindow {
+        x: ShellState.rail ? 76px : 240px;
+        y: root.height - 260px;
+        width: 220px;
+        height: pause-sheet.preferred-height;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 12px;
+            border-width: 1px; border-color: Theme.line-strong;
+            drop-shadow-blur: 24px; drop-shadow-offset-y: 8px; drop-shadow-color: Theme.shadow-strong;
+            pause-sheet := VerticalLayout {
+                padding: 8px; spacing: 2px;
+                Text { x: 12px; height: 30px; text: @tr("暂停记录多久？"); color: Theme.ink-3; font-size: 12px; vertical-alignment: center; }
+                QuickRange { text: @tr("15 分钟"); clicked => { pause-menu.close(); CollectionState.pause-for(15); } }
+                QuickRange { text: @tr("1 小时"); clicked => { pause-menu.close(); CollectionState.pause-for(60); } }
+                QuickRange { text: @tr("直到明天"); clicked => { pause-menu.close(); CollectionState.pause-for(-2); } }
+                QuickRange { text: @tr("直到手动继续"); clicked => { pause-menu.close(); CollectionState.pause-for(-1); } }
+            }
+        }
+    }
+}

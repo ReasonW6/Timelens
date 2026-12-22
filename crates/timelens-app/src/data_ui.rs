@@ -1,5 +1,7 @@
+use crate::background::with_storage;
 use crate::i18n::{tr, trn};
-use crate::{AppWindow, DataState, SnapshotUiState};
+use crate::storage_lock::lock_storage;
+use crate::{AppWindow, DataAction, DataState, MovePhase, SnapshotUiState};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::TimeZone;
 use slint::ComponentHandle;
@@ -26,9 +28,6 @@ pub fn dataset_changed() {
     crate::snapshot::wake_scheduler();
 }
 
-fn lock(s: &Arc<Mutex<Storage>>) -> Result<std::sync::MutexGuard<'_, Storage>> {
-    s.lock().map_err(|_| anyhow!(tr!("存储锁不可用")))
-}
 pub fn choose_file(save: bool, extension: &str) -> Result<Option<PathBuf>> {
     choose_named(save, extension, None)
 }
@@ -351,7 +350,7 @@ pub fn install(
     let stage = Arc::new(Mutex::new(None::<PreparedRestore>));
     // The control directory never changes while Timelens runs.
     let mut control_directory = None;
-    if let Ok(s) = lock(&storage) {
+    if let Ok(s) = lock_storage(&storage) {
         w.global::<DataState>()
             .set_current_directory(s.data_directory().display().to_string().into());
         control_directory = Some(s.control_directory().to_path_buf());
@@ -369,7 +368,7 @@ pub fn install(
         let path = PathBuf::from(g.get_archive().as_str());
         let destination = g.get_destination().to_string();
         // Backups and restores each have their own password field.
-        let password = if action == 2 {
+        let password = if action == DataAction::CreateBackup {
             if g.get_password() != g.get_password_again() {
                 g.set_status(tr!("两次输入的备份密码不一致").into());
                 return;
@@ -398,7 +397,7 @@ pub fn install(
                     .single()
             })
             .map(|time| tr!("Timelens 快照 {}", time.format("%Y-%m-%d %H-%M")));
-        if action == 10 {
+        if action == DataAction::OpenRecoveryTool {
             let result: Result<()> = (|| {
                 use std::os::windows::process::CommandExt;
                 let control = control_directory.clone().context(tr!("存储锁不可用"))?;
@@ -421,33 +420,31 @@ pub fn install(
         let stage = stage.clone();
         g.set_busy(true);
         g.set_status("".into());
-        if action == 9 {
+        if action == DataAction::Move {
             g.set_move_progress(0.0);
             g.set_move_step(tr!("正在准备…").into());
-            g.set_move_phase(1);
+            g.set_move_phase(MovePhase::Moving);
         }
         std::thread::spawn(move || {
             let result: Result<Update> = (|| {
-                if action == 1 {
-                    return Ok(choose_file(false, "zip")?.map_or(Update::Canceled, Update::Path));
-                }
-                if action == 11 {
-                    return Ok(choose_folder(tr!("选择数据的新位置"))?
-                        .map_or(Update::Canceled, Update::Folder));
-                }
                 let password = if password.is_empty() {
                     None
                 } else {
                     Some(password.as_str())
                 };
                 match action {
-                    2 => {
+                    DataAction::ChooseBackup => {
+                        Ok(choose_file(false, "zip")?.map_or(Update::Canceled, Update::Path))
+                    }
+                    DataAction::ChooseFolder => Ok(choose_folder(tr!("选择数据的新位置"))?
+                        .map_or(Update::Canceled, Update::Folder)),
+                    DataAction::CreateBackup => {
                         let Some(path) = choose_file(true, "zip")? else {
                             return Ok(Update::Canceled);
                         };
                         crate::snapshot::run_heavy_task(|| {
                             let parent = {
-                                let mut s = lock(&storage)?;
+                                let mut s = lock_storage(&storage)?;
                                 s.backup().export(
                                     &path,
                                     BackupOptions {
@@ -472,8 +469,8 @@ pub fn install(
                             )))
                         })
                     }
-                    3 => crate::snapshot::run_heavy_task(|| {
-                        let parent = stage_parent(&*lock(&storage)?);
+                    DataAction::CheckBackup => crate::snapshot::run_heavy_task(|| {
+                        let parent = stage_parent(&*lock_storage(&storage)?);
                         let prepared = Storage::prepare_restore(&path, password, &parent)?;
                         let created = chrono::Local
                             .timestamp_millis_opt(prepared.info.created_utc_ms)
@@ -497,7 +494,7 @@ pub fn install(
                         *stage.lock().map_err(|_| anyhow!(tr!("恢复锁不可用")))? = Some(prepared);
                         Ok(Update::Ready(info))
                     }),
-                    4 => {
+                    DataAction::Restore => {
                         if !confirm {
                             bail!(tr!("请确认整体替换"));
                         }
@@ -507,20 +504,21 @@ pub fn install(
                             .take()
                             .context(tr!("请先重新校验备份"))?;
                         crate::snapshot::run_heavy_task(|| {
-                            let directory = lock(&storage)?.control_directory().to_path_buf();
+                            let directory =
+                                lock_storage(&storage)?.control_directory().to_path_buf();
                             let _collector = pause_collector(&directory)?;
-                            lock(&storage)?.backup().replace(prepared, true)?;
+                            lock_storage(&storage)?.backup().replace(prepared, true)?;
                             dataset_changed();
                             Ok(Update::Done(tr!("数据集已恢复。").into()))
                         })
                     }
-                    7 => {
+                    DataAction::ExportSnapshot => {
                         let id = slot.context(tr!("请先在快照面板选择一张可用图片"))?;
                         let Some(path) = choose_named(true, "webp", slot_name.as_deref())? else {
                             return Ok(Update::Canceled);
                         };
                         crate::snapshot::run_heavy_task(|| {
-                            let bytes = lock(&storage)?.snapshots().load_image(id)?.webp;
+                            let bytes = lock_storage(&storage)?.snapshots().load_image(id)?.webp;
                             let mut file = fs::OpenOptions::new()
                                 .create_new(true)
                                 .write(true)
@@ -530,21 +528,22 @@ pub fn install(
                             Ok(Update::Done(tr!("快照已导出到 {}", path.display())))
                         })
                     }
-                    8 => crate::snapshot::run_heavy_task(|| {
-                        lock(&storage)?.maintenance().verify_integrity()?;
+                    DataAction::VerifyIntegrity => with_storage(&storage, |storage| {
+                        storage.maintenance().verify_integrity()?;
                         Ok(Update::Checked(tr!(
                             "上次检查：{} · 通过",
                             chrono::Local::now().format("%H:%M")
                         )))
                     }),
-                    9 => {
+                    DataAction::Move => {
                         let moved = (|| {
                             let target = move_target(&destination)?;
                             crate::snapshot::run_heavy_task(|| {
-                                let control = lock(&storage)?.control_directory().to_path_buf();
+                                let control =
+                                    lock_storage(&storage)?.control_directory().to_path_buf();
                                 let _collector = pause_collector(&control)?;
                                 let mut shown = (-1.0_f32, Instant::now());
-                                let mut guard = lock(&storage)?;
+                                let mut guard = lock_storage(&storage)?;
                                 let remaining = guard.relocate(
                                     &target,
                                     |path| crate::local_config::publish(&control, path),
@@ -581,7 +580,9 @@ pub fn install(
                             )),
                         })
                     }
-                    _ => bail!(tr!("未知操作")),
+                    DataAction::OpenRecoveryTool => {
+                        unreachable!("handled before the worker starts")
+                    }
                 }
             })();
             let update = result.unwrap_or_else(|e| Update::Failed(e.to_string()));
@@ -607,13 +608,13 @@ pub fn install(
                 Update::Moved(message, location) => {
                     g.set_move_progress(1.0);
                     g.set_move_message(message.into());
-                    g.set_move_phase(2);
+                    g.set_move_phase(MovePhase::Moved);
                     g.set_destination("".into());
                     g.set_current_directory(location.into());
                 }
                 Update::MoveFailed(message) => {
                     g.set_move_message(message.into());
-                    g.set_move_phase(3);
+                    g.set_move_phase(MovePhase::Failed);
                 }
                 Update::Folder(path) => {
                     g.set_destination(path.to_string_lossy().into_owned().into());
@@ -623,7 +624,7 @@ pub fn install(
                     g.set_restore_ready(false);
                     g.set_restore_info("".into());
                     // A chosen backup is checked straight away.
-                    g.invoke_action(3);
+                    g.invoke_action(DataAction::CheckBackup);
                 }
                 Update::Checked(message) => {
                     g.set_integrity(message.into());

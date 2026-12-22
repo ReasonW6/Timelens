@@ -1,0 +1,67 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Note, Rule, Dot, Action, Switch, SettingsHeader, SettingsGroup, SettingRow } from "theme.slint";
+import { SettingsTab, CollectionAction } from "actions.slint";
+import { CollectionState } from "collection-panel.slint";
+import { ShellState, SettingsState } from "state.slint";
+
+// What is recorded and what never is, and the switch for it.
+export component RecordingSettings inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        alignment: start; spacing: 10px; padding-right: 18px; padding-bottom: 20px;
+        Rectangle {
+            height: privacy.preferred-height;
+            border-radius: 12px;
+            background: Theme.privacy-tint;
+            border-width: 1px; border-color: Theme.brand-line;
+            privacy := HorizontalLayout {
+                padding: 16px; spacing: 14px;
+                Rectangle {
+                    width: 36px; height: 36px; y: (parent.height - self.height) / 2;
+                    border-radius: 18px;
+                    background: Theme.brand.with-alpha(Theme.dark ? 0.2 : 0.12);
+                    border-width: 1px; border-color: Theme.brand-line;
+                    Image { width: 18px; height: 18px; source: @image-url("icons/lock.svg"); colorize: Theme.brand-ink; }
+                }
+                VerticalLayout {
+                    spacing: 4px; horizontal-stretch: 1;
+                    Text { text: @tr("记录只保存在这台电脑上"); color: Theme.ink; font-size: 14px; font-weight: 600; }
+                    Note { text: @tr("加密存放在本机，不上传、不同步。"); color: Theme.ink-2; font-size: 12px; }
+                }
+            }
+        }
+        Rectangle { height: 8px; }
+        SettingsHeader { text: @tr("记录"); }
+        SettingsGroup {
+            SettingRow {
+                title: @tr("记录应用活动与输入");
+                description: @tr("关闭后保留明确的暂停区间，重新开启后不会补录。");
+                icon: @image-url("icons/activity.svg");
+                Switch {
+                    label: @tr("记录应用活动与输入");
+                    checked: !CollectionState.paused;
+                    enabled: !CollectionState.busy;
+                    toggled(on) => { CollectionState.paused = !on; CollectionState.action(CollectionAction.set-paused); }
+                }
+            }
+            Rule { }
+            SettingRow { title: @tr("采集器"); description: ShellState.collector-status; icon: @image-url("icons/link.svg"); Dot { tone: ShellState.recording-tone; } }
+            Rule { }
+            SettingRow {
+                title: @tr("应用规则");
+                description: @tr("按应用排除活动、输入或快照，或合并显示同一款软件。");
+                icon: @image-url("icons/ban.svg");
+                Action { text: @tr("管理"); clicked => { SettingsState.open-tab(SettingsTab.rules); } }
+            }
+        }
+        Rectangle { height: 8px; }
+        SettingsHeader { text: @tr("从不记录"); }
+        SettingsGroup {
+            SettingRow { title: @tr("窗口标题、网址和文档名"); description: @tr("只记录应用本身，不记录它打开了什么。"); icon: @image-url("icons/app-window.svg"); }
+            Rule { }
+            SettingRow { title: @tr("输入的文字"); description: @tr("键盘只统计物理按键的位置和次数。"); icon: @image-url("icons/keyboard.svg"); }
+            Rule { }
+            SettingRow { title: @tr("安装与卸载程序"); description: @tr("安装器、卸载器这类一次性程序不计入记录。"); icon: @image-url("icons/download.svg"); }
+        }
+    }
+}
