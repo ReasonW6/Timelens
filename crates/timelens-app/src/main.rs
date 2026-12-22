@@ -57,7 +57,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use timelens_ipc::{
     COLLECTOR_RESET_REQUEST_FILE, PROTOCOL_VERSION, SingleInstanceGuard, current_pipe_name,
-    diagnostics, run_server_probe, trust_peer_directory,
+    diagnostics, require_elevated_peer, run_server_probe, trust_peer_directory,
 };
 use timelens_storage::Storage;
 
@@ -229,13 +229,16 @@ fn run() -> Result<()> {
     storage.record_component_health("core", PROTOCOL_VERSION, None)?;
     let collector_task = options.collector_task();
     if let Some(task) = &collector_task {
-        match collector_task::registered_directory(task) {
-            Ok(Some(directory)) => {
-                if let Err(error) = trust_peer_directory(&directory) {
+        match collector_task::registered_collector(task) {
+            Ok(Some(collector)) => {
+                if let Err(error) = trust_peer_directory(&collector.directory) {
                     eprintln!(
                         "collector directory {} is unavailable: {error}",
-                        directory.display()
+                        collector.directory.display()
                     );
+                }
+                if collector.highest_privileges {
+                    require_elevated_peer()?;
                 }
             }
             Ok(None) => {}

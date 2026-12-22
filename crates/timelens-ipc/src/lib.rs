@@ -1,11 +1,14 @@
 #![cfg(windows)]
 
 pub mod diagnostics;
+mod peer;
+mod pipe;
 pub mod privacy;
 mod protocol;
 mod system_component;
 mod windows;
 
+pub use peer::{require_elevated_peer, trust_peer_directory};
 pub use protocol::{
     Ack, ClientHello, CollectorEvent, Envelope, EventBatch, HandshakeComplete, Heartbeat,
     IdentitySource, InputMinute, LiveInput, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,
@@ -14,9 +17,9 @@ pub use protocol::{
 };
 pub use system_component::is_system_component;
 pub use windows::{
-    BatchRejection, HandshakeReport, LiveAnswer, PeerVerification, SingleInstanceGuard,
-    current_pipe_name, new_collector_run_id, run_client_event_batch, run_client_live_input,
-    run_client_probe, run_server_collector_message, run_server_probe, trust_peer_directory,
+    BatchRejection, CollectorServer, HandshakeReport, LiveAnswer, PeerVerification,
+    SingleInstanceGuard, current_pipe_name, new_collector_run_id, run_client_event_batch,
+    run_client_live_input, run_client_probe, run_server_probe, use_instance_scope,
 };
 
 pub const PROTOCOL_VERSION: u32 = 6;

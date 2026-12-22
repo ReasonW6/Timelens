@@ -19,8 +19,8 @@ use windows::{
         System::{
             Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
             TaskScheduler::{
-                IExecAction, IRegisteredTask, ITaskService, TASK_STATE_QUEUED, TASK_STATE_RUNNING,
-                TaskScheduler,
+                IExecAction, IRegisteredTask, ITaskService, TASK_RUNLEVEL_HIGHEST,
+                TASK_RUNLEVEL_TYPE, TASK_STATE_QUEUED, TASK_STATE_RUNNING, TaskScheduler,
             },
             Variant::VARIANT,
         },
@@ -119,11 +119,19 @@ fn task_missing(error: &windows::core::Error) -> bool {
         .any(|status| error.code() == HRESULT::from_win32(status.0))
 }
 
-/// The directory of the collector executable that the task runs. The task
-/// definition is writable only by administrators, so it may place the elevated
-/// collector in a protected directory apart from the user-chosen installation.
-/// A missing task yields `None`.
-pub fn registered_directory(task_path: &str) -> windows::core::Result<Option<PathBuf>> {
+/// The collector that a task runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RegisteredCollector {
+    pub directory: PathBuf,
+    /// The task runs with the highest privileges its user has.
+    pub highest_privileges: bool,
+}
+
+/// The collector that the task runs. The task definition is writable only by
+/// administrators, so it may place the elevated collector in a protected
+/// directory apart from the user-chosen installation, and say that it is
+/// elevated. A missing task yields `None`.
+pub fn registered_collector(task_path: &str) -> windows::core::Result<Option<RegisteredCollector>> {
     let task_path = task_path.to_owned();
     // COM is initialized on a short-lived thread so the UI thread keeps its own
     // apartment model.
@@ -137,7 +145,8 @@ pub fn registered_directory(task_path: &str) -> windows::core::Result<Option<Pat
         };
         // SAFETY: COM is initialized on this thread and `task` is a live Task Scheduler interface; `count` is a live out value.
         unsafe {
-            let actions = task.Definition()?.Actions()?;
+            let definition = task.Definition()?;
+            let actions = definition.Actions()?;
             let mut count = 0;
             actions.Count(&mut count)?;
             if count != 1 {
@@ -148,7 +157,14 @@ pub fn registered_directory(task_path: &str) -> windows::core::Result<Option<Pat
                 .get_Item(1)?
                 .cast::<IExecAction>()?
                 .Path(&mut path)?;
-            Ok(PathBuf::from(path.to_string()).parent().map(PathBuf::from))
+            let mut run_level = TASK_RUNLEVEL_TYPE::default();
+            definition.Principal()?.RunLevel(&mut run_level)?;
+            Ok(PathBuf::from(path.to_string())
+                .parent()
+                .map(|directory| RegisteredCollector {
+                    directory: directory.to_path_buf(),
+                    highest_privileges: run_level == TASK_RUNLEVEL_HIGHEST,
+                }))
         }
     })
     .join()
@@ -205,9 +221,9 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_task_registers_no_collector_directory() {
-        let directory =
-            registered_directory(r"\Timelens-Acceptance-00000000-0000\Collector").unwrap();
-        assert_eq!(directory, None);
+    fn a_missing_task_registers_no_collector() {
+        let collector =
+            registered_collector(r"\Timelens-Acceptance-00000000-0000\Collector").unwrap();
+        assert_eq!(collector, None);
     }
 }

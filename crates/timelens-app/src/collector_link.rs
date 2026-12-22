@@ -9,8 +9,8 @@ use std::{
 };
 
 use timelens_ipc::{
-    BatchRejection, COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, LiveAnswer,
-    PROTOCOL_VERSION, run_server_collector_message,
+    BatchRejection, COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, CollectorServer,
+    LiveAnswer, PROTOCOL_VERSION,
 };
 use timelens_storage::Storage;
 
@@ -35,10 +35,23 @@ pub(crate) fn spawn(
 ) -> mpsc::Receiver<CollectorStatus> {
     let (status_sender, status_receiver) = mpsc::channel();
     thread::spawn(move || {
+        let mut failed_binds = 0;
+        let mut server = loop {
+            match CollectorServer::bind(&pipe_name) {
+                Ok(server) => break server,
+                Err(error) => {
+                    let status = CollectorStatus::Failed(error.to_string());
+                    if status_sender.send(status).is_err() {
+                        return;
+                    }
+                    thread::sleep(bind_backoff(failed_binds));
+                    failed_binds += 1;
+                }
+            }
+        };
         loop {
             let mut live = false;
-            let result = run_server_collector_message(
-                &pipe_name,
+            let result = server.serve(
                 COLLECTOR_NAMES,
                 |batch| ingest_if_not_resetting(&storage, batch).map_err(batch_rejection),
                 |input| {
@@ -80,7 +93,7 @@ pub(crate) fn spawn(
                 },
                 Err(error) => CollectorStatus::Failed(error.to_string()),
             };
-            // Recreate the pipe at once after a delivered batch so a backlog drains
+            // Serve the next one at once after a delivered batch so a backlog drains
             // quickly; pause only after a failure to avoid spinning.
             let failed = matches!(status, CollectorStatus::Failed(_));
             if status_sender.send(status).is_err() {
@@ -92,6 +105,11 @@ pub(crate) fn spawn(
         }
     });
     status_receiver
+}
+
+/// Another process that has the pipe's name rarely gives it up soon.
+fn bind_backoff(failed_binds: u32) -> Duration {
+    Duration::from_millis(250 << failed_binds.min(7))
 }
 
 /// Stores a batch, unless clearing all data has paused deliveries.
@@ -150,6 +168,14 @@ pub(crate) fn collector_reset_active(control_directory: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_pipe_name_is_tried_less_and_less_often() {
+        assert_eq!(bind_backoff(0), Duration::from_millis(250));
+        assert_eq!(bind_backoff(1), Duration::from_millis(500));
+        assert_eq!(bind_backoff(7), Duration::from_secs(32));
+        assert_eq!(bind_backoff(u32::MAX), Duration::from_secs(32));
+    }
 
     #[test]
     fn collector_state_waits_then_reports_silence() {
