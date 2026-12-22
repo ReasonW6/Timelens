@@ -149,20 +149,12 @@ fn run() -> Result<()> {
             SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
         let data = options.data_directory()?;
         let control = options.control_directory()?;
-        // The diagnostic logs live only in the control directory; a moved dataset
-        // may hold unrelated files of the same names.
-        for name in [diagnostics::CORE_LOG_FILE, diagnostics::COLLECTOR_LOG_FILE] {
-            match std::fs::remove_file(control.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        data_ui::remove_stale_restore_stages(&control, &data);
         Storage::delete_owned_dataset(&data)?;
         if data != control {
             Storage::delete_owned_dataset(&control)?;
         }
-        local_config::delete_pointer(&control)?;
+        local_config::delete_all(&control)?;
         return Ok(());
     }
     #[cfg(debug_assertions)]
@@ -219,8 +211,8 @@ fn run() -> Result<()> {
         options.recover,
     )?;
     storage.set_control_directory(&control_directory)?;
-    data_ui::remove_stale_restore_stages(&storage);
     let data_directory = storage.data_directory().to_path_buf();
+    data_ui::remove_stale_restore_stages(&control_directory, &data_directory);
     let retention = storage
         .maintenance()
         .apply_retention(unix_time_ms())

@@ -290,7 +290,7 @@ fn stage_parent(storage: &Storage) -> PathBuf {
 
 /// The control directory's list of other directories a restore unpacked into,
 /// so a restore cut short there is cleaned up too.
-const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
+pub const STAGE_PARENTS_FILE: &str = "restore-stage-parents.txt";
 
 /// Notes that a restore unpacks into `parent`, before it starts.
 pub fn remember_stage_parent(control: &Path, parent: &Path) {
@@ -311,12 +311,12 @@ pub fn remember_stage_parent(control: &Path, parent: &Path) {
 /// dataset with its key. Nothing restores at startup, so every one is stale,
 /// in the control directory, beside the data directory, or wherever a restore
 /// noted it unpacked.
-pub fn remove_stale_restore_stages(storage: &Storage) {
-    let list = storage.control_directory().join(STAGE_PARENTS_FILE);
+pub fn remove_stale_restore_stages(control: &Path, data: &Path) {
+    let list = control.join(STAGE_PARENTS_FILE);
     let noted = fs::read_to_string(&list).unwrap_or_default();
     let parents = [
-        Some(storage.control_directory().to_path_buf()),
-        storage.data_directory().parent().map(Path::to_path_buf),
+        Some(control.to_path_buf()),
+        data.parent().map(Path::to_path_buf),
     ]
     .into_iter()
     .flatten()
