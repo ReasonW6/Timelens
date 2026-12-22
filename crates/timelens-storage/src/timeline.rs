@@ -1,5 +1,90 @@
 //! Reading recorded activity back as a timeline.
-use super::*;
+use std::{collections::BTreeMap, ffi::OsStr, path::Path};
+
+use rusqlite::{OptionalExtension, params};
+
+use super::{
+    Result, Storage, StorageError, Timeline, TimelineSeries, nonnegative_u64, unix_time_ms,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelineSnapshot {
+    pub range_started_utc_ms: i64,
+    pub range_ended_utc_ms: i64,
+    pub applications: Vec<TimelineApplication>,
+    pub keyboard_count: u64,
+    pub left_click_count: u64,
+    pub middle_click_count: u64,
+    pub right_click_count: u64,
+    /// The minutes near the time of the query whose input is stored, by their
+    /// start: live previews of those are already counted.
+    pub recent_input_minutes: std::collections::BTreeSet<i64>,
+    pub monitoring_gaps: Vec<TimelineGap>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelineApplication {
+    pub identity: String,
+    pub display_name: String,
+    pub opened_ms: u64,
+    pub displayed_ms: u64,
+    pub focused_ms: u64,
+    pub background_ms: u64,
+    pub window_count: usize,
+    pub keyboard_count: u64,
+    pub left_click_count: u64,
+    pub middle_click_count: u64,
+    pub right_click_count: u64,
+    pub windows: TimelineSeries<TimelineWindow>,
+    pub segments: TimelineSeries<TimelineSegment>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApplicationIconSource {
+    pub identity: String,
+    pub executable_path: Option<String>,
+    pub app_user_model_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelineWindow {
+    pub number: usize,
+    pub opened_utc_ms: i64,
+    pub ended_utc_ms: i64,
+    pub opened_ms: u64,
+    pub displayed_ms: u64,
+    pub focused_ms: u64,
+    pub background_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimelineSegment {
+    pub started_utc_ms: i64,
+    pub ended_utc_ms: i64,
+    pub displayed: bool,
+    pub focused: bool,
+    pub inferred_tray: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelineGap {
+    pub data_class: String,
+    pub started_utc_ms: i64,
+    pub ended_utc_ms: i64,
+    pub reason: String,
+}
+
+// The timeline reads this on every refresh, so each AUMID application costs one
+// index lookup instead of a pass over all metadata history. The range is the
+// `aumid:` prefix; LIKE would ignore case and could not use the primary key.
+const ICON_SOURCES_QUERY: &str =
+    "SELECT r.application_identity, r.executable_path, r.app_user_model_id
+     FROM applications a
+     JOIN application_metadata_revisions r ON r.revision_id = (
+         SELECT revision_id FROM application_metadata_revisions
+         WHERE application_identity = a.identity
+         ORDER BY revision_id DESC LIMIT 1)
+     WHERE a.identity >= 'aumid:' AND a.identity < 'aumid;'";
 
 impl Timeline<'_> {
     pub fn between(
@@ -37,6 +122,27 @@ impl Timeline<'_> {
 }
 
 impl Storage {
+    /// Windows' own surfaces recorded before they were left out. Their history
+    /// stays but is not shown, as they are not applications.
+    pub(crate) fn system_component_identities(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT application_identity, executable_path
+             FROM application_metadata_revisions
+             WHERE executable_path IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut hidden = std::collections::BTreeSet::new();
+        for row in rows {
+            let (identity, path) = row?;
+            if timelens_ipc::is_system_component(&path) {
+                hidden.insert(identity);
+            }
+        }
+        Ok(hidden)
+    }
+
     pub(crate) fn timeline_snapshot_selected(
         &self,
         range_started_utc_ms: i64,
@@ -353,5 +459,210 @@ impl Storage {
             .split_once(':')
             .map_or(identity, |(_, value)| value)
             .to_owned())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkingApplication {
+    pub(crate) open_intervals: Vec<(i64, i64)>,
+    pub(crate) displayed_intervals: Vec<(i64, i64)>,
+    pub(crate) focused_intervals: Vec<(i64, i64)>,
+    pub(crate) windows: BTreeMap<i64, WorkingWindow>,
+    pub(crate) segments: Vec<TimelineSegment>,
+    pub(crate) keyboard_count: u64,
+    pub(crate) left_click_count: u64,
+    pub(crate) middle_click_count: u64,
+    pub(crate) right_click_count: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkingWindow {
+    pub(crate) opened_utc_ms: i64,
+    pub(crate) ended_utc_ms: i64,
+    pub(crate) displayed_intervals: Vec<(i64, i64)>,
+    pub(crate) focused_intervals: Vec<(i64, i64)>,
+}
+
+pub(crate) fn clipped_interval(
+    started: i64,
+    ended: i64,
+    range_start: i64,
+    range_end: i64,
+) -> (i64, i64) {
+    (started.max(range_start), ended.min(range_end))
+}
+
+pub(crate) fn duration_ms(started: i64, ended: i64) -> u64 {
+    ended
+        .checked_sub(started)
+        .and_then(|duration| u64::try_from(duration).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn union_duration_ms(intervals: &[(i64, i64)]) -> u64 {
+    let mut intervals = intervals.to_vec();
+    intervals.sort_unstable();
+    let mut total = 0_u64;
+    let mut current: Option<(i64, i64)> = None;
+    for (started, ended) in intervals {
+        if ended <= started {
+            continue;
+        }
+        match current {
+            Some((current_start, current_end)) if started <= current_end => {
+                current = Some((current_start, current_end.max(ended)));
+            }
+            Some((current_start, current_end)) => {
+                total = total.saturating_add(duration_ms(current_start, current_end));
+                current = Some((started, ended));
+            }
+            None => current = Some((started, ended)),
+        }
+    }
+    if let Some((started, ended)) = current {
+        total = total.saturating_add(duration_ms(started, ended));
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{event_batch, window_event};
+    use timelens_ipc::{
+        CollectorEvent, IdentitySource, TrayTransition, TrayTransitionKind, WindowTransitionKind,
+        collector_event,
+    };
+
+    #[test]
+    fn icon_sources_keep_latest_executable_and_original_app_id_case() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let identity = "aumid:example.desktop.app";
+        let app_id = "Example.Desktop.App";
+        let base = 1_700_000_000_000;
+        let app_event = |kind, offset, executable: &str| {
+            let mut event = window_event(kind, base + offset, offset as u64 + 10, true, true);
+            let Some(collector_event::Body::WindowTransition(transition)) = &mut event.body else {
+                unreachable!()
+            };
+            let window = transition.window.as_mut().unwrap();
+            window.window_id += 1;
+            window.process_id += 1;
+            window.application_identity = identity.into();
+            window.identity_source = IdentitySource::ProcessAppUserModelId as i32;
+            window.app_user_model_id = Some(app_id.into());
+            window.executable_path = Some(executable.into());
+            event
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![
+                    window_event(WindowTransitionKind::Opened, base, 10, true, true),
+                    app_event(WindowTransitionKind::Opened, 1, r"C:\Apps\v1\app.exe"),
+                    app_event(WindowTransitionKind::Updated, 2, r"C:\Apps\v2\app.exe"),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(
+            storage.timeline().icon_sources().unwrap(),
+            vec![ApplicationIconSource {
+                identity: identity.into(),
+                executable_path: Some(r"C:\Apps\v2\app.exe".into()),
+                app_user_model_id: Some(app_id.into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn icon_sources_are_read_through_indexes_without_scanning_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let plan = storage
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {ICON_SOURCES_QUERY}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn timeline_uses_application_interval_unions_and_numbered_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let base = 1_700_000_200_000;
+        let mut second_open =
+            window_event(WindowTransitionKind::Opened, base + 100, 110, true, false);
+        let Some(collector_event::Body::WindowTransition(transition)) = second_open.body.as_mut()
+        else {
+            unreachable!()
+        };
+        transition.window.as_mut().unwrap().window_id = 101;
+        let mut second_close =
+            window_event(WindowTransitionKind::Closed, base + 300, 310, false, false);
+        let Some(collector_event::Body::WindowTransition(transition)) = second_close.body.as_mut()
+        else {
+            unreachable!()
+        };
+        transition.window.as_mut().unwrap().window_id = 101;
+        let tray = |kind, utc_ms, monotonic_ms| CollectorEvent {
+            observed_at_utc_ms: utc_ms,
+            monotonic_ms,
+            body: Some(collector_event::Body::TrayTransition(TrayTransition {
+                kind: kind as i32,
+                application_identity: "path:c:\\apps\\private-marker.exe".to_owned(),
+                process_id: 200,
+                process_started_at_100ns: 300,
+            })),
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                9,
+                1,
+                vec![
+                    window_event(WindowTransitionKind::Opened, base, 10, true, true),
+                    second_open,
+                    window_event(WindowTransitionKind::Updated, base + 200, 210, false, false),
+                    second_close,
+                    window_event(WindowTransitionKind::Closed, base + 400, 410, false, false),
+                    tray(TrayTransitionKind::Started, base + 400, 410),
+                    tray(TrayTransitionKind::Ended, base + 600, 610),
+                ],
+            ))
+            .unwrap();
+
+        let timeline = storage.timeline().between(base, base + 700).unwrap();
+        assert_eq!(timeline.applications.len(), 1);
+        let application = &timeline.applications[0];
+        assert_eq!(application.display_name, "private-marker");
+        assert_eq!(application.window_count, 2);
+        assert_eq!(application.opened_ms, 600);
+        assert_eq!(application.displayed_ms, 300);
+        assert_eq!(application.focused_ms, 200);
+        assert_eq!(application.background_ms, 300);
+        assert_eq!(
+            application
+                .windows
+                .iter()
+                .map(|window| window.number)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(
+            application
+                .segments
+                .iter()
+                .any(|segment| segment.inferred_tray)
+        );
     }
 }
