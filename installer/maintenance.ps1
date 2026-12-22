@@ -12,12 +12,19 @@ param(
     [string] $ErrorFile = ''
 )
 
+# Elevation keeps the user's environment, so PSModulePath may lead to modules the
+# user can write. Every elevated script therefore first allows only the ones that
+# come with Windows; nothing before this line, defaults of parameters included,
+# may call a cmdlet.
+$env:PSModulePath = "$PSHOME\Modules"
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 trap {
     if ($ErrorFile) { Set-Content -LiteralPath $ErrorFile -Value $_.Exception.Message -Encoding UTF8 -ErrorAction SilentlyContinue }
     break
 }
+Import-Module "$PSHOME\Modules\ScheduledTasks\ScheduledTasks.psd1"
 . (Join-Path $PSScriptRoot 'path-safety.ps1')
 
 function Assert-FixedDirectory([string] $Path) {
@@ -40,6 +47,28 @@ function Get-InteractiveUser {
         Where-Object SessionId -eq $sessionId | ForEach-Object UserName | Where-Object { $_ } | Sort-Object -Unique)
     if ($users.Count -ne 1) { throw 'Exactly one interactive Explorer user is required for per-user maintenance.' }
     return $users[0]
+}
+
+function Resolve-UserSid([string] $User) {
+    if ($User -match '^S-1-') { return [System.Security.Principal.SecurityIdentifier]::new($User) }
+    return [System.Security.Principal.NTAccount]::new($User).Translate([System.Security.Principal.SecurityIdentifier])
+}
+
+# The user Timelens is registered for owns the running core and the local data.
+# Someone else may be the one signed in by the time it is uninstalled.
+function Get-ProductUser {
+    if (-not $oldCoreTask) { return Get-InteractiveUser }
+    $definition = [xml] (Export-ScheduledTask -TaskPath $TaskPath -TaskName 'Core')
+    $registered = [string] $definition.Task.Principals.Principal.UserId
+    $sid = Resolve-UserSid $registered
+    $signedIn = @(Get-Process -Name explorer -IncludeUserName -ErrorAction SilentlyContinue |
+        ForEach-Object UserName | Where-Object { $_ } | Sort-Object -Unique |
+        Where-Object { (Resolve-UserSid $_) -eq $sid })
+    if ($signedIn.Count -eq 0) {
+        $name = try { $sid.Translate([System.Security.Principal.NTAccount]).Value } catch { $registered }
+        throw "Timelens is installed for $name, who is not signed in. Sign in as that user to delete the data, or keep the data."
+    }
+    return $signedIn[0]
 }
 
 $targetDir = Assert-InstallDirectory $InstallDir
@@ -129,7 +158,7 @@ if ($DataDirectory) {
 
 function Invoke-UserCore([string] $Arguments) {
     if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw 'The ordinary-privilege maintenance executable is missing.' }
-    $user = Get-InteractiveUser
+    $user = Get-ProductUser
     $service = New-Object -ComObject 'Schedule.Service'
     $service.Connect()
     $folder = $TaskPath.TrimEnd('\')

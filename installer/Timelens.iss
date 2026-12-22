@@ -269,12 +269,32 @@ begin
   DataDirPage.Add(CustomMessage('DataDirPrompt'));
 end;
 
+// One spelling for paths that may be written with long or 8.3 names: the part
+// that exists in its short form, then the rest as given. register-tasks.ps1
+// checks the final paths again.
+function ComparablePath(const Path: string): string;
+var
+  Existing, Parent, Rest: string;
+begin
+  Existing := RemoveBackslashUnlessRoot(ExpandFileName(Path));
+  Rest := '';
+  while not DirExists(Existing) do
+  begin
+    Parent := ExtractFileDir(Existing);
+    if (Parent = '') or (Parent = Existing) then
+      Break;
+    Rest := '\' + ExtractFileName(Existing) + Rest;
+    Existing := Parent;
+  end;
+  Result := Lowercase(RemoveBackslashUnlessRoot(GetShortName(Existing)) + Rest);
+end;
+
 function IsSameOrInside(const Path, Parent: string): Boolean;
 var
   P, Q: string;
 begin
-  P := Lowercase(RemoveBackslashUnlessRoot(Path));
-  Q := Lowercase(RemoveBackslashUnlessRoot(Parent));
+  P := ComparablePath(Path);
+  Q := ComparablePath(Parent);
   Result := (P = Q) or (Pos(AddBackslash(Q), P) = 1);
 end;
 
@@ -362,7 +382,7 @@ begin
     Result := CustomMessage('DataDirCloud')
   else if IsSameOrInside(Path, ElevatedDir) then
     Result := FmtMessage(CustomMessage('DataDirElevated'), [ElevatedDir])
-  else if IsSameOrInside(Path, AppDir) and (CompareText(Path, InstallDataDirectory) <> 0) then
+  else if IsSameOrInside(Path, AppDir) and (ComparablePath(Path) <> ComparablePath(InstallDataDirectory)) then
     Result := FmtMessage(CustomMessage('DataDirInsideApp'), [InstallDataDirectory])
   else if FileExists(Path) then
     Result := CustomMessage('DataDirIsFile')
@@ -413,11 +433,22 @@ begin
   #endif
 end;
 
+// What an installer script wrote about its failure.
+function FailureReason(const ErrorFile: string): string;
+var
+  Lines: TArrayOfString;
+  Index: Integer;
+begin
+  Result := '';
+  if LoadStringsFromFile(ErrorFile, Lines) then
+    for Index := 0 to GetArrayLength(Lines) - 1 do
+      Result := Trim(Result + ' ' + Lines[Index]);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Parameters, ErrorFile, Reason: string;
-  Lines: TArrayOfString;
-  ResultCode, Index: Integer;
+  ResultCode: Integer;
 begin
   Result := '';
   ExtractTemporaryFile('maintenance.ps1');
@@ -428,10 +459,7 @@ begin
     AddQuotes(ExpandConstant('{app}')) + MaintenanceArguments + ' -ErrorFile ' + AddQuotes(ErrorFile);
   if not Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    Reason := '';
-    if LoadStringsFromFile(ErrorFile, Lines) then
-      for Index := 0 to GetArrayLength(Lines) - 1 do
-        Reason := Trim(Reason + ' ' + Lines[Index]);
+    Reason := FailureReason(ErrorFile);
     Log('PrepareUpgrade failed (exit code ' + IntToStr(ResultCode) + '): ' + Reason);
     if Reason = '' then
       Result := CustomMessage('PrepareStopFailed')
@@ -442,12 +470,14 @@ end;
 
 procedure RegisterTimelensTasks;
 var
-  Parameters: string;
+  Parameters, ErrorFile, Reason: string;
   ResultCode: Integer;
 begin
+  ErrorFile := ExpandConstant('{tmp}\register-error.txt');
   Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
     AddQuotes(ElevatedDir + '\internal\register-tasks.ps1') +
-    ' -InstallDir ' + AddQuotes(ExpandConstant('{app}')) + ' -StartNow' + MaintenanceArguments;
+    ' -InstallDir ' + AddQuotes(ExpandConstant('{app}')) + ' -StartNow' + MaintenanceArguments +
+    ' -ErrorFile ' + AddQuotes(ErrorFile);
 #if DataDirectory == ""
   if UseInstallDataDirectory or UseCustomDataDirectory then
     Parameters := Parameters + ' -UserDataDirectory ' + AddQuotes(DataDirectoryValue);
@@ -456,7 +486,9 @@ begin
      (ResultCode <> 0) then
   begin
     TaskRegistrationExitCode := 9;
-    RaiseException(FmtMessage(CustomMessage('TaskRegistrationFailed'), [IntToStr(ResultCode)]));
+    Reason := FailureReason(ErrorFile);
+    Log('Registering the tasks failed (exit code ' + IntToStr(ResultCode) + '): ' + Reason);
+    RaiseException(Trim(FmtMessage(CustomMessage('TaskRegistrationFailed'), [IntToStr(ResultCode)]) + #13#10#13#10 + Reason));
   end;
 end;
 

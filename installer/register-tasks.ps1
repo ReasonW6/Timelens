@@ -11,11 +11,25 @@ param(
     [string] $DataDirectory = '',
 
     # An empty directory chosen at setup for the signed-in user's new dataset.
-    [string] $UserDataDirectory = ''
+    [string] $UserDataDirectory = '',
+
+    # Receives the failure reason so the installer can show it.
+    [string] $ErrorFile = ''
 )
+
+# Elevation keeps the user's environment, so PSModulePath may lead to modules the
+# user can write. Every elevated script therefore first allows only the ones that
+# come with Windows; nothing before this line, defaults of parameters included,
+# may call a cmdlet.
+$env:PSModulePath = "$PSHOME\Modules"
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+trap {
+    if ($ErrorFile) { Set-Content -LiteralPath $ErrorFile -Value $_.Exception.Message -Encoding UTF8 -ErrorAction SilentlyContinue }
+    break
+}
+Import-Module "$PSHOME\Modules\ScheduledTasks\ScheduledTasks.psd1"
 . (Join-Path $PSScriptRoot 'path-safety.ps1')
 
 $taskFolderComPath = $TaskPath.TrimEnd('\')
@@ -53,56 +67,43 @@ function Get-InteractiveUserName {
     return $users[0]
 }
 
+# Lets only administrators change the folder and what Setup put into it, and
+# returns the folder's open handle. As long as that is open, the path keeps
+# leading to this folder. Every change goes through a handle, so a folder that is
+# swapped for a link halfway cannot redirect it.
 function Set-InstallPathAcl {
     param([Parameter(Mandatory)][string] $Path)
 
-    $current = $Path
-    while ($current) {
-        if ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installation paths cannot traverse reparse points.' }
-        $current = Split-Path -Parent $current
+    $handle = Open-InstallPath $Path
+    try {
+        # Again, now that the path is held: it must still be Timelens' own folder.
+        [void] (Assert-InstallDirectory $Path)
+        Set-HandleSecurity $handle $InstallGrants
+        # The data folders keep their own grant to the user, and their datasets are not walked.
+        Reset-InstallItemAcl -Folder $Path -Except $InstallDataFolders
+    } catch {
+        $handle.Dispose()
+        throw
     }
+    return $handle
+}
 
-    $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-    $administrators = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-    $users = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
-    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
-        [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-    $none = [System.Security.AccessControl.PropagationFlags]::None
-    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+# Leaves what is in a folder with nothing but the permissions it inherits.
+function Reset-InstallItemAcl {
+    param([Parameter(Mandatory)][string] $Folder, [string[]] $Except = @())
 
-    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner($administrators)
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-        $system,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        $inherit,
-        $none,
-        $allow
-    ))
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-        $administrators,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        $inherit,
-        $none,
-        $allow
-    ))
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-        $users,
-        [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
-        $inherit,
-        $none,
-        $allow
-    ))
-    Set-Acl -LiteralPath $Path -AclObject $acl
-
-    # The data folders keep their own grant to the user, and their datasets are not walked.
-    $children = @(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -notin $InstallDataFolders)
-    $nested = @($children | Where-Object PSIsContainer | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Force -Recurse })
-    $children + $nested | ForEach-Object {
-        $childAcl = Get-Acl -LiteralPath $_.FullName
-        $childAcl.SetAccessRuleProtection($false, $false)
-        Set-Acl -LiteralPath $_.FullName -AclObject $childAcl
+    foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force | Where-Object Name -NotIn $Except)) {
+        $handle = Open-InstallPath $item.FullName -File:(-not $item.PSIsContainer)
+        try {
+            if ($item.PSIsContainer) {
+                Set-HandleSecurity $handle $InheritedFolderGrants -Inherits
+                Reset-InstallItemAcl -Folder $item.FullName
+            } else {
+                Set-HandleSecurity $handle $InheritedFileGrants -Inherits
+            }
+        } finally {
+            $handle.Dispose()
+        }
     }
 }
 
@@ -110,10 +111,9 @@ $interactiveUser = Get-InteractiveUserName
 [void] ([System.Security.Principal.NTAccount]::new($interactiveUser).Translate(
     [System.Security.Principal.SecurityIdentifier]
 ))
-Set-InstallPathAcl -Path $resolvedInstallDir
-if ($resolvedElevatedDir -ine $resolvedInstallDir) {
-    Set-InstallPathAcl -Path $resolvedElevatedDir
-}
+# Both stay open until the script ends, which closes them.
+$heldFolders = @($resolvedInstallDir, $resolvedElevatedDir | Sort-Object -Unique | ForEach-Object { Set-InstallPathAcl -Path $_ })
+$sharedDirectory = (Get-ComparablePath $resolvedInstallDir) -ieq (Get-ComparablePath $resolvedElevatedDir)
 
 $taskService = New-Object -ComObject 'Schedule.Service'
 $taskService.Connect()
@@ -124,10 +124,10 @@ try {
     [void] $rootTaskFolder.CreateFolder($TaskPath.Trim('\'))
 }
 
-# Creates the chosen directory and lets the signed-in user write to it. Inside the
-# installation directory only its TimelensData folder (or the earlier Data) may hold data, and never anything
-# under the protected collector directory.
-function Initialize-UserDataDirectory {
+# Checks a directory chosen for the user's data. Inside the installation directory
+# only its TimelensData folder (or the earlier Data) may hold data, and never
+# anything under the protected collector directory.
+function Assert-UserDataDirectory {
     param([Parameter(Mandatory)][string] $Path)
 
     $data = [IO.Path]::GetFullPath($Path).TrimEnd('\')
@@ -136,12 +136,6 @@ function Initialize-UserDataDirectory {
     if (([IO.DriveInfo]::new($root)).DriveType -ne [IO.DriveType]::Fixed) {
         throw 'The data directory must be on a fixed local drive.'
     }
-    $within = { param($Parent) $data -ieq $Parent -or $data.StartsWith($Parent + '\', [StringComparison]::OrdinalIgnoreCase) }
-    if (& $within $resolvedElevatedDir) { throw 'The data directory cannot be inside the protected collector directory.' }
-    $installData = $InstallDataFolders | ForEach-Object { Join-Path $resolvedInstallDir $_ }
-    if ((& $within $resolvedInstallDir) -and $data -notin $installData) {
-        throw 'Inside the installation directory only its TimelensData folder can hold data.'
-    }
     $current = $data
     while ($current) {
         if ((Test-Path -LiteralPath $current) -and ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -149,28 +143,39 @@ function Initialize-UserDataDirectory {
         }
         $current = Split-Path -Parent $current
     }
-    if (Test-Path -LiteralPath $data) {
-        if (-not (Test-Path -LiteralPath $data -PathType Container) -or @(Get-ChildItem -LiteralPath $data -Force).Count -gt 0) {
-            throw "The data directory must be empty: $data"
-        }
-    } else {
-        [void] [IO.Directory]::CreateDirectory($data)
+    if (Test-SameOrInside $data $resolvedElevatedDir) { throw 'The data directory cannot be inside the protected collector directory.' }
+    if (Test-SameOrInside $data $resolvedInstallDir) {
+        $folder = $InstallDataFolders | Where-Object { (Get-ComparablePath $data) -ieq (Get-ComparablePath (Join-Path $resolvedInstallDir $_)) }
+        if (-not $folder) { throw 'Inside the installation directory only its TimelensData folder can hold data.' }
+        $data = Join-Path $resolvedInstallDir $folder
     }
-    $acl = Get-Acl -LiteralPath $data
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-        [System.Security.Principal.NTAccount]::new($interactiveUser),
-        [System.Security.AccessControl.FileSystemRights]::Modify,
-        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
-            [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-        [System.Security.AccessControl.PropagationFlags]::None,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    ))
-    Set-Acl -LiteralPath $data -AclObject $acl
+    if ((Test-Path -LiteralPath $data) -and
+        (-not (Test-Path -LiteralPath $data -PathType Container) -or @(Get-ChildItem -LiteralPath $data -Force).Count -gt 0)) {
+        throw "The data directory must be empty: $data"
+    }
     return $data
 }
 
+# Creates a data folder in the installation directory, where the user may not, and
+# lets the user write to it. An empty one that is already there may be the user's
+# own, and so could still turn into a link; it is replaced by a new one.
+function New-InstallDataDirectory {
+    param([Parameter(Mandatory)][string] $Path)
+
+    if (Test-Path -LiteralPath $Path) { [IO.Directory]::Delete($Path, $false) }
+    [void] [IO.Directory]::CreateDirectory($Path)
+    $user = [System.Security.Principal.NTAccount]::new($interactiveUser).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $handle = Open-InstallPath $Path
+    try {
+        # Modify for the user.
+        Set-HandleSecurity $handle "(A;OICI;0x1301bf;;;$user)$InheritedFolderGrants" -Inherits
+    } finally { $handle.Dispose() }
+}
+
 # The location pointer lives in the user's own profile, so the core records it
-# with the user's ordinary rights before its logon task first starts.
+# with the user's ordinary rights before its logon task first starts. A data
+# directory outside the installation directory is created then too, as the user:
+# elevated work in folders the user controls could be led elsewhere.
 function Invoke-CoreAsUser {
     param([Parameter(Mandatory)][string] $Arguments)
 
@@ -188,7 +193,7 @@ function Invoke-CoreAsUser {
             $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $name
             if ((Get-Date) - $started -gt [TimeSpan]::FromMinutes(2)) { throw 'Recording the data location timed out.' }
         } while ($state.State -eq 'Running' -or $state.State -eq 'Queued' -or $info.LastRunTime -lt $started.AddSeconds(-1))
-        if ($info.LastTaskResult -ne 0) { throw "Recording the data location returned $($info.LastTaskResult)." }
+        if ($info.LastTaskResult -ne 0) { throw "The data directory could not be prepared as $interactiveUser (exit code $($info.LastTaskResult)). Choose an empty or new folder where this user can write." }
     } finally {
         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
@@ -197,14 +202,15 @@ function Invoke-CoreAsUser {
 
 if ($UserDataDirectory) {
     if ($DataDirectory) { throw 'An isolated install cannot also choose a user data directory.' }
-    $userData = Initialize-UserDataDirectory -Path $UserDataDirectory
+    $userData = Assert-UserDataDirectory -Path $UserDataDirectory
+    if (Test-SameOrInside $userData $resolvedInstallDir) { New-InstallDataDirectory -Path $userData }
     Invoke-CoreAsUser -Arguments ('--set-data-location "' + $userData + '"')
-} elseif (-not $DataDirectory -and $resolvedElevatedDir -ine $resolvedInstallDir -and
+} elseif (-not $DataDirectory -and -not $sharedDirectory -and
     -not (Test-Path -LiteralPath (Join-Path $resolvedInstallDir 'TimelensData'))) {
     # The user cannot create folders in the protected installation directory, so
     # an empty TimelensData is prepared for moving existing data there from the app's data settings.
     # Installed into the collector's own directory, there is nowhere the data may go.
-    [void] (Initialize-UserDataDirectory -Path (Join-Path $resolvedInstallDir 'TimelensData'))
+    New-InstallDataDirectory -Path (Join-Path $resolvedInstallDir 'TimelensData')
 }
 
 function New-ProductLogonTrigger([string] $Name) {
@@ -243,7 +249,7 @@ if ($DataDirectory -or $TaskPath -ne '\Timelens\') {
 # The core reads the collector location from the collector task; the collector
 # learns the core location from this argument. Both definitions are admin-only.
 $collectorArguments = $arguments
-if ($resolvedElevatedDir -ine $resolvedInstallDir) {
+if (-not $sharedDirectory) {
     $collectorArguments += ' --core-dir "' + $resolvedInstallDir + '"'
 }
 $coreTask = New-ScheduledTask `
