@@ -29,8 +29,8 @@ use timelens_ipc::{
     TrayTransitionKind as ProtocolTrayTransitionKind,
     WindowObservation as ProtocolWindowObservation, WindowTransition as ProtocolWindowTransition,
     WindowTransitionKind as ProtocolWindowTransitionKind, collector_event, current_pipe_name,
-    diagnostics, new_collector_run_id, run_client_event_batch, run_client_probe,
-    trust_peer_directory,
+    diagnostics, has_elevated_counterpart, new_collector_run_id, run_client_event_batch,
+    run_client_probe, trust_peer_directory,
 };
 use timelens_observer::{
     IdentitySource as ObserverIdentitySource, InputDrain, InputSampleKind, MouseButton,
@@ -80,6 +80,17 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    if !options.isolated() && has_elevated_counterpart()? {
+        // For this user the installed collector runs elevated, through its task, and
+        // the core accepts no other. Holding the instance would only keep the core
+        // from starting that one.
+        let data_directory = data_directory::resolve(None)?;
+        diagnostics::install(
+            data_directory.path().join(diagnostics::COLLECTOR_LOG_FILE),
+            "Timelens collector",
+        );
+        bail!("the collector must be started elevated, through its scheduled task");
+    }
     let _instance = SingleInstanceGuard::acquire_collector()
         .context("Timelens collector is already running")?;
     let data_directory = data_directory::resolve(options.data_directory.clone())?;
@@ -1021,6 +1032,13 @@ struct Options {
 }
 
 impl Options {
+    /// Whether this run has its own dataset or pipe, apart from the installed core.
+    fn isolated(&self) -> bool {
+        self.data_directory.is_some()
+            || self.pipe_name.is_some()
+            || env::var_os("TIMELENS_DATA_DIR").is_some()
+    }
+
     fn parse(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self> {
         let mut options = Self::default();
         let mut arguments = arguments.into_iter();

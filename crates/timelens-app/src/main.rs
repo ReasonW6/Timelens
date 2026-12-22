@@ -57,7 +57,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use timelens_ipc::{
     COLLECTOR_RESET_REQUEST_FILE, PROTOCOL_VERSION, SingleInstanceGuard, current_pipe_name,
-    diagnostics, run_server_probe, trust_peer_directory,
+    diagnostics, require_elevated_peer, run_server_probe, trust_peer_directory,
 };
 use timelens_storage::Storage;
 
@@ -120,6 +120,23 @@ fn require_ordinary_privilege() -> Result<()> {
     Ok(())
 }
 
+/// Deletes everything Timelens keeps for this user, when the uninstaller asks.
+fn delete_user_data(options: &Options) -> Result<()> {
+    let _instance = SingleInstanceGuard::acquire_core()?;
+    let _collector =
+        SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
+    let data = options.data_directory()?;
+    let control = options.control_directory()?;
+    // One left behind would be a whole dataset with its key.
+    data_ui::remove_unfinished_work(&control, &data)
+        .context("unfinished work could not be cleaned up")?;
+    Storage::delete_owned_dataset(&data)?;
+    if data != control {
+        Storage::delete_owned_dataset(&control)?;
+    }
+    local_config::delete_all(&control)
+}
+
 fn main() -> Result<()> {
     run().inspect_err(|error| diagnostics::record(&format!("exited with an error: {error:#}")))
 }
@@ -149,31 +166,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if options.uninstall_data {
-        let _instance = SingleInstanceGuard::acquire_core()?;
-        let _collector =
-            SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
-        let data = options.data_directory()?;
-        let control = options.control_directory()?;
-        // One left behind would be a whole dataset with its key.
-        data_ui::remove_unfinished_work(&control, &data)
-            .context("unfinished work could not be cleaned up")?;
-        Storage::delete_owned_dataset(&data)?;
-        if data != control {
-            Storage::delete_owned_dataset(&control)?;
-        }
-        // The list of work directories is still there only when one is on a disk that
-        // is not connected. It stays, as the one trace of where a copy may be, and the
-        // next installation cleans up by it. The logs live only in the control
-        // directory; a moved dataset may hold unrelated files of the same names.
-        for name in [diagnostics::CORE_LOG_FILE, diagnostics::COLLECTOR_LOG_FILE] {
-            match std::fs::remove_file(control.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+        // Logging starts only once it failed: the log is among what gets deleted.
+        return delete_user_data(&options).inspect_err(|_| {
+            if let Ok(control) = options.control_directory() {
+                diagnostics::install(control.join(diagnostics::CORE_LOG_FILE), "Timelens");
             }
-        }
-        local_config::delete_pointer(&control)?;
-        return Ok(());
+        });
     }
     #[cfg(debug_assertions)]
     let qa_headless = qa::start_headless(options.data_directory.as_deref())?;
@@ -241,17 +239,24 @@ fn run() -> Result<()> {
     storage.record_component_health("core", PROTOCOL_VERSION, None)?;
     let collector_task = options.collector_task();
     if let Some(task) = &collector_task {
-        match collector_task::registered_directory(task) {
-            Ok(Some(directory)) => {
-                if let Err(error) = trust_peer_directory(&directory) {
+        match collector_task::registered_collector(task) {
+            Ok(Some(collector)) => {
+                if let Err(error) = trust_peer_directory(&collector.directory) {
                     eprintln!(
                         "collector directory {} is unavailable: {error}",
-                        directory.display()
+                        collector.directory.display()
                     );
+                }
+                if collector.highest_privileges {
+                    require_elevated_peer()?;
                 }
             }
             Ok(None) => {}
-            Err(error) => eprintln!("collector task {task} could not be read: {error}"),
+            // Nothing says that its collector may be unelevated.
+            Err(error) => {
+                eprintln!("collector task {task} could not be read: {error}");
+                require_elevated_peer()?;
+            }
         }
     }
     let pipe_name = match options.pipe_name {

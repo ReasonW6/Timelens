@@ -6,7 +6,11 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
+use timelens_ipc::diagnostics;
+use timelens_storage::{Refusal, StorageError};
+
 const LOCATION: &str = "data-location.txt";
+const NEXT_LOCATION: &str = "data-location.next";
 pub fn control_directory() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unavailable")?)
@@ -41,7 +45,7 @@ pub fn resolve(control: &Path) -> Result<PathBuf> {
 }
 pub fn publish(control: &Path, destination: &Path) -> timelens_storage::Result<()> {
     fs::create_dir_all(control)?;
-    let mut file = fs::File::create(control.join("data-location.next"))?;
+    let mut file = fs::File::create(control.join(NEXT_LOCATION))?;
     file.write_all(format!("Timelens data location v1\n{}", destination.display()).as_bytes())?;
     file.sync_all()?;
     drop(file);
@@ -51,7 +55,7 @@ pub fn publish(control: &Path, destination: &Path) -> timelens_storage::Result<(
             .chain(Some(0))
             .collect::<Vec<_>>()
     };
-    let a = wide(control.join("data-location.next"));
+    let a = wide(control.join(NEXT_LOCATION));
     let b = wide(control.join(LOCATION));
     // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
     if unsafe {
@@ -67,14 +71,20 @@ pub fn publish(control: &Path, destination: &Path) -> timelens_storage::Result<(
     }
     Ok(())
 }
-/// Point a new user's dataset at the empty directory the installer prepared. A
-/// user who already has a dataset or a chosen location keeps it.
+/// Point a new user's dataset at the empty directory chosen at setup. A user who
+/// already has a dataset or a chosen location keeps it. This runs with the user's
+/// own rights: the installer prepares only the folder inside the installation
+/// directory, where the user may not create one, and any other is created here.
 pub fn adopt_initial(control: &Path, destination: &Path) -> Result<bool> {
     if control.join(LOCATION).exists() || timelens_storage::Storage::holds_dataset(control) {
         return Ok(false);
     }
     let target = timelens_storage::Storage::validate_data_destination(destination)?;
-    if !target.is_dir() || fs::read_dir(&target)?.next().is_some() {
+    // A folder this user cannot write to must not become the data location.
+    if fs::create_dir_all(&target).is_err() || !crate::recovery::accepts_new_directory(&target) {
+        return Err(StorageError::Refused(Refusal::DestinationNotWritable).into());
+    }
+    if fs::read_dir(&target)?.next().is_some() {
         bail!(tr!(
             "安装器准备的数据目录不存在或不为空：{}",
             target.display()
@@ -83,16 +93,29 @@ pub fn adopt_initial(control: &Path, destination: &Path) -> Result<bool> {
     publish(control, &target)?;
     Ok(true)
 }
-pub fn delete_pointer(control: &Path) -> Result<()> {
-    for name in [
-        LOCATION,
-        "data-location.next",
-        crate::appearance::FILE,
-        crate::ui_scale::FILE,
-        crate::short_apps::FILE,
-        crate::pause::FILE,
-        crate::tray::EXPLAINED_FILE,
-    ] {
+
+/// Every file Timelens keeps in the control directory besides the dataset's and
+/// the collector's own, which `Storage::delete_owned_dataset` knows. Add a new
+/// setting or note here too, or deleting the data at uninstall leaves it behind.
+const CONTROL_FILES: &[&str] = &[
+    LOCATION,
+    NEXT_LOCATION,
+    crate::appearance::FILE,
+    crate::data_ui::WORK_DIRECTORIES_FILE,
+    crate::i18n::FILE,
+    crate::pause::FILE,
+    crate::short_apps::FILE,
+    crate::tray::EXPLAINED_FILE,
+    crate::ui_scale::FILE,
+    diagnostics::CORE_LOG_FILE,
+    diagnostics::COLLECTOR_LOG_FILE,
+];
+
+/// Deletes those files, and the control directory once nothing else is in it.
+/// They live only there: a moved dataset may have unrelated files of these names
+/// beside it.
+pub fn delete_all(control: &Path) -> Result<()> {
+    for name in CONTROL_FILES {
         match fs::remove_file(control.join(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -123,6 +146,16 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_directory_that_does_not_exist_yet_is_created() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let chosen = root.path().join("Records").join("Timelens");
+        assert!(adopt_initial(&control, &chosen).unwrap());
+        assert_eq!(resolve(&control).unwrap(), chosen);
+        assert_eq!(fs::read_dir(&chosen).unwrap().count(), 0);
+    }
+
+    #[test]
     fn a_non_empty_directory_is_not_adopted() {
         let root = tempfile::tempdir().unwrap();
         let control = root.path().join("control");
@@ -131,5 +164,42 @@ mod tests {
         fs::write(prepared.join("notes.txt"), b"x").unwrap();
         assert!(adopt_initial(&control, &prepared).is_err());
         assert!(!control.join(LOCATION).exists());
+    }
+
+    #[test]
+    fn deleting_all_settings_empties_the_control_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        fs::create_dir(&control).unwrap();
+        for name in CONTROL_FILES {
+            fs::write(control.join(name), b"x").unwrap();
+        }
+        delete_all(&control).unwrap();
+        assert!(!control.exists());
+
+        // Anything else in it is not Timelens' to delete.
+        fs::create_dir(&control).unwrap();
+        fs::write(control.join("notes.txt"), b"x").unwrap();
+        delete_all(&control).unwrap();
+        assert!(control.join("notes.txt").exists());
+    }
+
+    /// Each setting names its file in a constant ending in `FILE`.
+    #[test]
+    fn every_file_a_setting_is_kept_in_is_deleted_with_the_data() {
+        let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = 0;
+        for entry in fs::read_dir(sources).unwrap() {
+            let code = fs::read_to_string(entry.unwrap().path()).unwrap();
+            for (_, value) in code
+                .lines()
+                .filter_map(|line| line.split_once("FILE: &str = \""))
+            {
+                let name = value.trim_end_matches("\";");
+                assert!(CONTROL_FILES.contains(&name), "{name} is left behind");
+                found += 1;
+            }
+        }
+        assert!(found >= 7, "only {found} settings files found");
     }
 }

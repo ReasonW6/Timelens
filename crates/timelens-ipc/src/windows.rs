@@ -1,68 +1,37 @@
 use std::{
     ffi::{OsStr, c_void},
-    io::{self, Read, Write},
-    mem::size_of,
+    io,
     os::windows::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::OnceLock,
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree,
     },
-    Security::{
-        Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
-        },
-        Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
-    },
-    Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
-    },
-    System::{
-        Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
-            GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
-        },
-        RemoteDesktop::ProcessIdToSessionId,
-        Threading::{
-            CreateMutexW, OpenMutexW, OpenProcess, OpenProcessToken,
-            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-            SYNCHRONIZATION_SYNCHRONIZE,
-        },
-    },
+    Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
+    System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
 };
 
 use crate::{
     Ack, COLLECTOR_RUN_ID_BYTES, ClientHello, Envelope, EventBatch, HandshakeComplete, Heartbeat,
-    IpcError, LiveInput, MAX_FRAME_BYTES, NONCE_BYTES, Result, ServerHello, envelope, protocol,
+    IpcError, LiveInput, NONCE_BYTES, PROTOCOL_VERSION, Result, ServerHello, envelope,
+    peer::{OwnIdentity, Peer},
+    pipe::Pipe,
+    protocol,
 };
 
+/// How long the collector looks for a core that listens and is free.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The elevated collector lives in a protected directory apart from the
-/// user-chosen installation directory; each side learns the other's directory from
-/// an administrator-owned task definition.
-static TRUSTED_PEER_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
-
-/// Also accept peers from `directory`, in addition to this executable's own
-/// directory. Set once at startup, before any handshake.
-pub fn trust_peer_directory(directory: &Path) -> Result<()> {
-    let directory = directory.canonicalize()?;
-    TRUSTED_PEER_DIRECTORY.set(directory).map_err(|_| {
-        IpcError::PeerAuthentication("the trusted peer directory is already set".to_owned())
-    })
-}
+/// The whole handshake, and then the one message or a quick answer to it.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The core answers a batch once it is stored, which waits for a running backup
+/// or cleanup. A batch sent again after giving up is stored only once.
+const STORED_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerVerification {
@@ -76,6 +45,15 @@ pub struct HandshakeReport {
     pub peer_session_id: u32,
     pub peer_path: PathBuf,
     pub verification: PeerVerification,
+}
+
+/// Stands in for "Timelens" in the names of the single-instance mutexes.
+static INSTANCE_SCOPE: OnceLock<String> = OnceLock::new();
+
+/// Gives this process its own single-instance mutexes, so that a test neither
+/// waits for nor stands in for an installed Timelens. The first scope stays.
+pub fn use_instance_scope(scope: &str) {
+    INSTANCE_SCOPE.get_or_init(|| scope.to_owned());
 }
 
 pub struct SingleInstanceGuard {
@@ -134,40 +112,31 @@ impl SingleInstanceGuard {
 }
 
 fn instance_mutex_name(component: &str) -> Result<Vec<u16>> {
-    let sid = current_user_sid()?;
-    let session = current_session_id()?;
+    let OwnIdentity {
+        sid, session_id, ..
+    } = OwnIdentity::current()?;
+    let scope = INSTANCE_SCOPE.get().map_or("Timelens", String::as_str);
     Ok(wide(format!(
-        "Local\\Timelens.{component}.{sid}.{session}.v1"
+        "Local\\{scope}.{component}.{sid}.{session_id}.v1"
     )))
 }
 
 pub fn current_pipe_name() -> Result<String> {
-    let sid = current_user_sid()?;
-    let session = current_session_id()?;
-    Ok(format!(r"\\.\pipe\Timelens.{sid}.{session}.collector.v6"))
+    let OwnIdentity {
+        sid, session_id, ..
+    } = OwnIdentity::current()?;
+    Ok(format!(
+        r"\\.\pipe\Timelens.{sid}.{session_id}.collector.v{PROTOCOL_VERSION}"
+    ))
 }
 
+/// Waits for one collector message, without storing or showing anything.
 pub fn run_server_probe(pipe_name: &str, expected_peer_names: &[&str]) -> Result<HandshakeReport> {
-    let (mut pipe, report) = accept_authenticated_server(pipe_name, expected_peer_names)?;
-    let heartbeat = protocol::read_frame(&mut pipe)?;
-    let sequence = match heartbeat.body {
-        Some(envelope::Body::Heartbeat(Heartbeat { sequence, .. })) => sequence,
-        _ => {
-            return Err(IpcError::InvalidMessage(
-                "the first post-handshake message must be Heartbeat".to_owned(),
-            ));
-        }
-    };
-    protocol::write_frame(
-        &mut pipe,
-        &Envelope::new(envelope::Body::Ack(Ack {
-            through_sequence: sequence,
-            accepted: true,
-            permanent: false,
-            keys: false,
-        })),
-    )?;
-    Ok(report)
+    CollectorServer::bind(pipe_name)?.serve(
+        expected_peer_names,
+        |_| Err(BatchRejection::transient("this core only checks the pipe")),
+        |_| LiveAnswer::default(),
+    )
 }
 
 pub fn run_client_probe(pipe_name: &str, expected_peer_names: &[&str]) -> Result<HandshakeReport> {
@@ -216,79 +185,102 @@ impl BatchRejection {
     }
 }
 
-/// Serves one collector message: a heartbeat, an event batch for `persist`, or
-/// a live input preview for `show`, which answers whether it wants more.
-pub fn run_server_collector_message<F, L>(
-    pipe_name: &str,
-    expected_peer_names: &[&str],
-    persist: F,
-    show: L,
-) -> Result<HandshakeReport>
-where
-    F: FnOnce(&EventBatch) -> std::result::Result<(), BatchRejection>,
-    L: FnOnce(&LiveInput) -> LiveAnswer,
-{
-    let (mut pipe, report) = accept_authenticated_server(pipe_name, expected_peer_names)?;
-    let message = protocol::read_frame(&mut pipe)?;
-    let batch = match message.body {
-        Some(envelope::Body::Heartbeat(Heartbeat { sequence, .. })) => {
-            protocol::write_frame(
-                &mut pipe,
-                &Envelope::new(envelope::Body::Ack(Ack {
-                    through_sequence: sequence,
-                    accepted: true,
-                    permanent: false,
-                    keys: false,
-                })),
-            )?;
-            return Ok(report);
-        }
-        Some(envelope::Body::EventBatch(batch)) => batch,
-        Some(envelope::Body::LiveInput(input)) => {
-            protocol::write_frame(
-                &mut pipe,
-                &Envelope::new(envelope::Body::Ack({
-                    let answer = show(&input);
-                    Ack {
-                        through_sequence: 0,
-                        accepted: answer.more,
-                        permanent: false,
-                        keys: answer.keys,
-                    }
-                })),
-            )?;
-            return Ok(report);
-        }
-        _ => {
-            return Err(IpcError::InvalidMessage(
-                "the first post-handshake message must be Heartbeat, EventBatch or LiveInput"
-                    .to_owned(),
-            ));
-        }
-    };
-    let through_sequence = batch.last_sequence()?;
-    if let Err(rejection) = persist(&batch) {
-        protocol::write_frame(
-            &mut pipe,
-            &Envelope::new(envelope::Body::Ack(Ack {
-                through_sequence,
-                accepted: false,
-                permanent: rejection.permanent,
-                keys: false,
-            })),
-        )?;
-        return Err(IpcError::BatchRejected(rejection.message));
+/// The core's end of the collector pipe.
+pub struct CollectorServer {
+    pipe: Pipe,
+    /// For the handshake, and again for the message.
+    timeout: Duration,
+}
+
+impl CollectorServer {
+    /// Fails while another process has a pipe of this name.
+    pub fn bind(pipe_name: &str) -> Result<Self> {
+        Ok(Self {
+            pipe: Pipe::listen(pipe_name)?,
+            timeout: EXCHANGE_TIMEOUT,
+        })
     }
-    protocol::write_frame(
-        &mut pipe,
-        &Envelope::new(envelope::Body::Ack(Ack {
-            through_sequence,
-            accepted: true,
-            permanent: false,
-            keys: false,
-        })),
-    )?;
-    Ok(report)
+
+    /// Waits for a collector and serves its one message: a heartbeat, an event
+    /// batch for `persist`, or a live input preview for `show`, which answers
+    /// whether it wants more. After an error the next call serves the next one.
+    pub fn serve<F, L>(
+        &mut self,
+        expected_peer_names: &[&str],
+        persist: F,
+        show: L,
+    ) -> Result<HandshakeReport>
+    where
+        F: FnOnce(&EventBatch) -> std::result::Result<(), BatchRejection>,
+        L: FnOnce(&LiveInput) -> LiveAnswer,
+    {
+        let served = match self.pipe.accept() {
+            Ok(()) => self.serve_connected(expected_peer_names, persist, show),
+            Err(error) => Err(error.into()),
+        };
+        let answered = matches!(served, Ok(_) | Err(IpcError::BatchRejected(_)));
+        let disconnected = self.pipe.disconnect(answered);
+        let report = served?;
+        disconnected?;
+        Ok(report)
+    }
+
+    fn serve_connected<F, L>(
+        &mut self,
+        expected_peer_names: &[&str],
+        persist: F,
+        show: L,
+    ) -> Result<HandshakeReport>
+    where
+        F: FnOnce(&EventBatch) -> std::result::Result<(), BatchRejection>,
+        L: FnOnce(&LiveInput) -> LiveAnswer,
+    {
+        let pipe = &mut self.pipe;
+        pipe.set_timeout(self.timeout);
+        let peer = authenticate_client(pipe, expected_peer_names)?;
+        pipe.set_timeout(self.timeout);
+        let mut rejected = None;
+        let ack = match protocol::read_frame(pipe)?.body {
+            Some(envelope::Body::Heartbeat(Heartbeat { sequence, .. })) => Ack {
+                through_sequence: sequence,
+                accepted: true,
+                permanent: false,
+                keys: false,
+            },
+            Some(envelope::Body::LiveInput(input)) => {
+                let answer = show(&input);
+                Ack {
+                    through_sequence: 0,
+                    accepted: answer.more,
+                    permanent: false,
+                    keys: answer.keys,
+                }
+            }
+            Some(envelope::Body::EventBatch(batch)) => {
+                let through_sequence = batch.last_sequence()?;
+                rejected = persist(&batch).err();
+                Ack {
+                    through_sequence,
+                    accepted: rejected.is_none(),
+                    permanent: rejected.as_ref().is_some_and(|reason| reason.permanent),
+                    keys: false,
+                }
+            }
+            _ => {
+                return Err(IpcError::InvalidMessage(
+                    "the first post-handshake message must be Heartbeat, EventBatch or LiveInput"
+                        .to_owned(),
+                ));
+            }
+        };
+        // Storing the batch may have taken longer than any timeout.
+        pipe.set_timeout(self.timeout);
+        protocol::write_frame(pipe, &Envelope::new(envelope::Body::Ack(ack)))?;
+        match rejected {
+            Some(reason) => Err(IpcError::BatchRejected(reason.message)),
+            None => Ok(peer.into_report()),
+        }
+    }
 }
 
 pub fn run_client_event_batch(
@@ -302,6 +294,7 @@ pub fn run_client_event_batch(
         &mut pipe,
         &Envelope::new(envelope::Body::EventBatch(batch.clone())),
     )?;
+    pipe.set_timeout(STORED_TIMEOUT);
     let ack = protocol::read_frame(&mut pipe)?;
     match ack.body {
         Some(envelope::Body::Ack(Ack {
@@ -372,17 +365,9 @@ pub fn new_collector_run_id() -> Result<Vec<u8>> {
     random_bytes(COLLECTOR_RUN_ID_BYTES)
 }
 
-fn accept_authenticated_server(
-    pipe_name: &str,
-    expected_peer_names: &[&str],
-) -> Result<(OwnedHandle, HandshakeReport)> {
-    validate_pipe_name(pipe_name)?;
-    let mut pipe = create_server_pipe(pipe_name)?;
-    connect_server(&pipe)?;
-
-    let peer_process_id = named_pipe_client_process_id(&pipe)?;
-    let hello = protocol::read_frame(&mut pipe)?;
-    let client = match hello.body {
+fn authenticate_client(pipe: &mut Pipe, expected_peer_names: &[&str]) -> Result<Peer> {
+    let peer = Peer::verify(pipe.client_process_id()?, expected_peer_names)?;
+    let client = match protocol::read_frame(pipe)?.body {
         Some(envelope::Body::ClientHello(client)) => client,
         _ => {
             return Err(IpcError::InvalidMessage(
@@ -390,53 +375,53 @@ fn accept_authenticated_server(
             ));
         }
     };
-    if client.process_id != peer_process_id {
-        return Err(IpcError::PeerAuthentication(format!(
-            "client claimed process {}, but Windows reports {}",
-            client.process_id, peer_process_id
-        )));
-    }
-
-    let report = verify_peer(peer_process_id, client.session_id, expected_peer_names)?;
+    peer.confirm(client.process_id, client.session_id)?;
     let server_nonce = random_nonce()?;
     protocol::write_frame(
-        &mut pipe,
+        pipe,
         &Envelope::new(envelope::Body::ServerHello(ServerHello {
             process_id: std::process::id(),
-            session_id: current_session_id()?,
+            session_id: OwnIdentity::current()?.session_id,
             client_nonce: client.nonce,
             server_nonce: server_nonce.clone(),
         })),
     )?;
-    let completed = protocol::read_frame(&mut pipe)?;
-    match completed.body {
+    match protocol::read_frame(pipe)?.body {
         Some(envelope::Body::HandshakeComplete(HandshakeComplete {
             server_nonce: echoed_nonce,
-        })) if echoed_nonce == server_nonce => Ok((pipe, report)),
+        })) if echoed_nonce == server_nonce => Ok(peer),
         _ => Err(IpcError::PeerAuthentication(
             "client did not return the server nonce".to_owned(),
         )),
     }
 }
 
+/// A connection to the core, authenticated both ways and ready for one message
+/// that is sent and answered within `EXCHANGE_TIMEOUT` unless the caller allows
+/// more.
 fn connect_authenticated_client(
     pipe_name: &str,
     expected_peer_names: &[&str],
-) -> Result<(OwnedHandle, HandshakeReport)> {
-    validate_pipe_name(pipe_name)?;
-    let mut pipe = connect_client(pipe_name)?;
-    let peer_process_id = named_pipe_server_process_id(&pipe)?;
+) -> Result<(Pipe, HandshakeReport)> {
+    let mut pipe = Pipe::connect(pipe_name, CONNECT_TIMEOUT)?;
+    pipe.set_timeout(EXCHANGE_TIMEOUT);
+    let peer = authenticate_server(&mut pipe, expected_peer_names)?;
+    pipe.set_timeout(EXCHANGE_TIMEOUT);
+    Ok((pipe, peer.into_report()))
+}
+
+fn authenticate_server(pipe: &mut Pipe, expected_peer_names: &[&str]) -> Result<Peer> {
+    let peer = Peer::verify(pipe.server_process_id()?, expected_peer_names)?;
     let nonce = random_nonce()?;
     protocol::write_frame(
-        &mut pipe,
+        pipe,
         &Envelope::new(envelope::Body::ClientHello(ClientHello {
             process_id: std::process::id(),
-            session_id: current_session_id()?,
+            session_id: OwnIdentity::current()?.session_id,
             nonce: nonce.clone(),
         })),
     )?;
-    let server = protocol::read_frame(&mut pipe)?;
-    let server = match server.body {
+    let server = match protocol::read_frame(pipe)?.body {
         Some(envelope::Body::ServerHello(server)) => server,
         _ => {
             return Err(IpcError::InvalidMessage(
@@ -444,281 +429,19 @@ fn connect_authenticated_client(
             ));
         }
     };
-    if server.process_id != peer_process_id {
-        return Err(IpcError::PeerAuthentication(format!(
-            "server claimed process {}, but Windows reports {}",
-            server.process_id, peer_process_id
-        )));
-    }
+    peer.confirm(server.process_id, server.session_id)?;
     if server.client_nonce != nonce {
         return Err(IpcError::PeerAuthentication(
             "server did not return the client nonce".to_owned(),
         ));
     }
-    let report = verify_peer(peer_process_id, server.session_id, expected_peer_names)?;
     protocol::write_frame(
-        &mut pipe,
+        pipe,
         &Envelope::new(envelope::Body::HandshakeComplete(HandshakeComplete {
             server_nonce: server.server_nonce,
         })),
     )?;
-    Ok((pipe, report))
-}
-
-fn create_server_pipe(pipe_name: &str) -> Result<OwnedHandle> {
-    let sid = current_user_sid()?;
-    let sddl = wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: `sddl` is NUL-terminated and outlives the call; the descriptor it allocates is owned by `LocalAllocation` below.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(last_os_error().into());
-    }
-    let descriptor = LocalAllocation(descriptor.cast());
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
-    let name = wide(pipe_name);
-    // SAFETY: `name` and `attributes` outlive the call, and `descriptor` keeps the security descriptor allocated until after it.
-    let handle = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            (MAX_FRAME_BYTES + 4) as u32,
-            (MAX_FRAME_BYTES + 4) as u32,
-            1_000,
-            &attributes,
-        )
-    };
-    OwnedHandle::new(handle).map_err(Into::into)
-}
-
-fn connect_server(pipe: &OwnedHandle) -> Result<()> {
-    // SAFETY: `pipe` owns an open pipe handle, and a null OVERLAPPED makes the call synchronous.
-    if unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
-        Ok(())
-    } else {
-        Err(error.into())
-    }
-}
-
-fn connect_client(pipe_name: &str) -> Result<OwnedHandle> {
-    let name = wide(pipe_name);
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    loop {
-        // SAFETY: `name` is a NUL-terminated wide string that outlives the call; the other arguments are flags or null.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                null(),
-                OPEN_EXISTING,
-                // Never let the pipe server act as this process beyond identifying it.
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                null_mut(),
-            )
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            return OwnedHandle::new(handle).map_err(Into::into);
-        }
-        if Instant::now() >= deadline {
-            return Err(last_os_error().into());
-        }
-        // SAFETY: `name` is a NUL-terminated wide string that outlives the call.
-        unsafe {
-            WaitNamedPipeW(name.as_ptr(), 250);
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-fn verify_peer(
-    process_id: u32,
-    claimed_session_id: u32,
-    expected_names: &[&str],
-) -> Result<HandshakeReport> {
-    let actual_session_id = process_session_id(process_id)?;
-    if claimed_session_id != actual_session_id || actual_session_id != current_session_id()? {
-        return Err(IpcError::PeerAuthentication(format!(
-            "peer session {actual_session_id} does not match the current session"
-        )));
-    }
-    let peer_sid = process_user_sid(process_id)?;
-    if peer_sid != current_user_sid()? {
-        return Err(IpcError::PeerAuthentication(
-            "peer Windows user SID does not match the current user".to_owned(),
-        ));
-    }
-
-    let peer_path = process_path(process_id)?;
-    let peer_name = peer_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            IpcError::PeerAuthentication("peer executable has no file name".to_owned())
-        })?;
-    if !expected_names
-        .iter()
-        .any(|expected| peer_name.eq_ignore_ascii_case(expected))
-    {
-        return Err(IpcError::PeerAuthentication(format!(
-            "unexpected peer executable name {peer_name}"
-        )));
-    }
-
-    let own_parent = std::env::current_exe()?
-        .canonicalize()?
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            IpcError::PeerAuthentication("current executable has no parent".to_owned())
-        })?;
-    let peer_path = peer_path.canonicalize()?;
-    let peer_parent = peer_path
-        .parent()
-        .ok_or_else(|| IpcError::PeerAuthentication("peer executable has no parent".to_owned()))?;
-    let verification = if paths_equal_case_insensitive(&own_parent, peer_parent) {
-        PeerVerification::ProtectedSiblingPath
-    } else if TRUSTED_PEER_DIRECTORY
-        .get()
-        .is_some_and(|trusted| paths_equal_case_insensitive(trusted, peer_parent))
-    {
-        PeerVerification::RegisteredPeerPath
-    } else {
-        return Err(IpcError::PeerAuthentication(
-            "peer executable is not in the Timelens installation directory".to_owned(),
-        ));
-    };
-
-    Ok(HandshakeReport {
-        peer_process_id: process_id,
-        peer_session_id: actual_session_id,
-        peer_path,
-        verification,
-    })
-}
-
-fn process_path(process_id: u32) -> Result<PathBuf> {
-    let process = open_process(process_id)?;
-    let mut buffer = vec![0_u16; 32_768];
-    let mut length = buffer.len() as u32;
-    // SAFETY: `process` is open, and `buffer` holds the `length` UTF-16 units the call may write.
-    if unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
-        return Err(last_os_error().into());
-    }
-    buffer.truncate(length as usize);
-    Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
-}
-
-fn process_user_sid(process_id: u32) -> Result<String> {
-    let process = open_process(process_id)?;
-    let mut token = null_mut();
-    // SAFETY: `process` is open and `token` is a live out value.
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
-        return Err(last_os_error().into());
-    }
-    let token = OwnedHandle::new(token)?;
-    let mut required = 0_u32;
-    // SAFETY: A null buffer of size 0 asks only for the required size, written into the live `required`.
-    unsafe {
-        GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut required);
-    }
-    if required == 0 {
-        return Err(last_os_error().into());
-    }
-    let word_bytes = size_of::<usize>();
-    let mut buffer = vec![0_usize; (required as usize).div_ceil(word_bytes)];
-    // SAFETY: `buffer` holds at least `required` bytes, as the call above asked for.
-    if unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenUser,
-            buffer.as_mut_ptr().cast::<c_void>(),
-            required,
-            &mut required,
-        )
-    } == 0
-    {
-        return Err(last_os_error().into());
-    }
-    // SAFETY: GetTokenInformation filled `buffer` with a TOKEN_USER, and a buffer of `usize` words is aligned for it; `buffer` outlives the reference.
-    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
-    sid_to_string(token_user.User.Sid)
-}
-
-fn current_user_sid() -> Result<String> {
-    process_user_sid(std::process::id())
-}
-
-fn current_session_id() -> Result<u32> {
-    process_session_id(std::process::id())
-}
-
-fn process_session_id(process_id: u32) -> Result<u32> {
-    let mut session_id = 0_u32;
-    // SAFETY: `session_id` is a live out value.
-    if unsafe { ProcessIdToSessionId(process_id, &mut session_id) } == 0 {
-        return Err(last_os_error().into());
-    }
-    Ok(session_id)
-}
-
-fn sid_to_string(sid: *mut c_void) -> Result<String> {
-    let mut value = null_mut();
-    // SAFETY: `sid` points into a TOKEN_USER buffer that the caller keeps alive, and `value` is a live out pointer owned by `LocalAllocation` below.
-    if unsafe { ConvertSidToStringSidW(sid, &mut value) } == 0 {
-        return Err(last_os_error().into());
-    }
-    let value = LocalAllocation(value.cast());
-    let mut length = 0_usize;
-    let pointer = value.0.cast::<u16>();
-    // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string, so every index up to the terminator is in bounds.
-    while unsafe { *pointer.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: The `length` units before the terminator were just read, and `value` keeps them allocated while the slice is used.
-    let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
-    Ok(String::from_utf16_lossy(slice))
-}
-
-fn named_pipe_client_process_id(pipe: &OwnedHandle) -> Result<u32> {
-    let mut process_id = 0_u32;
-    // SAFETY: `pipe` owns an open pipe handle and `process_id` is a live out value.
-    if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut process_id) } == 0 {
-        return Err(last_os_error().into());
-    }
-    Ok(process_id)
-}
-
-fn named_pipe_server_process_id(pipe: &OwnedHandle) -> Result<u32> {
-    let mut process_id = 0_u32;
-    // SAFETY: `pipe` owns an open pipe handle and `process_id` is a live out value.
-    if unsafe { GetNamedPipeServerProcessId(pipe.0, &mut process_id) } == 0 {
-        return Err(last_os_error().into());
-    }
-    Ok(process_id)
-}
-
-fn open_process(process_id: u32) -> Result<OwnedHandle> {
-    // SAFETY: Takes only flags and a process id; `OwnedHandle::new` checks the result.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    OwnedHandle::new(handle).map_err(Into::into)
+    Ok(peer)
 }
 
 fn random_nonce() -> Result<Vec<u8>> {
@@ -750,21 +473,7 @@ fn unix_time_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-fn validate_pipe_name(pipe_name: &str) -> Result<()> {
-    if !pipe_name.starts_with(r"\\.\pipe\Timelens.") || pipe_name.len() > 256 {
-        return Err(IpcError::InvalidMessage(
-            "pipe name must be a local Timelens pipe with at most 256 characters".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn paths_equal_case_insensitive(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
-}
-
-fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+pub(crate) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value
         .as_ref()
         .encode_wide()
@@ -772,11 +481,11 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
-fn last_os_error() -> io::Error {
+pub(crate) fn last_os_error() -> io::Error {
     io::Error::last_os_error()
 }
 
-struct LocalAllocation(*mut c_void);
+pub(crate) struct LocalAllocation(pub(crate) *mut c_void);
 
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
@@ -789,10 +498,10 @@ impl Drop for LocalAllocation {
     }
 }
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl OwnedHandle {
-    fn new(handle: HANDLE) -> io::Result<Self> {
+    pub(crate) fn new(handle: HANDLE) -> io::Result<Self> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             Err(last_os_error())
         } else {
@@ -810,42 +519,14 @@ impl Drop for OwnedHandle {
     }
 }
 
-impl Read for OwnedHandle {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let length = buffer.len().min(u32::MAX as usize) as u32;
-        let mut read = 0_u32;
-        // SAFETY: The handle is open, `buffer` has at least `length` writable bytes, and a null OVERLAPPED makes the call synchronous.
-        if unsafe { ReadFile(self.0, buffer.as_mut_ptr(), length, &mut read, null_mut()) } == 0 {
-            return Err(last_os_error());
-        }
-        Ok(read as usize)
-    }
-}
-
-impl Write for OwnedHandle {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let length = buffer.len().min(u32::MAX as usize) as u32;
-        let mut written = 0_u32;
-        // SAFETY: The handle is open, `buffer` has at least `length` readable bytes, and a null OVERLAPPED makes the call synchronous.
-        if unsafe { WriteFile(self.0, buffer.as_ptr(), length, &mut written, null_mut()) } == 0 {
-            return Err(last_os_error());
-        }
-        Ok(written as usize)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        // SAFETY: The handle is open for the duration of the call.
-        if unsafe { FlushFileBuffers(self.0) } == 0 {
-            Err(last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{
+        io::{Read, Write},
+        sync::atomic::{AtomicU32, Ordering},
+        thread,
+        time::Instant,
+    };
 
     use super::*;
     use crate::{
@@ -902,19 +583,193 @@ mod tests {
     }
 
     #[test]
-    fn named_pipe_probe_authenticates_and_acknowledges() {
+    fn the_pipe_name_carries_the_protocol_version() {
+        let name = current_pipe_name().unwrap();
+        assert!(name.ends_with(&format!(".collector.v{PROTOCOL_VERSION}")));
+    }
+
+    /// A core for `connections` clients whose exchanges time out after `timeout`.
+    fn heartbeat_server(
+        pipe_name: &str,
+        timeout: Duration,
+        connections: usize,
+    ) -> thread::JoinHandle<Vec<Result<HandshakeReport>>> {
+        let pipe_name = pipe_name.to_owned();
+        let (listening, bound) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut server = CollectorServer::bind(&pipe_name).unwrap();
+            server.timeout = timeout;
+            listening.send(()).unwrap();
+            (0..connections)
+                .map(|_| {
+                    server.serve(
+                        &[current_executable_name().as_str()],
+                        |_| panic!("a heartbeat must not invoke event persistence"),
+                        |_| panic!("a heartbeat must not show live input"),
+                    )
+                })
+                .collect()
+        });
+        bound.recv().unwrap();
+        server
+    }
+
+    #[test]
+    fn both_ends_authenticate_each_other() {
         let current_name = current_executable_name();
         let pipe_name = test_pipe_name();
-        let server_pipe = pipe_name.clone();
-        let server_name = current_name.clone();
-        let server = thread::spawn(move || run_server_probe(&server_pipe, &[server_name.as_str()]));
+        let server = heartbeat_server(&pipe_name, EXCHANGE_TIMEOUT, 1);
 
         let client = run_client_probe(&pipe_name, &[current_name.as_str()]).unwrap();
-        let server = server.join().unwrap().unwrap();
+        let server = server.join().unwrap().remove(0).unwrap();
 
         assert_eq!(client.peer_process_id, std::process::id());
         assert_eq!(server.peer_process_id, std::process::id());
         assert_eq!(client.verification, PeerVerification::ProtectedSiblingPath);
+    }
+
+    #[test]
+    fn one_pipe_serves_one_client_after_another() {
+        let current_name = current_executable_name();
+        let pipe_name = test_pipe_name();
+        let server = heartbeat_server(&pipe_name, EXCHANGE_TIMEOUT, 100);
+        for _ in 0..100 {
+            run_client_probe(&pipe_name, &[current_name.as_str()]).unwrap();
+        }
+        for served in server.join().unwrap() {
+            served.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_silent_client_is_dropped_and_the_next_one_served() {
+        let current_name = current_executable_name();
+        let pipe_name = test_pipe_name();
+        let started = Instant::now();
+        let server = heartbeat_server(&pipe_name, Duration::from_millis(500), 3);
+
+        let mut silent = Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap();
+        // Half a frame is no better than none.
+        let mut stalled = Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap();
+        stalled.set_timeout(EXCHANGE_TIMEOUT);
+        stalled.write_all(&[200, 0]).unwrap();
+        run_client_probe(&pipe_name, &[current_name.as_str()]).unwrap();
+
+        let served = server.join().unwrap();
+        for dropped in &served[..2] {
+            assert!(matches!(
+                dropped,
+                Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+            ));
+        }
+        assert!(served[2].is_ok());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The core ended these connections, not the clients.
+        silent.set_timeout(EXCHANGE_TIMEOUT);
+        assert_ne!(
+            silent.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn a_client_that_leaves_early_does_not_stop_the_core() {
+        let current_name = current_executable_name();
+        let pipe_name = test_pipe_name();
+        let server = heartbeat_server(&pipe_name, EXCHANGE_TIMEOUT, 2);
+        drop(Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap());
+        run_client_probe(&pipe_name, &[current_name.as_str()]).unwrap();
+        let served = server.join().unwrap();
+        assert!(served[0].is_err());
+        assert!(served[1].is_ok());
+    }
+
+    #[test]
+    fn an_unexpected_client_or_core_is_refused_before_it_is_read() {
+        let pipe_name = test_pipe_name();
+        let server_pipe = pipe_name.clone();
+        let server = thread::spawn(move || {
+            CollectorServer::bind(&server_pipe)
+                .unwrap()
+                .serve(
+                    &["Timelens.Collector.exe"],
+                    |_| panic!("a refused client must not deliver"),
+                    |_| panic!("a refused client must not show live input"),
+                )
+                .unwrap_err()
+        });
+        // It sends nothing, so waiting for its hello would end in a timeout.
+        let _quiet = Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap();
+        assert!(matches!(
+            server.join().unwrap(),
+            IpcError::PeerAuthentication(_)
+        ));
+
+        let silent = Pipe::listen(&pipe_name).unwrap();
+        let core = thread::spawn({
+            let pipe_name = pipe_name.clone();
+            move || run_client_probe(&pipe_name, &["Timelens.exe"]).unwrap_err()
+        });
+        // The client may have come and gone before this looks.
+        let _ = silent.accept();
+        assert!(matches!(
+            core.join().unwrap(),
+            IpcError::PeerAuthentication(_)
+        ));
+    }
+
+    #[test]
+    fn a_batch_that_takes_long_to_store_is_still_acknowledged() {
+        let current_name = current_executable_name();
+        let pipe_name = test_pipe_name();
+        let server_pipe = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let mut server = CollectorServer::bind(&server_pipe).unwrap();
+            server.timeout = Duration::from_millis(500);
+            server.serve(
+                &[current_executable_name().as_str()],
+                |_| {
+                    thread::sleep(Duration::from_millis(800));
+                    Ok(())
+                },
+                |_| panic!("a batch must not show live input"),
+            )
+        });
+        run_client_event_batch(&pipe_name, &[current_name.as_str()], &test_batch()).unwrap();
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_silent_core_does_not_hold_the_collector() {
+        let pipe_name = test_pipe_name();
+        let silent = Pipe::listen(&pipe_name).unwrap();
+        let collector = thread::spawn(move || {
+            let mut pipe = Pipe::connect(&pipe_name, CONNECT_TIMEOUT).unwrap();
+            pipe.set_timeout(Duration::from_millis(200));
+            authenticate_server(&mut pipe, &[current_executable_name().as_str()])
+                .err()
+                .unwrap()
+        });
+        silent.accept().unwrap();
+        assert!(matches!(
+            collector.join().unwrap(),
+            IpcError::Io(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn a_name_that_is_taken_cannot_be_served() {
+        let pipe_name = test_pipe_name();
+        let _taken = Pipe::listen(&pipe_name).unwrap();
+        assert!(CollectorServer::bind(&pipe_name).is_err());
+    }
+
+    #[test]
+    fn a_missing_core_is_reported_after_the_timeout() {
+        let started = Instant::now();
+        assert!(Pipe::connect(&test_pipe_name(), Duration::from_millis(300)).is_err());
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -924,8 +779,7 @@ mod tests {
         let server_pipe = pipe_name.clone();
         let server_name = current_name.clone();
         let server = thread::spawn(move || {
-            run_server_collector_message(
-                &server_pipe,
+            CollectorServer::bind(&server_pipe)?.serve(
                 &[server_name.as_str()],
                 |_| -> std::result::Result<(), BatchRejection> {
                     panic!("a heartbeat must not invoke event persistence")
@@ -945,8 +799,7 @@ mod tests {
         let server_pipe = pipe_name.clone();
         let server_name = current_name.clone();
         let server = thread::spawn(move || {
-            run_server_collector_message(
-                &server_pipe,
+            CollectorServer::bind(&server_pipe)?.serve(
                 &[server_name.as_str()],
                 |_| panic!("live input must not be persisted"),
                 |input| LiveAnswer {
@@ -985,8 +838,7 @@ mod tests {
         let server_pipe = pipe_name.clone();
         let server_name = current_name.clone();
         let server = thread::spawn(move || {
-            run_server_collector_message(
-                &server_pipe,
+            CollectorServer::bind(&server_pipe)?.serve(
                 &[server_name.as_str()],
                 |batch| {
                     assert_eq!(batch.first_sequence, 1);
@@ -1011,8 +863,7 @@ mod tests {
         let server_pipe = pipe_name.clone();
         let server_name = current_name.clone();
         let server = thread::spawn(move || {
-            run_server_collector_message(
-                &server_pipe,
+            CollectorServer::bind(&server_pipe)?.serve(
                 &[server_name.as_str()],
                 |_| Err(BatchRejection::transient("storage unavailable")),
                 |_| LiveAnswer::default(),
@@ -1036,8 +887,7 @@ mod tests {
         let server_pipe = pipe_name.clone();
         let server_name = current_name.clone();
         let server = thread::spawn(move || {
-            run_server_collector_message(
-                &server_pipe,
+            CollectorServer::bind(&server_pipe)?.serve(
                 &[server_name.as_str()],
                 |_| Err(BatchRejection::permanent("sequence is not contiguous")),
                 |_| LiveAnswer::default(),
@@ -1058,11 +908,9 @@ mod tests {
 
     #[test]
     fn collector_running_reflects_the_instance_mutex_without_creating_it() {
-        let Ok(guard) = SingleInstanceGuard::acquire_collector() else {
-            // A real collector owns this session, so it is running by definition.
-            assert!(SingleInstanceGuard::collector_running().unwrap());
-            return;
-        };
+        // Not the mutex of an installed collector, which may be running.
+        use_instance_scope(&format!("Timelens.Test.{}", std::process::id()));
+        let guard = SingleInstanceGuard::acquire_collector().unwrap();
         assert!(SingleInstanceGuard::collector_running().unwrap());
         drop(guard);
         assert!(!SingleInstanceGuard::collector_running().unwrap());

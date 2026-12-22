@@ -1232,6 +1232,8 @@ mod tests {
 
     #[test]
     fn coordinated_clear_removes_offline_collector_artifacts() {
+        // Clearing takes the collector's mutex; an installed one may hold the real one.
+        timelens_ipc::use_instance_scope(&format!("Timelens.Test.{}", std::process::id()));
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
         storage.record_component_health("core", 3, None).unwrap();
