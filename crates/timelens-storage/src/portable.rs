@@ -1,20 +1,33 @@
 //! Portable archives never contain a DPAPI key, credential, runtime spool or log.
 //! Plain SQLite exists only in memory. Replacement commits in one SQLite transaction;
 //! newly encrypted blobs are installed first and unreferenced blobs are reconciled later.
-use super::*;
-use crypto::{encrypt_snapshot, random_snapshot_file_name, sha256};
-use serde::{Deserialize, Serialize};
-use snapshots::snapshot_pixel_hash;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek},
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, Write},
+    path::Path,
 };
+
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+use super::{
+    Backup, Refusal, Result, Storage, StorageError,
+    crypto::{encrypt_snapshot, random_snapshot_file_name, sha256},
+    database::{
+        DATABASE_FILE, cipher_version, full_check, open_encrypted, row_u64, schema_version,
+    },
+    keys::{KEY_FILE, load_key, load_or_create_key},
+    migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS},
+    snapshot_container,
+    snapshots::snapshot_pixel_hash,
+    staging::{RESTORE_STAGE_PREFIX, StageDir, write_new_file},
+    unix_time_ms,
+};
+
 const FORMAT: u32 = 1;
-/// The name a restore's unpacked backup goes under, beside the data directory or
-/// in the control directory, until it is checked and installed.
-pub const RESTORE_STAGE_PREFIX: &str = "timelens-restore-";
 const MAX_DB: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE: u64 = 4 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
@@ -42,7 +55,7 @@ pub struct BackupEntry {
 }
 pub struct PreparedRestore {
     storage: Storage,
-    _directory: tempfile::TempDir,
+    _directory: StageDir,
     pub info: BackupInfo,
 }
 pub enum ExportFormat {
@@ -68,19 +81,6 @@ pub(crate) fn table_names(c: &Connection) -> Result<Vec<String>> {
 }
 pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-fn full_check(c: &Connection) -> Result<()> {
-    let errors = c
-        .prepare("PRAGMA integrity_check")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if errors != ["ok"] {
-        return Err(StorageError::Refused(Refusal::DatabaseIntegrityFailed));
-    }
-    if c.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(StorageError::Refused(Refusal::DatabaseReferencesFailed));
-    }
-    Ok(())
 }
 
 fn validate_schema(c: &Connection, version: i64) -> Result<()> {
@@ -225,9 +225,7 @@ impl Storage {
         plain.execute_batch(
             "DELETE FROM snapshot_container_records; DELETE FROM snapshot_containers;",
         )?;
-        let directory = tempfile::Builder::new()
-            .prefix(RESTORE_STAGE_PREFIX)
-            .tempdir_in(stage_parent)?;
+        let directory = StageDir::new(stage_parent, RESTORE_STAGE_PREFIX)?;
         let key = load_or_create_key(&directory.path().join(KEY_FILE))?;
         let database = directory.path().join(DATABASE_FILE);
         plain.execute(
@@ -280,7 +278,7 @@ impl Storage {
                 .map_err(|_| StorageError::Refused(Refusal::ImageHashInvalid))?;
             let encrypted = encrypt_snapshot(&key, &bytes, &hash)?;
             let name = random_snapshot_file_name()?;
-            snapshots::write_new_file(&directory.path().join("snapshots").join(&name), &encrypted)?;
+            write_new_file(&directory.path().join("snapshots").join(&name), &encrypted)?;
             storage.connection.execute(
                 "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                 params![name, encrypted.len() as i64, id],
@@ -649,46 +647,18 @@ impl Backup<'_> {
                 out.into_bytes()
             }
         };
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
-    }
-}
-
-impl Maintenance<'_> {
-    pub fn verify_integrity(&self) -> Result<()> {
-        let result = full_check(&self.storage.connection);
-        if result.is_err() {
-            self.storage.connection.quarantine();
-        }
-        result
-    }
-
-    pub fn periodic_integrity_check(&self, now: i64) -> Result<()> {
-        self.storage.ensure_writable()?;
-        let previous: i64 = self.storage.connection.query_row(
-            "SELECT last_full_check_utc_ms FROM storage_checks WHERE id=1",
-            [],
-            |r| r.get(0),
-        )?;
-        if now.saturating_sub(previous) >= 86_400_000 {
-            self.verify_integrity()?;
-            self.storage.connection.execute(
-                "UPDATE storage_checks SET last_full_check_utc_ms=? WHERE id=1",
-                [now],
-            )?;
-        }
-        Ok(())
+        write_new_file(destination, &bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        SnapshotDisplay, SnapshotStoreRequest, SnapshotTrigger,
+        faults::{fail_at, failed},
+        fixtures,
+    };
 
     #[test]
     fn a_database_a_restore_could_not_read_is_not_exported() {
@@ -855,5 +825,36 @@ mod tests {
             source.snapshots().load_image(id).unwrap().webp,
             target.snapshots().load_image(id).unwrap().webp
         );
+    }
+
+    #[test]
+    fn a_restore_that_cannot_be_prepared_leaves_no_stage() {
+        let (_source, mut source) = fixtures::storage();
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let stages = tempfile::tempdir().unwrap();
+        fail_at("replace_file");
+        assert!(Storage::prepare_restore(&archive, None, stages.path()).is_err());
+        assert!(failed());
+        assert_eq!(fs::read_dir(stages.path()).unwrap().count(), 0);
+
+        let prepared = Storage::prepare_restore(&archive, None, stages.path()).unwrap();
+        let names = fs::read_dir(stages.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(&names[..], [name] if name.starts_with(RESTORE_STAGE_PREFIX)));
+        drop(prepared);
+        assert_eq!(fs::read_dir(stages.path()).unwrap().count(), 0);
     }
 }

@@ -4982,6 +4982,7 @@ name = "timelens-observer"
 version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
+ "timelens-ipc",
  "windows",
 ]
 
@@ -5000,7 +5001,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "timelens-ipc",
- "timelens-observer",
  "windows-sys 0.61.2",
  "zeroize",
  "zip",

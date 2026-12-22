@@ -1,8 +1,13 @@
 //! Application categories: user labels chosen by hand or by folder, and the
 //! focused spans the statistics trends are counted from.
-use super::collection::merge_group;
-use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+
+use super::{
+    Categories, Refusal, Result, Storage, StorageError, collection::merge_group,
+    timeline::clipped_interval, unix_time_ms,
+};
 
 /// A user label for applications, such as Work.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -439,6 +444,8 @@ impl Categories<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BackupOptions, fixtures};
+    use timelens_ipc::{CollectorEvent, EventBatch, collector_event};
 
     const EDITOR: &str = "path:c:\\private\\editor.exe";
 
@@ -715,7 +722,9 @@ mod tests {
 
     /// Record a focused window of `identity` open from `from` to `to`.
     fn window(s: &Storage, sequence: u64, id: u64, identity: &str, from: i64, to: i64) {
-        use timelens_ipc::{WindowTransition, WindowTransitionKind};
+        use timelens_ipc::{
+            IdentitySource, WindowObservation, WindowTransition, WindowTransitionKind,
+        };
         let path = identity.strip_prefix("path:").unwrap().to_owned();
         let event = |time: i64, kind: WindowTransitionKind| CollectorEvent {
             observed_at_utc_ms: time,

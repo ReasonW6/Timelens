@@ -1,8 +1,25 @@
 //! Repair operates on an encrypted working copy and only publishes a new directory.
 //! Original database, WAL, keys and images are never rewritten or deleted here.
-use super::*;
-use portable::{quoted, table_names};
-use rusqlite::{params_from_iter, types::Value};
+use std::{fs, path::Path};
+
+use rusqlite::{TransactionBehavior, params, params_from_iter, types::Value};
+
+use super::{
+    Refusal, Result, Storage, StorageError, crypto,
+    database::{DATABASE_FILE, cipher_version, open_encrypted, schema_version},
+    keys::{KEY_FILE, load_key, load_or_create_key},
+    migrations::{
+        BACKUP_FILE, LATEST_SCHEMA_VERSION, MIGRATIONS, inspect_database, migrate_database,
+        recover_interrupted_migration,
+    },
+    portable::{quoted, sanitize, table_names},
+    relocation, snapshot_container,
+    snapshots::snapshot_pixel_hash,
+    staging::{
+        RECOVERED_STAGE_PREFIX, RECOVERY_READ_PREFIX, StageDir, copy_and_sync, write_new_file,
+    },
+    unix_time_ms,
+};
 
 #[derive(Debug, Default)]
 pub struct RecoveryReport {
@@ -61,13 +78,11 @@ impl Storage {
             .parent()
             .ok_or_else(|| StorageError::Refused(Refusal::RecoveryDirectoryInvalid))?;
         fs::create_dir_all(parent)?;
-        let working = tempfile::Builder::new()
-            .prefix("timelens-recovery-read-")
-            .tempdir_in(parent)?;
+        let working = StageDir::new(parent, RECOVERY_READ_PREFIX)?;
         for name in [DATABASE_FILE, KEY_FILE, "timelens.sqlite3-wal"] {
             let original = source.join(name);
             if original.exists() {
-                copy_and_sync(&original, &working.path().join(name))?;
+                copy_and_sync(&original, &working.path().join(name), &mut |_| {})?;
             }
         }
         let original_key = load_key(&working.path().join(KEY_FILE))?;
@@ -83,9 +98,7 @@ impl Storage {
                 supported: LATEST_SCHEMA_VERSION,
             });
         }
-        let stage = tempfile::Builder::new()
-            .prefix("timelens-recovered-")
-            .tempdir_in(parent)?;
+        let stage = StageDir::new(parent, RECOVERED_STAGE_PREFIX)?;
         let key_path = stage.path().join(KEY_FILE);
         let key = load_or_create_key(&key_path)?;
         let database = stage.path().join(DATABASE_FILE);
@@ -264,14 +277,13 @@ impl Storage {
                     .or(plain);
                 }
                 let plain = plain?;
-                if plain.len() as u64 != size
-                    || snapshots::snapshot_pixel_hash(&plain, width, height)? != hash
+                if plain.len() as u64 != size || snapshot_pixel_hash(&plain, width, height)? != hash
                 {
                     return Err(StorageError::Refused(Refusal::SnapshotPixelsUnverifiable));
                 }
                 let name = crypto::random_snapshot_file_name()?;
                 let bytes = crypto::encrypt_snapshot(&key, &plain, &hash)?;
-                snapshots::write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
+                write_new_file(&stage.path().join("snapshots").join(&name), &bytes)?;
                 repaired.connection.execute(
                     "UPDATE snapshot_blobs SET file_name=?,encrypted_bytes=? WHERE blob_id=?",
                     params![name, bytes.len() as i64, id],
@@ -289,7 +301,7 @@ impl Storage {
         repaired.connection.execute_batch("DELETE FROM snapshot_container_records; DELETE FROM snapshot_containers; DELETE FROM snapshot_slot_days WHERE slot_id IN(SELECT slot_id FROM snapshot_slots WHERE result<>'success');")?;
         repaired.reconcile_snapshot_files()?;
         repaired.verify_snapshot_containers()?;
-        portable::sanitize(&repaired.connection, "main", true)?;
+        sanitize(&repaired.connection, "main", true)?;
         let now = unix_time_ms();
         let earliest: Option<i64> = repaired.connection.query_row(
             "SELECT MIN(first_observed_utc_ms) FROM collector_runs",
@@ -313,7 +325,7 @@ impl Storage {
         if destination.exists() {
             fs::remove_dir(&destination)?;
         }
-        fs::rename(stage.path(), &destination)?;
+        stage.become_directory(&destination)?;
         Ok((Storage::open(&destination)?, report))
     }
 }
@@ -321,6 +333,10 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        faults::{fail_at, failed},
+        fixtures,
+    };
     #[test]
     fn any_sqlite_corruption_error_latches_read_only_before_next_operation() {
         let (source, s) = fixtures::storage();
@@ -441,5 +457,29 @@ mod tests {
             .maintenance()
             .verify_integrity()
             .unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_recovery_leaves_neither_a_dataset_nor_its_stages() {
+        let (source, s) = fixtures::storage();
+        s.maintenance().checkpoint().unwrap();
+        drop(s);
+        let before = fs::read(source.path().join(DATABASE_FILE)).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("recovered");
+        // While reading the original, storing the new key, and at the very end.
+        for point in ["chunk_copied", "replace_file", "rename_stage"] {
+            fail_at(point);
+            assert!(
+                Storage::recover_to_new_directory(source.path(), &dest).is_err(),
+                "{point}"
+            );
+            assert!(failed(), "{point}");
+            assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0, "{point}");
+            assert_eq!(fs::read(source.path().join(DATABASE_FILE)).unwrap(), before);
+        }
+        let (repaired, _) = Storage::recover_to_new_directory(source.path(), &dest).unwrap();
+        repaired.maintenance().verify_integrity().unwrap();
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 }

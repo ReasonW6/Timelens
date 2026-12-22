@@ -13,11 +13,13 @@ use chrono::{Days, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256};
-use super::snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash};
 use super::{
-    Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError, load_key,
-    random_key, row_u64, to_sql_u64,
+    Result, SnapshotMissingReason, SnapshotStoreRequest, Storage, StorageError,
+    crypto::{decrypt_snapshot, encrypt_snapshot, random_snapshot_file_name, sha256},
+    database::{row_u64, to_sql_u64},
+    faults::fault,
+    keys::{load_key, random_key},
+    snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash},
 };
 
 pub(crate) const MAGIC: &[u8; 8] = b"TLSDAY\0\x01";
@@ -933,7 +935,7 @@ impl Storage {
         deletion.released_bytes = old_bytes.saturating_sub(new_bytes);
         deletion.cleanup_pending = self
             .finish_snapshot_key_cleanup()
-            .and_then(|()| fault("after_delete_commit"))
+            .and_then(|()| Ok(fault("after_delete_commit")?))
             .and_then(|()| {
                 Ok(fs::remove_file(image_path(
                     &self.snapshot_directory(),
@@ -1067,27 +1069,10 @@ fn read_blob(
     Ok(plain)
 }
 
-#[cfg(not(test))]
-fn fault(_: &'static str) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(test)]
-thread_local! { static FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) }; }
-
-#[cfg(test)]
-fn fault(point: &'static str) -> Result<()> {
-    if FAILURE.with(|f| f.get() == Some(point)) {
-        FAILURE.with(|f| f.set(None));
-        return Err(std::io::Error::other("injected snapshot storage interruption").into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{BackupOptions, SnapshotDisplay, SnapshotTrigger};
+    use crate::{BackupOptions, SnapshotDisplay, SnapshotTrigger, faults::fail_at};
     use chrono::{FixedOffset, Utc};
     use image::ImageEncoder;
 
@@ -1151,7 +1136,7 @@ pub(crate) mod tests {
             let bytes =
                 encrypt_snapshot(&load_key(&storage.key_path).unwrap(), &plain, &hash).unwrap();
             let path = storage.snapshot_directory().join(name);
-            super::super::snapshots::write_new_file(&path, &bytes).unwrap();
+            crate::staging::write_new_file(&path, &bytes).unwrap();
             originals.push((path, bytes));
         }
         for name in storage.snapshot_container_files().unwrap() {
@@ -1164,7 +1149,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch(include_str!("ai-schema.sql"))
             .unwrap();
-        let reports = crate::MIGRATIONS
+        let reports = crate::migrations::MIGRATIONS
             .iter()
             .find(|m| m.version == 9)
             .unwrap()
@@ -1359,7 +1344,7 @@ pub(crate) mod tests {
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
         let key = load_key(&storage.key_path).unwrap();
-        let reader = super::super::open_encrypted(&storage.database_path, &key, true).unwrap();
+        let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
@@ -1399,7 +1384,7 @@ pub(crate) mod tests {
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
         let key = load_key(&storage.key_path).unwrap();
-        let reader = super::super::open_encrypted(&storage.database_path, &key, true).unwrap();
+        let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
             .unwrap();
@@ -1542,7 +1527,7 @@ pub(crate) mod tests {
         let pages = storage.connection.serialize("main").unwrap().to_vec();
         assert!(!pages.windows(r.key.len()).any(|w| w == r.key.as_slice()));
         assert_eq!(
-            fs::metadata(super::super::wal_path(&storage.database_path)).map_or(0, |m| m.len()),
+            fs::metadata(crate::database::wal_path(&storage.database_path)).map_or(0, |m| m.len()),
             0
         );
         assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
@@ -1609,7 +1594,7 @@ pub(crate) mod tests {
         let id = storage.snapshots().store(&a).unwrap();
         let path = files(&storage)[0].clone();
         let before = fs::read(&path).unwrap();
-        FAILURE.with(|f| f.set(Some("after_append")));
+        fail_at("after_append");
         assert!(
             storage
                 .snapshots()
@@ -1664,11 +1649,11 @@ pub(crate) mod tests {
         let last = storage.snapshots().store(&b).unwrap();
         let old = files(&storage)[0].clone();
         let before = fs::read(&old).unwrap();
-        FAILURE.with(|f| f.set(Some("after_compaction_file")));
+        fail_at("after_compaction_file");
         assert!(storage.snapshots().delete(first).is_err());
         assert_eq!(fs::read(&old).unwrap(), before);
         assert_eq!(storage.snapshots().load_image(first).unwrap().webp, a.webp);
-        FAILURE.with(|f| f.set(Some("after_delete_commit")));
+        fail_at("after_delete_commit");
         assert!(matches!(
             storage.snapshots().delete(first),
             Err(StorageError::SnapshotCleanupPending(_))
@@ -1710,7 +1695,7 @@ pub(crate) mod tests {
         let migrated = Storage::open(directory.path()).unwrap();
         assert_eq!(
             migrated.schema_version().unwrap(),
-            crate::LATEST_SCHEMA_VERSION
+            crate::migrations::LATEST_SCHEMA_VERSION
         );
         assert_eq!(migrated.snapshots().policy().unwrap(), policy);
         assert_eq!(files(&migrated).len(), 2);
@@ -1737,7 +1722,7 @@ pub(crate) mod tests {
         ];
         let originals = make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         drop(Storage::open(directory.path()).unwrap());
         for (path, bytes) in &originals {
             assert_eq!(fs::read(path).unwrap(), *bytes);
@@ -1857,7 +1842,7 @@ pub(crate) mod tests {
         let second = store_on_day(&storage, &later, "2023-11-15");
         make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         let opened = Storage::open(directory.path()).unwrap();
         let containers = opened.snapshot_container_files().unwrap();
         assert_eq!(containers.len(), 1);
@@ -1881,7 +1866,7 @@ pub(crate) mod tests {
         let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         let mut opened = Storage::open(directory.path()).unwrap();
         assert_eq!(opened.snapshot_container_files().unwrap().len(), 1);
         let moved = tempfile::tempdir().unwrap();
@@ -1904,7 +1889,7 @@ pub(crate) mod tests {
         let second = storage.snapshots().store(&b).unwrap();
         make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_day")));
+        fail_at("after_migration_day");
         let opened = Storage::open(directory.path()).unwrap();
         let containers = opened.snapshot_container_files().unwrap();
         assert_eq!(containers.len(), 1);
@@ -2102,14 +2087,14 @@ pub(crate) mod tests {
         let second = storage.snapshots().store(&b).unwrap();
         let originals = make_legacy(&storage);
         drop(storage);
-        FAILURE.with(|f| f.set(Some("after_migration_dates")));
+        fail_at("after_migration_dates");
         drop(Storage::open(directory.path()).unwrap());
         for (path, bytes) in &originals {
             assert_eq!(fs::read(path).unwrap(), *bytes);
         }
-        let key = load_key(&directory.path().join(super::super::KEY_FILE)).unwrap();
-        let db = super::super::open_encrypted(
-            &directory.path().join(super::super::DATABASE_FILE),
+        let key = load_key(&directory.path().join(crate::keys::KEY_FILE)).unwrap();
+        let db = crate::database::open_encrypted(
+            &directory.path().join(crate::database::DATABASE_FILE),
             &key,
             true,
         )
@@ -2195,7 +2180,7 @@ pub(crate) mod tests {
             .connection
             .pragma_update(Some("legacy"), "user_version", 12)
             .unwrap();
-        super::super::portable::sanitize(&source.connection, "legacy", true).unwrap();
+        crate::portable::sanitize(&source.connection, "legacy", true).unwrap();
         let db = source.connection.serialize("legacy").unwrap().to_vec();
         source
             .connection
@@ -2219,7 +2204,7 @@ pub(crate) mod tests {
             zip.start_file(&name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(&bytes).unwrap();
-            manifest.files.push(super::super::portable::BackupEntry {
+            manifest.files.push(crate::portable::BackupEntry {
                 name,
                 bytes: bytes.len() as u64,
                 sha256: hex::encode(sha256(&bytes).unwrap()),
@@ -2236,7 +2221,7 @@ pub(crate) mod tests {
         target.backup().replace(prepared, false).unwrap();
         assert_eq!(
             target.schema_version().unwrap(),
-            crate::LATEST_SCHEMA_VERSION
+            crate::migrations::LATEST_SCHEMA_VERSION
         );
         assert_eq!(files(&target).len(), 2);
         assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);

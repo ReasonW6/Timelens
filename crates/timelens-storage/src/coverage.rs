@@ -81,7 +81,8 @@ impl Timeline<'_> {
             .map(|g| (g.started_utc_ms, g.ended_utc_ms))
             .collect::<Vec<_>>();
         Ok((
-            (end - start) as u64 - super::union_duration_ms(&uncovered).min((end - start) as u64),
+            (end - start) as u64
+                - super::timeline::union_duration_ms(&uncovered).min((end - start) as u64),
             missing,
         ))
     }

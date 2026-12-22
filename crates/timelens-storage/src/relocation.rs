@@ -1,5 +1,25 @@
-use super::*;
-use std::os::windows::fs::MetadataExt;
+use std::{
+    fs::{self, File},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use timelens_ipc::{
+    COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, COLLECTOR_SPOOL_FILE,
+    COLLECTOR_SPOOL_KEY_FILE, COLLECTOR_TRAY_STATE_FILE,
+};
+
+use super::{
+    Refusal, Result, Storage, StorageError, SwitchFailure,
+    database::{DATABASE_FILE, shm_path, wal_path},
+    keys::KEY_FILE,
+    maintenance::remove_quarantined_collector_state,
+    migrations::BACKUP_FILE,
+    snapshot_container,
+    staging::{MOVE_STAGE_PREFIX, StageDir, copy_and_sync, remove_file_if_present},
+    wide,
+};
+
 pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute()
         || path
@@ -66,22 +86,6 @@ pub fn validate_fixed_directory(path: &Path) -> Result<PathBuf> {
             .map_err(|_| StorageError::Refused(Refusal::DestinationUnresolvable))?,
     ))
 }
-/// Move the verified copy out of its staging folder into the destination. A
-/// failed move puts back what had moved so the stage cleans up as one piece.
-fn adopt_stage(stage: &Path, destination: &Path) -> Result<()> {
-    let names = fs::read_dir(stage)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for (index, name) in names.iter().enumerate() {
-        if let Err(error) = fs::rename(stage.join(name), destination.join(name)) {
-            for moved in names[..index].iter().rev() {
-                let _ = fs::rename(destination.join(moved), stage.join(moved));
-            }
-            return Err(error.into());
-        }
-    }
-    Ok(())
-}
 /// What a relocation is doing, for a progress display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelocationStep {
@@ -93,27 +97,6 @@ pub enum RelocationStep {
     Verifying,
     /// Pointing Timelens at the copy and removing the original.
     Switching,
-}
-/// Copy in chunks so a large database still reports progress as it goes.
-fn copy_counted(source: &Path, destination: &Path, copied: &mut dyn FnMut(u64)) -> Result<()> {
-    use std::io::{Read, Write};
-    let mut source = File::open(source)?;
-    let mut target = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(destination)?;
-    let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        target.write_all(&buffer[..read])?;
-        copied(read as u64);
-    }
-    target.sync_all()?;
-    Ok(())
 }
 pub(crate) fn owned_snapshot_name(name: &str) -> bool {
     name.strip_suffix(".tlsnap")
@@ -189,9 +172,7 @@ impl Storage {
         // file a postponed deletion cleanup still holds would stay behind for good.
         self.settle_snapshot_files()?;
         self.maintenance().verify_integrity()?;
-        let stage = tempfile::Builder::new()
-            .prefix("timelens-move-")
-            .tempdir_in(destination)?;
+        let stage = StageDir::new(destination, MOVE_STAGE_PREFIX)?;
         let mut names = self.snapshot_container_files()?;
         if !names
             .iter()
@@ -225,7 +206,7 @@ impl Storage {
         let mut copied = 0_u64;
         progress(RelocationStep::Copying, 0, total);
         for (source, target) in &files {
-            copy_counted(source, target, &mut |bytes| {
+            copy_and_sync(source, target, &mut |bytes| {
                 copied += bytes;
                 progress(RelocationStep::Copying, copied.min(total), total);
             })?;
@@ -243,7 +224,7 @@ impl Storage {
             staged.maintenance().checkpoint()?;
         }
         progress(RelocationStep::Switching, 0, 1);
-        adopt_stage(stage.path(), destination)?;
+        stage.move_contents_into(destination)?;
         let mut replacement = Storage::open(destination)?;
         replacement.set_control_directory(&self.control_directory)?;
         replacement.maintenance().checkpoint()?;
@@ -348,6 +329,12 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        database::open_encrypted,
+        faults::{fail_after, failed},
+        fixtures,
+        keys::load_key,
+    };
     #[test]
     fn failed_pointer_publish_preserves_source_and_verified_destination() {
         let (source, mut storage) = fixtures::storage();
@@ -507,5 +494,40 @@ mod tests {
         storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap();
         assert!(!source.path().join("snapshots").exists());
         assert_eq!(fs::read_dir(target.join("snapshots")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_relocation_keeps_the_source_and_leaves_no_copy() {
+        let (source, mut storage) = fixtures::storage();
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("new-dataset");
+        // Half way through the database, and with one of its files already moved.
+        for (point, passes) in [("chunk_copied", 0), ("move_stage_entry", 1)] {
+            fail_after(point, passes);
+            let published = std::cell::Cell::new(false);
+            assert!(
+                storage
+                    .relocate(
+                        &target,
+                        |_| {
+                            published.set(true);
+                            Ok(())
+                        },
+                        |_, _, _| {}
+                    )
+                    .is_err(),
+                "{point}"
+            );
+            assert!(failed(), "{point}");
+            assert!(!published.get(), "{point}");
+            assert!(!target.exists(), "{point}");
+            assert_eq!(storage.data_directory(), source.path());
+            storage.maintenance().verify_integrity().unwrap();
+        }
+        assert_eq!(
+            storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap(),
+            0
+        );
+        storage.maintenance().verify_integrity().unwrap();
     }
 }
