@@ -3,6 +3,7 @@
 pub mod diagnostics;
 pub mod privacy;
 mod protocol;
+mod system_component;
 mod windows;
 
 pub use protocol::{
@@ -11,6 +12,7 @@ pub use protocol::{
     ServerHello, SystemInterval, TrayTransition, TrayTransitionKind, WindowObservation,
     WindowTransition, WindowTransitionKind, collector_event, envelope,
 };
+pub use system_component::is_system_component;
 pub use windows::{
     BatchRejection, HandshakeReport, LiveAnswer, PeerVerification, SingleInstanceGuard,
     current_pipe_name, new_collector_run_id, run_client_event_batch, run_client_live_input,

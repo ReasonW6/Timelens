@@ -393,7 +393,7 @@ impl Storage {
         let mut hidden = std::collections::BTreeSet::new();
         for row in rows {
             let (identity, path) = row?;
-            if timelens_observer::is_system_component(&path) {
+            if timelens_ipc::is_system_component(&path) {
                 hidden.insert(identity);
             }
         }
