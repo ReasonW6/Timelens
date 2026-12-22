@@ -225,6 +225,103 @@ Export-ModuleMember -Function Get-ScheduledTask
     }
 }
 
+Describe 'Failures of elevated scripts' {
+    It 'compile their helper whatever libraries the environment names' -Skip:$notElevated {
+        $previous = $env:LIB
+        try {
+            $env:LIB = 'C:\timelens-no-such-folder'
+            $result = & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `
+                "`$ErrorActionPreference = 'Stop'; . '$(Join-Path $installer 'path-safety.ps1')'; Import-PathHandle; [Timelens.PathHandle].Name; `$env:LIB"
+        } finally { $env:LIB = $previous }
+        $LASTEXITCODE | Should Be 0
+        $result -join ' ' | Should Be 'PathHandle C:\timelens-no-such-folder'
+    }
+    It 'tell the uninstaller why' {
+        $reason = Join-Path $TestDrive 'uninstall-reason.txt'
+        $folder = Join-Path $TestDrive 'not-timelens'
+        [void] (New-Item -ItemType Directory -Path $folder)
+        Set-Content -LiteralPath (Join-Path $folder 'notes.txt') ''
+        $ErrorActionPreference = 'Continue'
+        & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $installer 'unregister-tasks.ps1') `
+            -InstallDir $folder -TaskPath '\Timelens-Acceptance-00000000-0000\' -DataMode Keep -ErrorFile $reason 2>&1 | Out-Null
+        $LASTEXITCODE | Should Be 1
+        $global:LASTEXITCODE = 0
+        (Get-Content -LiteralPath $reason -Raw) | Should Match 'unrelated files'
+    }
+}
+
+Describe 'Registering and removing an installation' {
+    # Registers real tasks for the signed-in user, so only on a throwaway machine.
+    $notDisposable = $notElevated -or -not $env:GITHUB_ACTIONS -or -not (Get-Process -Name explorer -ErrorAction SilentlyContinue)
+    $task = '\Timelens-Acceptance-' + [Guid]::NewGuid().ToString() + '\'
+    $app = Join-Path $TestDrive 'Apps\Timelens'
+    $protected = Join-Path $env:ProgramFiles ('Timelens-Test-' + [Guid]::NewGuid().ToString('N'))
+    $reason = Join-Path $TestDrive 'script-reason.txt'
+    $calls = Join-Path $TestDrive 'calls.txt'
+
+    # Runs an installed script as Setup does and returns its exit code.
+    function Invoke-InstalledScript([string] $Name, [string[]] $Arguments) {
+        Remove-Item -LiteralPath $reason -ErrorAction SilentlyContinue
+        $ErrorActionPreference = 'Continue'
+        $previous = $env:LIB
+        try {
+            $env:LIB = 'C:\timelens-no-such-folder'
+            & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$protected\internal\$Name" `
+                -InstallDir $app -ElevatedDir $protected -TaskPath $task -ErrorFile $reason @Arguments 2>&1 | Out-Null
+        } finally { $env:LIB = $previous }
+        $code = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        return $code
+    }
+    function Get-TaskNames { @(Get-ScheduledTask -TaskPath $task -ErrorAction SilentlyContinue | ForEach-Object TaskName | Sort-Object) -join ' ' }
+
+    It 'works from the first installation to the removal' -Skip:$notDisposable {
+        [void] (New-Item -ItemType Directory -Path "$protected\internal", $app)
+        try {
+            Copy-Item -Path (Join-Path $installer '*.ps1') -Destination "$protected\internal"
+            # Stands in for both programs: notes how it was called and refuses one directory.
+            Add-Type -OutputType ConsoleApplication -OutputAssembly "$app\Timelens.exe" -TypeDefinition @"
+public static class Program {
+    public static int Main(string[] arguments) {
+        string line = string.Join("|", arguments);
+        System.IO.File.AppendAllText(@"$calls", line + "\n");
+        return line.Contains("Denied") ? 1 : 0;
+    }
+}
+"@
+            Copy-Item -LiteralPath "$app\Timelens.exe" -Destination "$protected\Timelens.Collector.exe"
+
+            # A directory the user cannot use costs only the choice, not the installation.
+            Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$TestDrive\Denied") | Should Be 3
+            Get-Content -LiteralPath $reason -Raw | Should Match 'where this user can write'
+            Get-TaskNames | Should Be 'Collector Core'
+            Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$protected\Data") | Should Be 3
+            Get-Content -LiteralPath $reason -Raw | Should Match 'protected collector directory'
+
+            Invoke-InstalledScript 'register-tasks.ps1' @('-UserDataDirectory', "$app\TimelensData") | Should Be 0
+            Test-Path -LiteralPath "$app\TimelensData" | Should Be $true
+            Get-Content -LiteralPath $calls -Raw | Should Match '--set-data-location\|.*TimelensData'
+            (Get-ScheduledTask -TaskPath $task -TaskName 'Collector').Principal.RunLevel | Should Be 'Highest'
+            (Get-ScheduledTask -TaskPath $task -TaskName 'Core').Principal.RunLevel | Should Be 'Limited'
+
+            Invoke-InstalledScript 'maintenance.ps1' @('-Mode', 'SetStartup', '-StartupState', 'Disabled') | Should Be 0
+            # An upgrade keeps that choice.
+            Invoke-InstalledScript 'maintenance.ps1' @('-Mode', 'PrepareUpgrade') | Should Be 0
+            Invoke-InstalledScript 'register-tasks.ps1' @() | Should Be 0
+            @(Get-ScheduledTask -TaskPath $task | ForEach-Object { $_.Triggers[0].Enabled }) -join ' ' | Should Be 'False False'
+
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 0
+            Get-TaskNames | Should Be ''
+            @(Get-Content -LiteralPath $calls)[-1] | Should Be '--uninstall-data'
+            # The folder the scripts compile in is gone each time.
+            @(Get-ChildItem -LiteralPath "$env:windir\Temp" -Filter 'Timelens-*').Count | Should Be 0
+        } finally {
+            Get-ScheduledTask -TaskPath $task -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
+            Remove-Item -LiteralPath $protected -Recurse -Force
+        }
+    }
+}
+
 Describe 'Installation directory permissions' {
     $users = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     $administrators = 'S-1-5-32-544'

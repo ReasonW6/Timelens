@@ -4,8 +4,11 @@ param(
     [string] $TaskPath = '\Timelens\',
     [string] $DataDirectory = '',
     # The scripts live in the elevated directory; the core may be installed elsewhere.
-    [string] $ElevatedDir = ([IO.Path]::GetDirectoryName($PSScriptRoot)),
-    [string] $InstallDir = $ElevatedDir
+    # Left out, both are found below: here $PSScriptRoot is still empty under -File.
+    [string] $ElevatedDir = '',
+    [string] $InstallDir = '',
+    # Receives the failure reason so the uninstaller can show it.
+    [string] $ErrorFile = ''
 )
 
 # Elevation keeps the user's environment, so PSModulePath may lead to modules the
@@ -16,5 +19,7 @@ $env:PSModulePath = "$PSHOME\Modules"
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (-not $ElevatedDir) { $ElevatedDir = Split-Path -Parent $PSScriptRoot }
+if (-not $InstallDir) { $InstallDir = $ElevatedDir }
 & (Join-Path $PSScriptRoot 'maintenance.ps1') -InstallDir $InstallDir -ElevatedDir $ElevatedDir `
-    -Mode Uninstall -DataMode $DataMode -TaskPath $TaskPath -DataDirectory $DataDirectory
+    -Mode Uninstall -DataMode $DataMode -TaskPath $TaskPath -DataDirectory $DataDirectory -ErrorFile $ErrorFile

@@ -13,7 +13,8 @@ param(
     # An empty directory chosen at setup for the signed-in user's new dataset.
     [string] $UserDataDirectory = '',
 
-    # Receives the failure reason so the installer can show it.
+    # Receives the failure reason so the installer can show it. Exit code 3 means
+    # that only the chosen data directory could not be used.
     [string] $ErrorFile = ''
 )
 
@@ -193,18 +194,26 @@ function Invoke-CoreAsUser {
             $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $name
             if ((Get-Date) - $started -gt [TimeSpan]::FromMinutes(2)) { throw 'Recording the data location timed out.' }
         } while ($state.State -eq 'Running' -or $state.State -eq 'Queued' -or $info.LastRunTime -lt $started.AddSeconds(-1))
-        if ($info.LastTaskResult -ne 0) { throw "The data directory could not be prepared as $interactiveUser (exit code $($info.LastTaskResult)). Choose an empty or new folder where this user can write." }
+        if ($info.LastTaskResult -ne 0) { throw "The data directory could not be prepared as $interactiveUser (exit code $($info.LastTaskResult)). It must be an empty or new folder where this user can write." }
     } finally {
         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
     }
 }
 
+$dataProblem = ''
 if ($UserDataDirectory) {
     if ($DataDirectory) { throw 'An isolated install cannot also choose a user data directory.' }
-    $userData = Assert-UserDataDirectory -Path $UserDataDirectory
-    if (Test-SameOrInside $userData $resolvedInstallDir) { New-InstallDataDirectory -Path $userData }
-    Invoke-CoreAsUser -Arguments ('--set-data-location "' + $userData + '"')
+    # Setup asks for the directory only on the first installation, so failing here
+    # would leave an installation without tasks and no way to choose again. The
+    # core falls back to its default location, and its settings can move the data.
+    try {
+        $userData = Assert-UserDataDirectory -Path $UserDataDirectory
+        if (Test-SameOrInside $userData $resolvedInstallDir) { New-InstallDataDirectory -Path $userData }
+        Invoke-CoreAsUser -Arguments ('--set-data-location "' + $userData + '"')
+    } catch {
+        $dataProblem = $_.Exception.Message
+    }
 } elseif (-not $DataDirectory -and -not $sharedDirectory -and
     -not (Test-Path -LiteralPath (Join-Path $resolvedInstallDir 'TimelensData'))) {
     # The user cannot create folders in the protected installation directory, so
@@ -289,4 +298,9 @@ if ($StartNow) {
     Start-ScheduledTask -TaskPath $taskPath -TaskName 'Core'
     Start-Sleep -Milliseconds 500
     Start-ScheduledTask -TaskPath $taskPath -TaskName 'Collector'
+}
+
+if ($dataProblem) {
+    if ($ErrorFile) { Set-Content -LiteralPath $ErrorFile -Value $dataProblem -Encoding UTF8 }
+    exit 3
 }

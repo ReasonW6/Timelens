@@ -150,19 +150,23 @@ function Import-PathHandle {
     if ('Timelens.PathHandle' -as [type]) { return }
     # Windows PowerShell compiles through files in TEMP, which belongs to the
     # signed-in user, and then loads the result into this elevated process. So it
-    # compiles in a folder that only administrators can open.
+    # compiles in a folder that only administrators can open. LIB is another thing
+    # the compiler takes from the user, and an entry that no longer exists would
+    # fail the compilation.
     $private = [IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'Temp', 'Timelens-' + [Guid]::NewGuid().ToString('N'))
     $security = [System.Security.AccessControl.DirectorySecurity]::new()
     $security.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     [void] [IO.Directory]::CreateDirectory($private, $security)
-    $previous = @{ TMP = $env:TMP; TEMP = $env:TEMP }
+    $previous = @{ TMP = $env:TMP; TEMP = $env:TEMP; LIB = $env:LIB }
     try {
         $env:TMP = $private
         $env:TEMP = $private
+        $env:LIB = $null
         Add-Type -TypeDefinition $PathHandleSource
     } finally {
         $env:TMP = $previous.TMP
         $env:TEMP = $previous.TEMP
+        $env:LIB = $previous.LIB
         Remove-Item -LiteralPath $private -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

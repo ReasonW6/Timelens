@@ -68,7 +68,7 @@ english.DataModeAppData=This user's app data folder (AppData\Local\Timelens)
 english.DataModeCustom=Custom location
 english.DataDirCaption=Custom data location
 english.DataDirDescription=Choose an empty folder for the data.
-english.DataDirSubCaption=Inside the installation folder, only its TimelensData folder can be used. Setup creates the folder and lets the current user write to it.
+english.DataDirSubCaption=Inside the installation folder, only its TimelensData folder can be used. Setup creates the folder and lets the current user write to it. Any other folder must be one the current user can already write to or create.
 english.DataDirPrompt=Data folder:
 english.DataDirNotFixed=The data folder must be on a fixed local disk and cannot be the root of a drive.
 english.DataDirCloud=The data folder cannot be inside a cloud-synced folder.
@@ -80,6 +80,7 @@ english.InstallDirNotFixed=Timelens must be installed on a fixed local disk. Net
 english.PrepareStopFailed=The running Timelens could not be stopped safely. No files have been replaced. Close the app and try again.
 english.PrepareCheckFailed=The pre-installation check failed. No files have been replaced:
 english.TaskRegistrationFailed=Could not set up the Timelens permission boundary and logon tasks (exit code %1).
+english.DataLocationUnused=The selected data location cannot be used. Timelens is installed and keeps its data in the default location (AppData\Local\Timelens) for now. You can move it in Settings → Data & storage.
 english.UninstallCleanupFailed=Data or task cleanup did not finish, so uninstallation stopped. Check the data location and try again; the app files are kept for recovery.
 english.UninstallDataQuestion=What should happen to the local data after uninstalling?
 english.UninstallDataNote=External backups and exports are not affected. Deleting cannot be undone, and no hidden copy is kept.
@@ -94,7 +95,7 @@ chinesesimplified.DataModeAppData=当前用户的应用数据目录（AppData\Lo
 chinesesimplified.DataModeCustom=自定义位置
 chinesesimplified.DataDirCaption=自定义数据位置
 chinesesimplified.DataDirDescription=选择一个空文件夹保存数据。
-chinesesimplified.DataDirSubCaption=安装目录里只能使用其中的 TimelensData 文件夹。安装器会创建该文件夹，并授予当前用户写入权限。
+chinesesimplified.DataDirSubCaption=安装目录里只能使用其中的 TimelensData 文件夹。安装器会创建该文件夹，并授予当前用户写入权限。放在别处时，必须是当前用户自己能创建或写入的文件夹。
 chinesesimplified.DataDirPrompt=数据文件夹：
 chinesesimplified.DataDirNotFixed=数据文件夹必须位于本地固定磁盘，且不能是磁盘根目录。
 chinesesimplified.DataDirCloud=数据文件夹不能放在云同步目录里。
@@ -106,6 +107,7 @@ chinesesimplified.InstallDirNotFixed=Timelens 必须安装到本地固定磁盘�
 chinesesimplified.PrepareStopFailed=无法安全停止已有 Timelens。安装文件尚未替换，请关闭应用后重试。
 chinesesimplified.PrepareCheckFailed=安装前检查未通过，安装文件尚未替换：
 chinesesimplified.TaskRegistrationFailed=无法建立 Timelens 权限边界与登录任务（退出码 %1）。
+chinesesimplified.DataLocationUnused=所选的数据位置无法使用。Timelens 已安装好，数据先放在默认位置（AppData\Local\Timelens），可以在 设置 → 数据与存储 中迁移。
 chinesesimplified.UninstallCleanupFailed=数据或任务清理未完成，卸载已停止。请检查数据位置后重试，应用文件保留用于恢复。
 chinesesimplified.UninstallDataQuestion=卸载后如何处理本地数据？
 chinesesimplified.UninstallDataNote=外部备份与导出文件不受影响。删除无法撤销，不创建隐藏副本。
@@ -120,7 +122,7 @@ chinesetraditional.DataModeAppData=目前使用者的應用程式資料目錄（
 chinesetraditional.DataModeCustom=自訂位置
 chinesetraditional.DataDirCaption=自訂資料位置
 chinesetraditional.DataDirDescription=選擇一個空資料夾儲存資料。
-chinesetraditional.DataDirSubCaption=安裝目錄裡只能使用其中的 TimelensData 資料夾。安裝程式會建立該資料夾，並授予目前使用者寫入權限。
+chinesetraditional.DataDirSubCaption=安裝目錄裡只能使用其中的 TimelensData 資料夾。安裝程式會建立該資料夾，並授予目前使用者寫入權限。放在別處時，必須是目前使用者自己能建立或寫入的資料夾。
 chinesetraditional.DataDirPrompt=資料存放資料夾：
 chinesetraditional.DataDirNotFixed=資料存放資料夾必須位於本機固定磁碟，且不能是磁碟根目錄。
 chinesetraditional.DataDirCloud=資料存放資料夾不能放在雲端同步目錄裡。
@@ -132,6 +134,7 @@ chinesetraditional.InstallDirNotFixed=Timelens 必須安裝到本機固定磁碟
 chinesetraditional.PrepareStopFailed=無法安全停止已有的 Timelens。安裝檔案尚未替換，請關閉應用程式後重試。
 chinesetraditional.PrepareCheckFailed=安裝前檢查未通過，安裝檔案尚未替換：
 chinesetraditional.TaskRegistrationFailed=無法建立 Timelens 權限邊界與登入工作（結束代碼 %1）。
+chinesetraditional.DataLocationUnused=無法使用所選的資料位置。Timelens 已安裝完成，資料暫時存放在預設位置（AppData\Local\Timelens），可以在 設定 → 資料與儲存 中搬移。
 chinesetraditional.UninstallCleanupFailed=資料或工作清理未完成，解除安裝已停止。請檢查資料位置後重試，應用程式檔案保留用於復原。
 chinesetraditional.UninstallDataQuestion=解除安裝後如何處理本機資料？
 chinesetraditional.UninstallDataNote=外部備份與匯出檔案不受影響。刪除無法復原，也不會建立隱藏副本。
@@ -146,7 +149,7 @@ japanese.DataModeAppData=現在のユーザーのアプリ データ フォル�
 japanese.DataModeCustom=任意の場所
 japanese.DataDirCaption=データの保存場所を指定
 japanese.DataDirDescription=データを保存する空のフォルダーを選択してください。
-japanese.DataDirSubCaption=インストール フォルダー内では、その中の TimelensData フォルダーだけを使用できます。セットアップはこのフォルダーを作成し、現在のユーザーに書き込み権限を付与します。
+japanese.DataDirSubCaption=インストール フォルダー内では、その中の TimelensData フォルダーだけを使用できます。セットアップはこのフォルダーを作成し、現在のユーザーに書き込み権限を付与します。それ以外の場所では、現在のユーザー自身が作成または書き込みできるフォルダーを選択してください。
 japanese.DataDirPrompt=データ フォルダー:
 japanese.DataDirNotFixed=データ フォルダーはローカルの固定ディスク上にあり、ドライブのルート以外である必要があります。
 japanese.DataDirCloud=データ フォルダーをクラウド同期フォルダー内に置くことはできません。
@@ -158,6 +161,7 @@ japanese.InstallDirNotFixed=Timelens はローカルの固定ディスクにイ�
 japanese.PrepareStopFailed=実行中の Timelens を安全に停止できませんでした。ファイルはまだ置き換えられていません。アプリを終了してから再試行してください。
 japanese.PrepareCheckFailed=インストール前のチェックに失敗しました。ファイルはまだ置き換えられていません:
 japanese.TaskRegistrationFailed=Timelens の権限境界とログオン タスクを設定できませんでした（終了コード %1）。
+japanese.DataLocationUnused=選択したデータの保存場所を使用できません。Timelens のインストールは完了しており、データはひとまず既定の場所（AppData\Local\Timelens）に保存されます。［設定］→［データとストレージ］で移動できます。
 japanese.UninstallCleanupFailed=データまたはタスクのクリーンアップが完了しなかったため、アンインストールを中止しました。データの場所を確認して再試行してください。アプリのファイルは復旧用に残してあります。
 japanese.UninstallDataQuestion=アンインストール後、ローカル データをどうしますか?
 japanese.UninstallDataNote=外部のバックアップとエクスポートしたファイルには影響しません。削除は元に戻せず、隠しコピーも作成しません。
@@ -172,7 +176,7 @@ korean.DataModeAppData=현재 사용자의 앱 데이터 폴더(AppData\Local\Ti
 korean.DataModeCustom=사용자 지정 위치
 korean.DataDirCaption=사용자 지정 데이터 위치
 korean.DataDirDescription=데이터를 저장할 빈 폴더를 선택하세요.
-korean.DataDirSubCaption=설치 폴더 안에서는 그 안의 TimelensData 폴더만 사용할 수 있습니다. 설치 프로그램이 이 폴더를 만들고 현재 사용자에게 쓰기 권한을 부여합니다.
+korean.DataDirSubCaption=설치 폴더 안에서는 그 안의 TimelensData 폴더만 사용할 수 있습니다. 설치 프로그램이 이 폴더를 만들고 현재 사용자에게 쓰기 권한을 부여합니다. 다른 위치에서는 현재 사용자가 직접 만들거나 쓸 수 있는 폴더여야 합니다.
 korean.DataDirPrompt=데이터 폴더:
 korean.DataDirNotFixed=데이터 폴더는 로컬 고정 디스크에 있어야 하며 드라이브 루트일 수 없습니다.
 korean.DataDirCloud=데이터 폴더는 클라우드 동기화 폴더 안에 둘 수 없습니다.
@@ -184,6 +188,7 @@ korean.InstallDirNotFixed=Timelens는 로컬 고정 디스크에 설치해야 �
 korean.PrepareStopFailed=실행 중인 Timelens를 안전하게 중지할 수 없습니다. 파일은 아직 교체되지 않았습니다. 앱을 닫고 다시 시도하세요.
 korean.PrepareCheckFailed=설치 전 검사를 통과하지 못했습니다. 파일은 아직 교체되지 않았습니다:
 korean.TaskRegistrationFailed=Timelens 권한 경계와 로그온 작업을 설정할 수 없습니다(종료 코드 %1).
+korean.DataLocationUnused=선택한 데이터 위치를 사용할 수 없습니다. Timelens 설치는 완료되었으며 데이터는 우선 기본 위치(AppData\Local\Timelens)에 저장됩니다. 설정 → 데이터 및 저장소에서 옮길 수 있습니다.
 korean.UninstallCleanupFailed=데이터 또는 작업 정리가 완료되지 않아 제거를 중지했습니다. 데이터 위치를 확인한 후 다시 시도하세요. 앱 파일은 복구를 위해 남겨 두었습니다.
 korean.UninstallDataQuestion=제거 후 로컬 데이터를 어떻게 처리할까요?
 korean.UninstallDataNote=외부 백업과 내보낸 파일은 영향을 받지 않습니다. 삭제는 되돌릴 수 없으며 숨겨진 사본도 만들지 않습니다.
@@ -223,6 +228,8 @@ Filename: "{app}\Timelens.exe"; Description: "{cm:LaunchProgram,{#ProductName}}"
 [Code]
 const
   DriveFixed = 3;
+  // register-tasks.ps1 did everything but use the chosen data directory.
+  DataLocationUnusedCode = 3;
 
 var
   TaskRegistrationExitCode: Integer;
@@ -472,6 +479,7 @@ procedure RegisterTimelensTasks;
 var
   Parameters, ErrorFile, Reason: string;
   ResultCode: Integer;
+  Started: Boolean;
 begin
   ErrorFile := ExpandConstant('{tmp}\register-error.txt');
   Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
@@ -482,11 +490,16 @@ begin
   if UseInstallDataDirectory or UseCustomDataDirectory then
     Parameters := Parameters + ' -UserDataDirectory ' + AddQuotes(DataDirectoryValue);
 #endif
-  if not Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or
-     (ResultCode <> 0) then
+  Started := Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Reason := FailureReason(ErrorFile);
+  if Started and (ResultCode = DataLocationUnusedCode) then
+  begin
+    Log('The chosen data location cannot be used: ' + Reason);
+    SuppressibleMsgBox(CustomMessage('DataLocationUnused') + #13#10#13#10 + Reason, mbInformation, MB_OK, IDOK);
+  end
+  else if not Started or (ResultCode <> 0) then
   begin
     TaskRegistrationExitCode := 9;
-    Reason := FailureReason(ErrorFile);
     Log('Registering the tasks failed (exit code ' + IntToStr(ResultCode) + '): ' + Reason);
     RaiseException(Trim(FmtMessage(CustomMessage('TaskRegistrationFailed'), [IntToStr(ResultCode)]) + #13#10#13#10 + Reason));
   end;
@@ -505,18 +518,24 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Parameters: string;
+  Parameters, ErrorFile, Reason: string;
   ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
+    ErrorFile := ExpandConstant('{tmp}\unregister-error.txt');
     Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
       AddQuotes(ElevatedDir + '\internal\unregister-tasks.ps1') +
-      ' -InstallDir ' + AddQuotes(ExpandConstant('{app}')) + MaintenanceArguments;
+      ' -InstallDir ' + AddQuotes(ExpandConstant('{app}')) + MaintenanceArguments +
+      ' -ErrorFile ' + AddQuotes(ErrorFile);
     if DeleteDataOnUninstall then Parameters := Parameters + ' -DataMode Delete'
     else Parameters := Parameters + ' -DataMode Keep';
     if not Exec(PowerShellPath, Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-      RaiseException(CustomMessage('UninstallCleanupFailed'));
+    begin
+      Reason := FailureReason(ErrorFile);
+      Log('Cleaning up failed (exit code ' + IntToStr(ResultCode) + '): ' + Reason);
+      RaiseException(Trim(CustomMessage('UninstallCleanupFailed') + #13#10#13#10 + Reason));
+    end;
   end;
 end;
 

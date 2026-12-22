@@ -84,6 +84,14 @@ if ($Mode -eq 'PrepareUpgrade' -and $oldCoreTask) {
     $targetDir = Assert-FixedDirectory (Split-Path -Parent $oldCore)
     $core = Join-Path $targetDir 'Timelens.exe'
 }
+if ($Mode -eq 'PrepareUpgrade') {
+    # What register-tasks.ps1 needs once the files are replaced. If it cannot work
+    # here, that must come out while the previous version is still in place.
+    Import-PathHandle
+    foreach ($directory in @($InstallDir, $ElevatedDir)) {
+        if (Test-Path -LiteralPath $directory) { (Open-InstallPath $directory).Dispose() }
+    }
+}
 # Earlier builds kept the collector beside the core; current ones keep it in the
 # protected elevated directory.
 $collectors = @((Join-Path $targetDir 'Timelens.Collector.exe'), (Join-Path $elevatedDir 'Timelens.Collector.exe'))
