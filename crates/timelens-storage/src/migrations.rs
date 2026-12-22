@@ -876,6 +876,8 @@ mod tests {
         assert!(backup_path.exists());
         assert!(!partial_path(&database_path).exists());
 
+        // The database did not survive either, so only the backup can bring it back.
+        fs::write(&database_path, b"not a database").unwrap();
         let upgraded = Storage::open(directory.path()).unwrap();
         assert!(!backup_path.exists());
         let kept: i64 = upgraded

@@ -1,6 +1,6 @@
 //! Files and folders that take effect whole or not at all: they are written
 //! beside the place they belong and move there only once complete and synced.
-//! What a failure leaves unfinished is removed again.
+//! A [`SideFile`] or [`StageDir`] that a failure leaves unfinished is removed again.
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -26,6 +26,10 @@ pub(crate) const MOVE_STAGE_PREFIX: &str = "timelens-move-";
 pub(crate) const RECOVERY_READ_PREFIX: &str = "timelens-recovery-read-";
 /// The dataset a recovery rebuilds, beside its destination.
 pub(crate) const RECOVERED_STAGE_PREFIX: &str = "timelens-recovered-";
+
+/// How much is copied at a time. The tests copy small datasets, so theirs is small
+/// enough for an interruption after one chunk to leave a file half written.
+const COPY_CHUNK_BYTES: usize = if cfg!(test) { 4096 } else { 1 << 20 };
 
 /// A file being written beside the one it will replace.
 pub(crate) struct SideFile {
@@ -135,7 +139,7 @@ pub(crate) fn copy_and_sync(
 /// Copy in chunks so a large database still reports progress as it goes.
 fn copy_into(source: &Path, target: &mut File, copied: &mut dyn FnMut(u64)) -> Result<()> {
     let mut source = File::open(source)?;
-    let mut buffer = vec![0_u8; 1 << 20];
+    let mut buffer = vec![0_u8; COPY_CHUNK_BYTES];
     loop {
         let read = source.read(&mut buffer)?;
         if read == 0 {
@@ -148,7 +152,8 @@ fn copy_into(source: &Path, target: &mut File, copied: &mut dyn FnMut(u64)) -> R
     Ok(())
 }
 
-/// Write a file that must not exist yet, synced to disk.
+/// Write a file that must not exist yet, synced to disk. What a failure leaves of
+/// it stays, unless it is inside a stage and goes with that.
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
@@ -245,7 +250,7 @@ mod tests {
         let source = directory.path().join("source");
         let destination = directory.path().join("destination");
         // More than one chunk, so the first interruption is half way through.
-        let content = vec![7_u8; (1 << 20) + 1];
+        let content = vec![7_u8; COPY_CHUNK_BYTES + 1];
         fs::write(&source, &content).unwrap();
         fs::write(&destination, b"old").unwrap();
         for point in ["chunk_copied", "side_file_written", "replace_file"] {
