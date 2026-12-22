@@ -151,9 +151,7 @@ impl Storage {
         source_filter: Option<&str>,
     ) -> Result<TimelineSnapshot> {
         if range_started_utc_ms <= 0 || range_ended_utc_ms <= range_started_utc_ms {
-            return Err(StorageError::Integrity(
-                "timeline range is invalid".to_owned(),
-            ));
+            return Err(StorageError::InvalidRequest("timeline range is invalid"));
         }
         let mut applications = BTreeMap::<String, WorkingApplication>::new();
         {

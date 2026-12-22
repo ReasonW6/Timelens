@@ -12,11 +12,11 @@ use timelens_ipc::{
 use super::{
     Refusal, Result, Storage, StorageError, SwitchFailure,
     database::{DATABASE_FILE, shm_path, wal_path},
-    keys::KEY_FILE,
+    keys::{KEY_FILE, PENDING_KEY_FILE, settle_pending_key},
     maintenance::remove_quarantined_collector_state,
     migrations::BACKUP_FILE,
     snapshot_container,
-    staging::{MOVE_STAGE_PREFIX, StageDir, copy_and_sync, remove_file_if_present},
+    staging::{MOVE_STAGE_PREFIX, StageDir, copy_and_sync, partial_path, remove_file_if_present},
     wide,
 };
 
@@ -167,7 +167,10 @@ impl Storage {
         publish: impl FnOnce(&Path) -> Result<()>,
         progress: &mut dyn FnMut(RelocationStep, u64, u64),
     ) -> Result<u64> {
+        // The copy takes the database file and one key file, so everything must be
+        // in the one and that must be the key it has.
         self.maintenance().checkpoint()?;
+        settle_pending_key(&self.key_path, &self.database_path)?;
         // Only referenced containers are copied and later removed here, so an old
         // file a postponed deletion cleanup still holds would stay behind for good.
         self.settle_snapshot_files()?;
@@ -305,6 +308,7 @@ impl Storage {
         for name in [
             DATABASE_FILE,
             KEY_FILE,
+            PENDING_KEY_FILE,
             BACKUP_FILE,
             "timelens.sqlite3-wal",
             "timelens.sqlite3-shm",
@@ -320,7 +324,11 @@ impl Storage {
         ] {
             remove_file_if_present(&directory.join(name))?;
         }
+        for copy in [DATABASE_FILE, BACKUP_FILE] {
+            remove_file_if_present(&partial_path(&directory.join(copy)))?;
+        }
         remove_quarantined_collector_state(&directory)?;
+        Storage::remove_unfinished_work(&directory);
         let _ = fs::remove_dir(directory);
         Ok(())
     }
@@ -529,5 +537,71 @@ mod tests {
             0
         );
         storage.maintenance().verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn a_move_a_reader_holds_up_is_refused_before_anything_is_copied() {
+        let (source, mut storage) = fixtures::storage();
+        storage
+            .connection
+            .execute_batch("PRAGMA busy_timeout=0")
+            .unwrap();
+        let key = load_key(&storage.key_path).unwrap();
+        let reader = open_encrypted(&storage.database_path, &key, true).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM collector_runs;")
+            .unwrap();
+        // Only the log has this, and the copy takes the database file alone.
+        storage.record_component_health("core", 1, None).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("moved");
+        assert!(matches!(
+            storage.relocate(&target, |_| Ok(()), |_, _, _| {}),
+            Err(StorageError::Refused(Refusal::DatabaseInUse))
+        ));
+        assert!(!target.exists());
+        assert_eq!(storage.data_directory(), source.path());
+        drop(reader);
+        storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap();
+        let health: i64 = storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM runtime_health", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(health, 1);
+    }
+
+    #[test]
+    fn a_move_takes_the_key_the_database_has_after_an_unfinished_change() {
+        let (source, mut storage) = fixtures::storage();
+        fail_after("replace_file", 1);
+        storage.maintenance().clear_all().unwrap();
+        assert!(failed());
+        assert!(source.path().join(PENDING_KEY_FILE).exists());
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("moved");
+        storage.relocate(&target, |_| Ok(()), |_, _, _| {}).unwrap();
+        storage.maintenance().verify_integrity().unwrap();
+        assert!(!source.path().join(PENDING_KEY_FILE).exists());
+        assert!(!target.join(PENDING_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn uninstall_removes_every_copy_of_the_data_and_its_keys() {
+        let (source, storage) = fixtures::storage();
+        drop(storage);
+        for name in [
+            PENDING_KEY_FILE,
+            "data-key.dpapi.new.12",
+            BACKUP_FILE,
+            "timelens.sqlite3.partial",
+            "timelens.sqlite3.migration-backup.partial",
+        ] {
+            fs::write(source.path().join(name), b"a copy").unwrap();
+        }
+        let stage = source.path().join("timelens-move-a1B2c3");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(DATABASE_FILE), b"a copy").unwrap();
+        Storage::delete_owned_dataset(source.path()).unwrap();
+        assert!(!source.path().exists());
     }
 }

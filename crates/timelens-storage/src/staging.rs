@@ -12,20 +12,74 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
-use super::{Result, faults::fault, wide};
+use super::{Result, Storage, faults::fault, keys::is_unfinished_key_file, wide};
 
 // The names of the folders a dataset is put together in, in front of a random
 // part. A process that ends midway leaves such a folder behind.
 
 /// A restore's unpacked backup, beside the data directory or in the control
 /// directory, until it is checked and installed.
-pub const RESTORE_STAGE_PREFIX: &str = "timelens-restore-";
+pub(crate) const RESTORE_STAGE_PREFIX: &str = "timelens-restore-";
 /// The copy a relocation checks, inside its destination.
 pub(crate) const MOVE_STAGE_PREFIX: &str = "timelens-move-";
 /// The working copy a recovery reads the damaged dataset from.
 pub(crate) const RECOVERY_READ_PREFIX: &str = "timelens-recovery-read-";
 /// The dataset a recovery rebuilds, beside its destination.
 pub(crate) const RECOVERED_STAGE_PREFIX: &str = "timelens-recovered-";
+
+const STAGE_PREFIXES: &[&str] = &[
+    RESTORE_STAGE_PREFIX,
+    MOVE_STAGE_PREFIX,
+    RECOVERY_READ_PREFIX,
+    RECOVERED_STAGE_PREFIX,
+];
+
+/// Whether `name` is one of these folders. The parent is often a folder of the
+/// user's, so only the exact shape of a name made here counts.
+fn is_stage_name(name: &str) -> bool {
+    STAGE_PREFIXES.iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|random| {
+            random.len() == STAGE_RANDOM_BYTES && random.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// How long the random part of a stage's name is.
+const STAGE_RANDOM_BYTES: usize = 6;
+
+impl Storage {
+    /// Remove what a process that ended midway left unfinished directly inside
+    /// `directory`: folders a restore, a move or a recovery put a dataset together
+    /// in, which hold a whole copy with its key, and half-written key files. Only
+    /// for when no such work can be running. Returns whether all of it is gone.
+    pub fn remove_unfinished_work(directory: &Path) -> bool {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        };
+        let mut gone = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                gone = false;
+                continue;
+            };
+            let name = entry.file_name();
+            // Links are neither, so nothing outside the folder is ever followed.
+            let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else {
+                continue;
+            };
+            let removed = if kind.is_dir() && is_stage_name(name) {
+                fs::remove_dir_all(entry.path())
+            } else if kind.is_file() && is_unfinished_key_file(name) {
+                fs::remove_file(entry.path())
+            } else {
+                continue;
+            };
+            gone &= removed.is_ok();
+        }
+        gone
+    }
+}
 
 /// How much is copied at a time. The tests copy small datasets, so theirs is small
 /// enough for an interruption after one chunk to leave a file half written.
@@ -45,16 +99,11 @@ pub(crate) struct SyncedFile(PathBuf);
 impl SideFile {
     /// Start a side file at `path`, over one an interrupted run left there.
     pub(crate) fn create(path: PathBuf) -> io::Result<Self> {
-        Self::open(path, OpenOptions::new().create(true).truncate(true))
-    }
-
-    /// Start a side file at `path`, where no file may be yet.
-    pub(crate) fn create_new(path: PathBuf) -> io::Result<Self> {
-        Self::open(path, OpenOptions::new().create_new(true))
-    }
-
-    fn open(path: PathBuf, options: &mut OpenOptions) -> io::Result<Self> {
-        let file = options.write(true).open(&path)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
         Ok(Self {
             file,
             path: SyncedFile(path),
@@ -78,22 +127,28 @@ impl SyncedFile {
     /// Move the file over `destination`, flushed to disk before returning. A
     /// failure leaves `destination` as it was.
     pub(crate) fn replace(self, destination: &Path) -> io::Result<()> {
-        fault("replace_file")?;
-        let source = wide(&self.0);
-        let target = wide(destination);
-        // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
-        if unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                target.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        replace_file(&self.0, destination)
     }
+}
+
+/// Move the synced file `source` over `destination`, flushed to disk before
+/// returning. A failure leaves both as they were.
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fault("replace_file")?;
+    let source = wide(source);
+    let target = wide(destination);
+    // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Drop for SyncedFile {
@@ -176,7 +231,10 @@ pub(crate) struct StageDir(TempDir);
 impl StageDir {
     pub(crate) fn new(parent: &Path, prefix: &str) -> Result<Self> {
         Ok(Self(
-            tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?,
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .rand_bytes(STAGE_RANDOM_BYTES)
+                .tempdir_in(parent)?,
         ))
     }
 
@@ -277,14 +335,11 @@ mod tests {
     }
 
     #[test]
-    fn a_side_file_replaces_a_leftover_unless_it_must_be_new() {
+    fn a_side_file_replaces_a_leftover() {
         let directory = tempfile::tempdir().unwrap();
         let side = directory.path().join("side");
         let destination = directory.path().join("destination");
         fs::write(&side, b"left over and longer").unwrap();
-        // Refused, the file that was already there is not this one's to remove.
-        assert!(SideFile::create_new(side.clone()).is_err());
-        assert_eq!(fs::read(&side).unwrap(), b"left over and longer");
         SideFile::create(side)
             .unwrap()
             .write(b"new")
@@ -329,5 +384,45 @@ mod tests {
         staged().become_directory(&destination).unwrap();
         assert_eq!(names(directory.path()), ["destination"]);
         assert_eq!(names(&destination), ["a"]);
+    }
+
+    #[test]
+    fn unfinished_work_is_removed_and_nothing_that_only_looks_like_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let folder = directory.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("data-key.dpapi"), b"key").unwrap();
+        };
+        for prefix in STAGE_PREFIXES {
+            // Left behind the way a process that ends leaves it.
+            let stage = StageDir::new(directory.path(), prefix).unwrap();
+            fs::write(stage.path().join("timelens.sqlite3"), b"data").unwrap();
+            let _ = stage.0.keep();
+        }
+        for name in ["data-key.dpapi.new.41", "data-key.dpapi.next.new.41"] {
+            fs::write(directory.path().join(name), b"key").unwrap();
+        }
+        let kept = [
+            "data-key.dpapi",
+            "data-key.dpapi.new.mine",
+            "data-key.dpapi.next",
+            "timelens-move-abcdef",
+            "timelens-move-my-old-folder",
+            "timelens-restore-",
+        ];
+        for name in kept {
+            if name.starts_with("timelens-move-my") || name.ends_with('-') {
+                make(name);
+            } else {
+                // A file named like a stage is not one.
+                fs::write(directory.path().join(name), b"kept").unwrap();
+            }
+        }
+        assert!(Storage::remove_unfinished_work(directory.path()));
+        assert_eq!(names(directory.path()), kept);
+        assert!(Storage::remove_unfinished_work(
+            &directory.path().join("missing")
+        ));
     }
 }

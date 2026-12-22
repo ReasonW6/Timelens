@@ -1,23 +1,33 @@
 //! The dataset's data key: made at random and kept on disk only under Windows
 //! data protection, so only the same Windows user can read it.
+//!
+//! Changing the key touches two files, the database and the key file, and no
+//! rename makes both take effect at once. So the new key is stored beside the
+//! current one first ([`store_pending_key`]), then the database changes to it,
+//! and only then does it become the key file. Cut short anywhere, the database
+//! still opens with one of the two; [`settle_pending_key`] finds out which.
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
 
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
-        CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    },
+use timelens_ipc::dpapi;
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 use zeroize::Zeroizing;
 
-use super::{Result, StorageError, staging::SideFile, wide};
+use super::{
+    Result, StorageError,
+    database::opens_with,
+    staging::{SideFile, remove_file_if_present, replace_file},
+};
 
 pub(crate) const KEY_FILE: &str = "data-key.dpapi";
+
+/// The next key's file while the key changes.
+pub(crate) const PENDING_KEY_FILE: &str = "data-key.dpapi.next";
 
 const KEY_MAGIC: &[u8; 8] = b"TLKEY\0\0\x01";
 
@@ -31,10 +41,7 @@ pub(crate) fn load_or_create_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     }
 
     let key = random_key()?;
-    let content = key_file_content(&key)?;
-    SideFile::create_new(new_key_path(path))?
-        .write(&content)?
-        .replace(path)?;
+    write_key_file(path, &key)?;
     Ok(key)
 }
 
@@ -53,11 +60,11 @@ pub(crate) fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     if protected.len() != protected_length {
         return Err(StorageError::InvalidKeyFile);
     }
-    let key = unprotect_data(protected)?;
+    let key = dpapi::unprotect(protected, DPAPI_ENTROPY).map_err(protection_error)?;
     if key.len() != KEY_BYTES {
         return Err(StorageError::InvalidKeyFile);
     }
-    Ok(Zeroizing::new(key))
+    Ok(key)
 }
 
 pub(crate) fn random_key() -> Result<Zeroizing<Vec<u8>>> {
@@ -77,125 +84,196 @@ pub(crate) fn random_key() -> Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
-pub(crate) fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
+/// Which of the stored keys the database opens with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyInUse {
+    Current,
+    Pending,
+    /// The database is missing, empty or damaged, so nothing can be told.
+    Neither,
+}
+
+/// Where the next key waits while the database changes to it.
+pub(crate) fn pending_key_path(key_path: &Path) -> PathBuf {
+    key_path.with_file_name(PENDING_KEY_FILE)
+}
+
+/// Store `key`, which the database is about to change to, beside the current key.
+pub(crate) fn store_pending_key(key_path: &Path, key: &[u8]) -> Result<()> {
+    write_key_file(&pending_key_path(key_path), key)
+}
+
+/// Finish or undo a key change that was cut short, by which key the database
+/// opens with. Where that cannot tell, both files stay as they are.
+pub(crate) fn settle_pending_key(key_path: &Path, database_path: &Path) -> Result<()> {
+    let pending = pending_key_path(key_path);
+    if !pending.try_exists()? {
+        return Ok(());
+    }
+    match key_in_use(key_path, database_path)?.0 {
+        KeyInUse::Current => remove_file_if_present(&pending),
+        KeyInUse::Pending => Ok(replace_file(&pending, key_path)?),
+        KeyInUse::Neither => Ok(()),
+    }
+}
+
+/// The key the database opens with, without settling anything on disk.
+pub(crate) fn load_effective_key(
+    key_path: &Path,
+    database_path: &Path,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if pending_key_path(key_path).try_exists()?
+        && let (KeyInUse::Pending, Some(key)) = key_in_use(key_path, database_path)?
+    {
+        return Ok(key);
+    }
+    load_key(key_path)
+}
+
+/// Which stored key the database opens with, and that key.
+pub(crate) fn key_in_use(
+    key_path: &Path,
+    database_path: &Path,
+) -> Result<(KeyInUse, Option<Zeroizing<Vec<u8>>>)> {
+    if !database_path.metadata().is_ok_and(|file| file.len() > 0) {
+        return Ok((KeyInUse::Neither, None));
+    }
+    for (path, answer) in [
+        (key_path.to_owned(), KeyInUse::Current),
+        (pending_key_path(key_path), KeyInUse::Pending),
+    ] {
+        // A key file that cannot be read opens nothing.
+        if let Ok(key) = load_key(&path)
+            && opens_with(database_path, &key)?
+        {
+            return Ok((answer, Some(key)));
+        }
+    }
+    Ok((KeyInUse::Neither, None))
+}
+
+fn write_key_file(path: &Path, key: &[u8]) -> Result<()> {
     let content = key_file_content(key)?;
     SideFile::create(new_key_path(path))?
         .write(&content)?
-        .replace(path)
-        .map_err(|error| StorageError::DataProtection(error.raw_os_error().unwrap_or_default()))
+        .replace(path)?;
+    Ok(())
 }
 
 /// Where a key file is written before it takes effect.
 fn new_key_path(path: &Path) -> PathBuf {
-    path.with_extension(format!("dpapi.new.{}", std::process::id()))
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".new.{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// Whether `name` is a key file that was being written when the process ended.
+pub(crate) fn is_unfinished_key_file(name: &str) -> bool {
+    name.strip_prefix(KEY_FILE)
+        .map(|rest| rest.strip_prefix(".next").unwrap_or(rest))
+        .and_then(|rest| rest.strip_prefix(".new."))
+        .is_some_and(|process| !process.is_empty() && process.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn key_file_content(key: &[u8]) -> Result<Vec<u8>> {
-    let protected = protect_data(key)?;
+    let protected = dpapi::protect(key, Some("Timelens local data key"), DPAPI_ENTROPY)
+        .map_err(protection_error)?;
     let mut content = KEY_MAGIC.to_vec();
     content.extend_from_slice(&(protected.len() as u32).to_le_bytes());
     content.extend_from_slice(&protected);
     Ok(content)
 }
 
-fn protect_data(plain: &[u8]) -> Result<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
-        pbData: plain.as_ptr().cast_mut(),
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
-    };
-    let description = wide("Timelens local data key");
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input`, `entropy` and `description` point at buffers that outlive the call, the optional arguments are null, and `output` receives a LocalAlloc blob that `copy_local_blob` frees.
-    if unsafe {
-        CryptProtectData(
-            &input,
-            description.as_ptr(),
-            &entropy,
-            null(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    } == 0
-    {
-        return Err(StorageError::DataProtection(last_os_error_code()));
-    }
-    copy_local_blob(output)
-}
-
-fn unprotect_data(protected: &[u8]) -> Result<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: protected.len() as u32,
-        pbData: protected.as_ptr().cast_mut(),
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
-    };
-    let mut description = null_mut();
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` and `entropy` point at buffers that outlive the call, the optional arguments are null, and the description and `output` LocalAlloc buffers are freed below.
-    if unsafe {
-        CryptUnprotectData(
-            &input,
-            &mut description,
-            &entropy,
-            null(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    } == 0
-    {
-        return Err(StorageError::DataProtection(last_os_error_code()));
-    }
-    if !description.is_null() {
-        // SAFETY: DPAPI allocated `description` with LocalAlloc; it is freed once and not used afterwards.
-        unsafe {
-            LocalFree(description.cast());
-        }
-    }
-    copy_local_blob(output)
-}
-
-/// The calling thread's last Windows error code, read right after a failed call.
-fn last_os_error_code() -> i32 {
-    io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or_default()
-}
-
-fn copy_local_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>> {
-    if blob.pbData.is_null() || blob.cbData == 0 {
-        return Err(StorageError::InvalidKeyFile);
-    }
-    // SAFETY: DPAPI returned `cbData` bytes at the non-null `pbData`, which stay valid until the LocalFree below.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec();
-    // SAFETY: DPAPI allocated `pbData` with LocalAlloc; the bytes were copied out above and the pointer is not used again.
-    unsafe {
-        LocalFree(blob.pbData.cast());
-    }
-    Ok(bytes)
+fn protection_error(error: std::io::Error) -> StorageError {
+    StorageError::DataProtection(error.raw_os_error().unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
+        database::open_encrypted,
         faults::{fail_at, failed},
         fixtures::contains_bytes,
     };
 
     #[test]
-    fn dpapi_round_trip_does_not_embed_the_plain_key() {
-        let key = [0x5a_u8; KEY_BYTES];
-        let protected = protect_data(&key).unwrap();
-        assert!(!contains_bytes(&protected, &key));
-        assert_eq!(unprotect_data(&protected).unwrap(), key);
+    fn the_key_file_does_not_show_the_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(KEY_FILE);
+        let key = load_or_create_key(&path).unwrap();
+        assert!(!contains_bytes(&fs::read(&path).unwrap(), &key));
+        assert_eq!(*load_key(&path).unwrap(), *key);
+    }
+
+    /// A database that has `changed` to the second key or not yet, with both stored.
+    fn changing(directory: &Path, changed: bool) -> (PathBuf, PathBuf, [Zeroizing<Vec<u8>>; 2]) {
+        let key_path = directory.join(KEY_FILE);
+        let database_path = directory.join("timelens.sqlite3");
+        let keys = [
+            load_or_create_key(&key_path).unwrap(),
+            random_key().unwrap(),
+        ];
+        open_encrypted(&database_path, &keys[usize::from(changed)], false)
+            .unwrap()
+            .execute_batch("CREATE TABLE marker(id INTEGER) STRICT;")
+            .unwrap();
+        store_pending_key(&key_path, &keys[1]).unwrap();
+        (key_path, database_path, keys)
+    }
+
+    #[test]
+    fn the_key_the_database_opens_with_is_the_one_that_stays() {
+        for changed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (key_path, database_path, keys) = changing(directory.path(), changed);
+            let expected = &keys[usize::from(changed)];
+            // Looking does not settle anything.
+            assert_eq!(
+                *load_effective_key(&key_path, &database_path).unwrap(),
+                **expected
+            );
+            assert!(pending_key_path(&key_path).exists());
+            settle_pending_key(&key_path, &database_path).unwrap();
+            assert_eq!(*load_key(&key_path).unwrap(), **expected);
+            assert!(!pending_key_path(&key_path).exists());
+        }
+    }
+
+    #[test]
+    fn a_pending_key_outlives_every_failure_to_adopt_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (key_path, database_path, keys) = changing(directory.path(), true);
+        fail_at("replace_file");
+        assert!(settle_pending_key(&key_path, &database_path).is_err());
+        assert!(failed());
+        assert_eq!(*load_key(&pending_key_path(&key_path)).unwrap(), *keys[1]);
+        // Even with the current key file unreadable, the pending one is found.
+        fs::write(&key_path, b"torn").unwrap();
+        settle_pending_key(&key_path, &database_path).unwrap();
+        assert_eq!(*load_key(&key_path).unwrap(), *keys[1]);
+    }
+
+    #[test]
+    fn a_database_that_opens_with_neither_key_keeps_both() {
+        let directory = tempfile::tempdir().unwrap();
+        let (key_path, database_path, keys) = changing(directory.path(), false);
+        for content in [&b"damaged beyond recognition"[..], b""] {
+            fs::write(&database_path, content).unwrap();
+            settle_pending_key(&key_path, &database_path).unwrap();
+            assert_eq!(*load_key(&key_path).unwrap(), *keys[0]);
+            assert_eq!(*load_key(&pending_key_path(&key_path)).unwrap(), *keys[1]);
+        }
+    }
+
+    #[test]
+    fn a_leftover_with_this_process_number_does_not_block_the_first_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(KEY_FILE);
+        fs::write(new_key_path(&path), b"left by an earlier process").unwrap();
+        let key = load_or_create_key(&path).unwrap();
+        assert_eq!(*load_key(&path).unwrap(), *key);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -217,19 +295,35 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_key_change_keeps_the_old_key() {
+    fn a_pending_key_that_cannot_be_stored_leaves_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(KEY_FILE);
         let old = load_or_create_key(&path).unwrap();
-        let new = random_key().unwrap();
         for point in ["side_file_written", "replace_file"] {
             fail_at(point);
-            assert!(replace_key_file(&path, &new).is_err(), "{point}");
+            assert!(matches!(
+                store_pending_key(&path, &random_key().unwrap()),
+                Err(StorageError::Io(_))
+            ));
             assert!(failed(), "{point}");
             assert_eq!(*load_key(&path).unwrap(), *old, "{point}");
-            assert!(!new_key_path(&path).exists(), "{point}");
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         }
-        replace_key_file(&path, &new).unwrap();
-        assert_eq!(*load_key(&path).unwrap(), *new);
+    }
+
+    #[test]
+    fn only_half_written_key_files_look_unfinished() {
+        for name in ["data-key.dpapi.new.7", "data-key.dpapi.next.new.1234"] {
+            assert!(is_unfinished_key_file(name), "{name}");
+        }
+        for name in [
+            KEY_FILE,
+            PENDING_KEY_FILE,
+            "data-key.dpapi.new.",
+            "data-key.dpapi.new.old",
+            "my-data-key.dpapi.new.7",
+        ] {
+            assert!(!is_unfinished_key_file(name), "{name}");
+        }
     }
 }

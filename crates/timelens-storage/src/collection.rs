@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use timelens_ipc::{CollectorEvent, SystemInterval, privacy::Policy};
+use timelens_ipc::{CollectorEvent, IpcError, SystemInterval, privacy::Policy};
 
 use super::{
     Applications, Collection, Input, Refusal, Result, Storage, StorageError, Timeline,
@@ -143,6 +143,14 @@ pub(crate) fn ingest_system_interval(
     Ok(())
 }
 
+/// Why the policy file could not be made: its contents, or writing it.
+fn policy_error(error: IpcError) -> StorageError {
+    match error {
+        IpcError::Io(error) => StorageError::Io(error),
+        _ => StorageError::InvalidRequest("collection policy is outside supported bounds"),
+    }
+}
+
 impl Collection<'_> {
     pub fn policy(&self) -> Result<Policy> {
         let raw: String = self.storage.connection.query_row(
@@ -155,9 +163,7 @@ impl Collection<'_> {
 
     pub fn set_policy(&self, mut policy: Policy) -> Result<()> {
         policy.revision = self.policy()?.revision.saturating_add(1);
-        policy
-            .validate()
-            .map_err(|e| StorageError::Integrity(e.to_string()))?;
+        policy.validate().map_err(policy_error)?;
         let raw =
             serde_json::to_string(&policy).map_err(|e| StorageError::Integrity(e.to_string()))?;
         let old = self.policy()?;
@@ -165,7 +171,7 @@ impl Collection<'_> {
         // effective file. The collector observes the revision before its next batch.
         policy
             .save(&self.storage.control_directory)
-            .map_err(|e| StorageError::Integrity(e.to_string()))?;
+            .map_err(policy_error)?;
         if let Err(e) = self.storage.connection.execute(
             "UPDATE collection_policy SET policy_json=? WHERE id=1",
             [raw],
@@ -179,7 +185,7 @@ impl Collection<'_> {
     pub fn sync_policy(&self) -> Result<()> {
         self.policy()?
             .save(&self.storage.control_directory)
-            .map_err(|e| StorageError::Integrity(e.to_string()))
+            .map_err(policy_error)
     }
 }
 

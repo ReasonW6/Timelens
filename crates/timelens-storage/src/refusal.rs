@@ -26,6 +26,16 @@ pub enum Refusal {
     CategoryNameInvalid,
     /// Damaged data detected; writing has stopped. Open recovery, keep the original, then recover to a new folder.
     Quarantined,
+    /// Another program is reading the database, so its log cannot be folded in; try again shortly.
+    DatabaseInUse,
+    /// The retention period or the space limit is outside the supported range.
+    RetentionOutOfRange,
+    /// The snapshot interval, retention period or space limit is outside the supported range.
+    SnapshotPolicyOutOfRange,
+    /// The collector did not pause, so nothing was cleared.
+    CollectorDidNotPause,
+    /// The data is cleared but still under the old data key; restart and clear again.
+    KeyChangeFailed,
     /// Database integrity check failed.
     DatabaseIntegrityFailed,
     /// Database referential integrity check failed.
@@ -48,6 +58,8 @@ pub enum Refusal {
     ArchiveSizeOverflow,
     /// The ZIP unpacks to more than the limit.
     ArchiveTooLarge,
+    /// The backup has a password, and this is not it.
+    BackupPasswordWrong,
     /// Invalid backup manifest, or the password is wrong.
     BackupManifestUnreadable,
     /// Incompatible backup format version.

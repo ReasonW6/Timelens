@@ -15,9 +15,11 @@ use timelens_ipc::{
 };
 
 use super::{
-    Maintenance, Result, Storage, StorageError,
-    database::{check_integrity, database_files_bytes, full_check, rekey, to_sql_u64},
-    keys::{load_key, random_key, replace_key_file},
+    Maintenance, Refusal, Result, Storage, StorageError,
+    database::{check_integrity, checkpoint, database_files_bytes, full_check, rekey, to_sql_u64},
+    faults::fault,
+    keys::{KeyInUse, key_in_use, load_key, random_key, settle_pending_key, store_pending_key},
+    snapshot_container::SnapshotWrite,
     staging::remove_file_if_present,
 };
 
@@ -44,10 +46,49 @@ impl Default for RetentionPolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClearReport {
     pub deleted_rows: u64,
+    /// Whether the collector went back to recording. The data is gone either way.
+    pub collector_resumed: bool,
 }
+
+/// What clearing all data empties, children before their parents.
+const CLEARED_TABLES: &[&str] = &[
+    "system_intervals",
+    "snapshot_slot_days",
+    "snapshot_slots",
+    "snapshot_container_records",
+    "snapshot_containers",
+    "snapshot_blobs",
+    "window_state_intervals",
+    "window_instances",
+    "tray_background_intervals",
+    "input_minute_buckets",
+    "daily_physical_key_frequency",
+    "anonymous_daily_input_ledger",
+    "application_metadata_revisions",
+    "applications",
+    "collector_batches",
+    "collector_runs",
+    "runtime_health",
+    "data_availability",
+    "deleted_application_stretches",
+];
+
+/// What it keeps: the user's settings, and when the last full check ran.
+#[cfg(test)]
+const KEPT_TABLES: &[&str] = &[
+    "application_categories",
+    "application_category_assignments",
+    "application_category_folders",
+    "application_merges",
+    "collection_policy",
+    "retention_policy",
+    "snapshot_exclusions",
+    "snapshot_policy",
+    "storage_checks",
+];
 
 impl Maintenance<'_> {
     pub fn retention_policy(&self) -> Result<RetentionPolicy> {
@@ -74,9 +115,7 @@ impl Maintenance<'_> {
             || policy.max_bytes < 1024 * 1024
             || policy.max_bytes > i64::MAX as u64
         {
-            return Err(StorageError::Integrity(
-                "retention policy is outside supported bounds".to_owned(),
-            ));
+            return Err(StorageError::Refused(Refusal::RetentionOutOfRange));
         }
         self.storage.connection.execute(
             "UPDATE retention_policy SET retention_days = ?1, max_detail_bytes = ?2
@@ -190,48 +229,35 @@ impl Maintenance<'_> {
             .borrow_mut()
             .clear(self.storage.connection.total_changes());
         self.storage.ensure_writable()?;
+        // An earlier change of the key must be over before another begins: its
+        // pending key may be the only one that opens the database.
+        settle_pending_key(&self.storage.key_path, &self.storage.database_path)?;
         let old_key = load_key(&self.storage.key_path)?;
         let new_key = random_key()?;
+        // Stored before anything is deleted, so a full disk or a folder that
+        // takes no new file stops here, with the data still whole.
+        store_pending_key(&self.storage.key_path, &new_key)?;
         let transaction =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Exclusive)?;
-        let tables = [
-            "system_intervals",
-            "snapshot_slot_days",
-            "snapshot_slots",
-            "snapshot_container_records",
-            "snapshot_containers",
-            "snapshot_blobs",
-            "window_state_intervals",
-            "window_instances",
-            "tray_background_intervals",
-            "input_minute_buckets",
-            "daily_physical_key_frequency",
-            "anonymous_daily_input_ledger",
-            "application_metadata_revisions",
-            "applications",
-            "collector_batches",
-            "collector_runs",
-            "runtime_health",
-            "data_availability",
-            "deleted_application_stretches",
-        ];
         let mut deleted_rows = 0_u64;
-        for table in tables {
+        for table in CLEARED_TABLES {
             deleted_rows += transaction.execute(&format!("DELETE FROM {table}"), [])? as u64;
         }
         transaction.commit()?;
+        fault("data_cleared")?;
         self.storage
             .connection
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
 
-        rekey(&self.storage.connection, &new_key)?;
-        if let Err(error) = replace_key_file(&self.storage.key_path, &new_key) {
-            let _ = rekey(&self.storage.connection, &old_key);
-            return Err(error);
-        }
+        let changed = self.storage.change_key(&old_key, &new_key);
+        // Nothing refers to the images any more, whatever became of the key.
         self.storage.remove_all_snapshot_files()?;
+        changed?;
         check_integrity(&self.storage.connection)?;
-        Ok(ClearReport { deleted_rows })
+        Ok(ClearReport {
+            deleted_rows,
+            collector_resumed: true,
+        })
     }
 
     pub fn clear_all_coordinated(&self, timeout: Duration) -> Result<ClearReport> {
@@ -260,8 +286,7 @@ impl Maintenance<'_> {
         if !paused_path.exists() {
             remove_file_if_present(&request_path)?;
             let _absent_collector = timelens_ipc::SingleInstanceGuard::acquire_collector()
-                .map_err(|_| StorageError::Integrity(
-                    "collector did not acknowledge pause; original data and offline buffer were preserved".into()))?;
+                .map_err(|_| StorageError::Refused(Refusal::CollectorDidNotPause))?;
             remove_file_if_present(&self.storage.control_directory.join(COLLECTOR_SPOOL_FILE))?;
             remove_file_if_present(
                 &self
@@ -288,19 +313,18 @@ impl Maintenance<'_> {
         while paused_path.exists() && resumed_at.elapsed() < timeout {
             thread::sleep(Duration::from_millis(50));
         }
-        if paused_path.exists() {
-            return Err(StorageError::Integrity(
-                "collector did not resume after clear all".to_owned(),
-            ));
-        }
-        clear_result
+        // Whether the collector went on is a detail of a clearing that worked, and
+        // never hides why one failed.
+        clear_result.map(|report| ClearReport {
+            collector_resumed: !paused_path.exists(),
+            ..report
+        })
     }
 
+    /// Fold the whole WAL back into the database file; an error when a reader
+    /// kept it from finishing.
     pub fn checkpoint(&self) -> Result<()> {
-        self.storage
-            .connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+        checkpoint(&self.storage.connection)
     }
 
     /// Gives back memory that only speeds up reading: cached views and
@@ -343,6 +367,42 @@ impl Maintenance<'_> {
 }
 
 impl Storage {
+    /// Encrypt the database with `new_key`, which must already be stored as the
+    /// pending key, and make that the dataset's key.
+    fn change_key(&self, old_key: &[u8], new_key: &[u8]) -> Result<()> {
+        {
+            // The key file must not change before the database has on disk too.
+            let _durable = SnapshotWrite::new(&self.connection)?;
+            if let Err(error) = rekey(&self.connection, new_key) {
+                // Even when the change fails, SQLCipher goes on writing with the key
+                // it was given and would leave pages under both. This sets it back.
+                if let Err(restore) = rekey(&self.connection, old_key) {
+                    eprintln!("returning to the previous data key failed: {restore}");
+                }
+                eprintln!("changing the data key failed: {error}");
+                let _ = settle_pending_key(&self.key_path, &self.database_path);
+                return Err(StorageError::Refused(Refusal::KeyChangeFailed));
+            }
+        }
+        if let Err(error) = checkpoint(&self.connection) {
+            eprintln!("the log of the key change is not folded in yet: {error}");
+        }
+        // SQLCipher does not report a commit that failed, as on a full disk: the file
+        // would still have the old key while this connection writes with the new one.
+        // So ask the file, and write nothing more unless it answers.
+        let changed = key_in_use(&self.key_path, &self.database_path);
+        if !matches!(changed, Ok((KeyInUse::Pending, _))) {
+            self.connection.quarantine();
+            return Err(StorageError::Refused(Refusal::KeyChangeFailed));
+        }
+        // The key is changed. Only its file is left, and until that is done too every
+        // start finds the right one, so this is no reason to call the clearing failed.
+        if let Err(error) = settle_pending_key(&self.key_path, &self.database_path) {
+            eprintln!("the new data key takes its place at the next start: {error}");
+        }
+        Ok(())
+    }
+
     /// Whether the database stays over `max_bytes` once repacked. Deleted rows also
     /// leave pages partly empty, so live pages are only an upper bound until the
     /// database is repacked; it is repacked before that bound alone can delete history.
@@ -383,7 +443,10 @@ impl Storage {
     /// deletion is already committed, so a repack that fails, as on a nearly
     /// full disk, is reported here rather than as a failed deletion.
     pub(crate) fn scrub_after_user_deletion(&self) {
-        if let Err(error) = self.compact() {
+        if let Err(error) = self
+            .compact()
+            .and_then(|()| self.maintenance().checkpoint())
+        {
             eprintln!("repacking after a deletion failed: {error}");
         }
     }
@@ -430,8 +493,8 @@ impl Storage {
 
     fn cleanup_before(&self, cutoff_utc_ms: i64, reason: &str) -> Result<CleanupOutcome> {
         if !matches!(reason, "retention_time" | "retention_space") {
-            return Err(StorageError::Integrity(
-                "cleanup reason is outside the fixed allowlist".to_owned(),
+            return Err(StorageError::InvalidRequest(
+                "cleanup reason is outside the fixed allowlist",
             ));
         }
         let transaction =
@@ -691,9 +754,12 @@ pub(crate) fn remove_quarantined_collector_state(directory: &Path) -> Result<()>
 mod tests {
     use super::*;
     use crate::{
-        faults::{fail_at, failed},
-        fixtures::{event_batch, window_event},
-        keys::KEY_FILE,
+        SnapshotPolicy,
+        database::open_encrypted,
+        faults::{fail_after, fail_at, failed},
+        fixtures::{self, event_batch, window_event},
+        keys::{KEY_FILE, PENDING_KEY_FILE},
+        portable::table_names,
     };
     use std::fs;
     use timelens_ipc::{
@@ -1120,6 +1186,7 @@ mod tests {
             .unwrap();
         collector.join().unwrap();
         assert!(report.deleted_rows > 0);
+        assert!(report.collector_resumed);
         assert!(!request_path.exists());
         assert!(!paused_path.exists());
         assert_ne!(fs::read(key_path).unwrap(), old_protected_key);
@@ -1152,24 +1219,175 @@ mod tests {
         assert!(!directory.path().join(COLLECTOR_RESET_REQUEST_FILE).exists());
     }
 
+    fn count(storage: &Storage, table: &str) -> i64 {
+        storage
+            .connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// The dataset as a crash at this moment would leave it: the files as they are
+    /// now, with nothing closed or folded in.
+    fn crashed_copy(source: &Path) -> tempfile::TempDir {
+        let copy = tempfile::tempdir().unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file()
+                && !entry.path().ends_with("timelens.sqlite3-shm")
+            {
+                fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+            }
+        }
+        copy
+    }
+
     #[test]
-    fn clearing_that_cannot_store_its_new_key_keeps_the_dataset_readable() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Storage::open(directory.path()).unwrap();
+    fn clearing_decides_about_every_table() {
+        let (_directory, storage) = fixtures::storage();
+        let mut decided = [CLEARED_TABLES, KEPT_TABLES].concat();
+        decided.sort_unstable();
+        assert_eq!(table_names(&storage.connection).unwrap(), decided);
+    }
+
+    #[test]
+    fn clearing_that_cannot_store_its_new_key_deletes_nothing() {
+        let (directory, storage) = fixtures::storage();
         let key_path = directory.path().join(KEY_FILE);
         let old_protected_key = fs::read(&key_path).unwrap();
-        fail_at("replace_file");
-        assert!(matches!(
-            storage.maintenance().clear_all(),
-            Err(StorageError::DataProtection(_))
-        ));
-        assert!(failed());
-        assert_eq!(fs::read(&key_path).unwrap(), old_protected_key);
+        for point in ["side_file_written", "replace_file"] {
+            fail_at(point);
+            assert!(matches!(
+                storage.maintenance().clear_all(),
+                Err(StorageError::Io(_))
+            ));
+            assert!(failed());
+            assert_eq!(fs::read(&key_path).unwrap(), old_protected_key);
+            assert_eq!(count(&storage, "window_instances"), 1);
+        }
         drop(storage);
 
         let reopened = Storage::open(directory.path()).unwrap();
         reopened.maintenance().verify_integrity().unwrap();
+        assert_eq!(count(&reopened, "window_instances"), 1);
         reopened.maintenance().clear_all().unwrap();
         assert_ne!(fs::read(&key_path).unwrap(), old_protected_key);
+    }
+
+    #[test]
+    fn a_crash_after_the_data_is_gone_leaves_a_dataset_that_opens() {
+        let (directory, storage) = fixtures::storage();
+        fail_at("data_cleared");
+        assert!(storage.maintenance().clear_all().is_err());
+        assert!(failed());
+        let crashed = crashed_copy(directory.path());
+        assert!(crashed.path().join(PENDING_KEY_FILE).exists());
+        let reopened = Storage::open(crashed.path()).unwrap();
+        assert_eq!(count(&reopened, "window_instances"), 0);
+        reopened.maintenance().verify_integrity().unwrap();
+        assert!(!crashed.path().join(PENDING_KEY_FILE).exists());
+        // The one that went on is no worse off, and clearing again finishes.
+        storage.maintenance().clear_all().unwrap();
+        assert!(!directory.path().join(PENDING_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn a_crash_between_the_database_and_the_key_file_leaves_a_dataset_that_opens() {
+        let (directory, storage) = fixtures::storage();
+        let key_path = directory.path().join(KEY_FILE);
+        let old_protected_key = fs::read(&key_path).unwrap();
+        // The first replacement stores the pending key, the second makes it the key.
+        fail_after("replace_file", 1);
+        storage.maintenance().clear_all().unwrap();
+        assert!(failed());
+        assert_eq!(fs::read(&key_path).unwrap(), old_protected_key);
+        // The data is under the new key, which only the pending file still has.
+        let crashed = crashed_copy(directory.path());
+        let pending = fs::read(crashed.path().join(PENDING_KEY_FILE)).unwrap();
+        let reopened = Storage::open(crashed.path()).unwrap();
+        reopened.maintenance().verify_integrity().unwrap();
+        assert_eq!(fs::read(crashed.path().join(KEY_FILE)).unwrap(), pending);
+        // Starting asks about an upgrade before it opens anything.
+        let crashed = crashed_copy(directory.path());
+        assert!(Storage::pending_upgrade(crashed.path()).unwrap().is_none());
+        assert_eq!(fs::read(crashed.path().join(KEY_FILE)).unwrap(), pending);
+
+        // The process that went on keeps working, and moves or clears as usual.
+        storage.record_component_health("core", 3, None).unwrap();
+        storage.maintenance().clear_all().unwrap();
+        assert!(!directory.path().join(PENDING_KEY_FILE).exists());
+        drop(storage);
+        Storage::open(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn a_key_change_the_database_refuses_leaves_every_page_under_the_old_key() {
+        let (directory, storage) = fixtures::storage();
+        storage
+            .connection
+            .execute_batch("PRAGMA busy_timeout=0")
+            .unwrap();
+        let old_key = load_key(&storage.key_path).unwrap();
+        let new_key = random_key().unwrap();
+        store_pending_key(&storage.key_path, &new_key).unwrap();
+        let writer = open_encrypted(&storage.database_path, &old_key, false).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        assert!(matches!(
+            storage.change_key(&old_key, &new_key),
+            Err(StorageError::Refused(Refusal::KeyChangeFailed))
+        ));
+        drop(writer);
+        assert!(!directory.path().join(PENDING_KEY_FILE).exists());
+        // What is written next must still be under the key that is on disk.
+        for id in 0..500 {
+            storage
+                .connection
+                .execute(
+                    "INSERT INTO applications VALUES(?1, 1, 0, 0)",
+                    [format!("path:c:\\apps\\{id}.exe")],
+                )
+                .unwrap();
+        }
+        drop(storage);
+        let reopened = Storage::open(directory.path()).unwrap();
+        reopened.maintenance().verify_integrity().unwrap();
+        assert!(count(&reopened, "applications") >= 500);
+    }
+
+    #[test]
+    fn a_policy_out_of_range_is_refused_and_not_called_damage() {
+        let (_directory, storage) = fixtures::storage();
+        assert!(matches!(
+            storage.maintenance().set_retention_policy(RetentionPolicy {
+                days: Some(0),
+                ..RetentionPolicy::default()
+            }),
+            Err(StorageError::Refused(Refusal::RetentionOutOfRange))
+        ));
+        assert!(matches!(
+            storage.snapshots().set_policy(
+                SnapshotPolicy {
+                    interval_minutes: 7,
+                    ..SnapshotPolicy::default()
+                },
+                0
+            ),
+            Err(StorageError::Refused(Refusal::SnapshotPolicyOutOfRange))
+        ));
+    }
+
+    #[test]
+    fn a_collector_that_does_not_come_back_is_told_beside_the_clearing() {
+        let (directory, storage) = fixtures::storage();
+        // It paused, and never takes the note away again.
+        fs::write(directory.path().join(COLLECTOR_RESET_PAUSED_FILE), b"").unwrap();
+        let report = storage
+            .maintenance()
+            .clear_all_coordinated(Duration::from_millis(10))
+            .unwrap();
+        assert!(report.deleted_rows > 0);
+        assert!(!report.collector_resumed);
+        assert_eq!(count(&storage, "window_instances"), 0);
     }
 }
