@@ -18,7 +18,10 @@ pub fn control_directory() -> Result<PathBuf> {
     )
 }
 pub fn resolve(control: &Path) -> Result<PathBuf> {
-    let target = noted_location(control)?;
+    // A new user has neither a location on record nor the directory yet.
+    let Some(target) = noted_location(control)? else {
+        return Ok(control.to_path_buf());
+    };
     if !target.is_dir() {
         bail!(tr!(
             "已设置的数据位置不可用：{}。请连接原磁盘或进入恢复界面。",
@@ -30,18 +33,17 @@ pub fn resolve(control: &Path) -> Result<PathBuf> {
 /// Like `resolve`, for deleting the data: a location that is gone while its disk is
 /// there has been deleted before, by an attempt that failed later on.
 pub fn resolve_for_deletion(control: &Path) -> Result<PathBuf> {
-    let target = noted_location(control)?;
-    if target.try_exists()? {
-        return resolve(control);
+    match noted_location(control)? {
+        Some(target) if !target.try_exists()? => Ok(target),
+        _ => resolve(control),
     }
-    Ok(target)
 }
 /// The location on record, on a disk that is connected but maybe not there itself.
-fn noted_location(control: &Path) -> Result<PathBuf> {
+fn noted_location(control: &Path) -> Result<Option<PathBuf>> {
     let path = control.join(LOCATION);
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(control.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let mut text = String::new();
@@ -54,9 +56,8 @@ fn noted_location(control: &Path) -> Result<PathBuf> {
     let target = text
         .strip_prefix("Timelens data location v1\n")
         .context(tr!("数据位置设置格式无效"))?;
-    Ok(timelens_storage::Storage::validate_data_destination(
-        Path::new(target),
-    )?)
+    let target = timelens_storage::Storage::validate_data_destination(Path::new(target))?;
+    Ok(Some(target))
 }
 pub fn publish(control: &Path, destination: &Path) -> timelens_storage::Result<()> {
     fs::create_dir_all(control)?;
@@ -173,6 +174,16 @@ mod tests {
         fs::create_dir(&other).unwrap();
         assert!(!adopt_initial(&control, &other).unwrap());
         assert_eq!(resolve(&control).unwrap(), prepared);
+    }
+
+    #[test]
+    fn a_new_user_without_a_prepared_directory_starts_in_the_control_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        assert_eq!(resolve(&control).unwrap(), control);
+        assert_eq!(resolve_for_deletion(&control).unwrap(), control);
+        assert!(delete_user_data(&control, &control).unwrap().is_empty());
+        assert!(!control.exists());
     }
 
     #[test]
