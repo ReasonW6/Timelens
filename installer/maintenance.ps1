@@ -164,8 +164,8 @@ if ($DataDirectory) {
     $dataArgument = ' --data-dir "' + $data + '"'
 }
 
-# How `Timelens.exe --uninstall-data` ends when the data is deleted but a copy may
-# still be somewhere it could not look into. That is no failure: trying again would
+# How `Timelens.exe --uninstall-data` ends when it is done but the data or a copy may
+# still be somewhere only the user can tell. That is no failure: trying again would
 # find the same. Handed on to the uninstaller, which tells the user.
 $copyMayRemain = 20
 

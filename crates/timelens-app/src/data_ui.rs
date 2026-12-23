@@ -365,40 +365,38 @@ fn note_left_directories(control: &Path, left: &str) -> std::io::Result<()> {
 /// after trying everywhere.
 ///
 /// Returns where a copy may still be all the same: directories on a disk that is not
-/// connected, and folders that may be a copy or the user's own.
+/// connected, folders that may be a copy or the user's own, and what is still beside
+/// the data directory.
 pub fn remove_unfinished_work(control: &Path, data: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut unsettled = Vec::new();
+    let mut unsettled = data
+        .parent()
+        .map(Storage::try_remove_unfinished_work)
+        .unwrap_or_default();
     let mut failed = None;
     // Whether nothing is left in there.
-    let mut look_into =
-        |directory: &Path, only_try: bool| match Storage::remove_unfinished_work(directory) {
-            Ok(left) => {
-                let clean = left.is_empty();
-                for path in left {
-                    if !unsettled.contains(&path) {
-                        unsettled.push(path);
-                    }
+    let mut look_into = |directory: &Path| match Storage::remove_unfinished_work(directory) {
+        Ok(left) => {
+            let clean = left.is_empty();
+            for path in left {
+                if !unsettled.contains(&path) {
+                    unsettled.push(path);
                 }
-                clean
             }
-            Err(error) => {
-                if !only_try {
-                    failed.get_or_insert(error);
-                }
-                false
-            }
-        };
-    if let Some(parent) = data.parent() {
-        look_into(parent, true);
-    }
-    look_into(control, false);
-    look_into(data, false);
+            clean
+        }
+        Err(error) => {
+            failed.get_or_insert(error);
+            false
+        }
+    };
+    look_into(control);
+    look_into(data);
     let mut left = String::new();
     let noted = noted_work_directories(control);
     let mut damaged = None;
     for line in noted.as_deref().unwrap_or_default().lines() {
         let directory = Path::new(line);
-        if line.is_empty() || (directory.is_absolute() && look_into(directory, false)) {
+        if line.is_empty() || (directory.is_absolute() && look_into(directory)) {
             continue;
         }
         if !directory.is_absolute() {
@@ -903,6 +901,32 @@ mod tests {
             [""; 0].map(PathBuf::from)
         );
         assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
+    }
+
+    #[test]
+    fn a_copy_beside_the_data_that_cannot_be_removed_is_told_of_and_is_no_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let copy = root.path().join("timelens-restore-a1B2c3");
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join("data-key.dpapi"), b"key").unwrap();
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(copy.join("data-key.dpapi"))
+            .unwrap();
+        assert_eq!(
+            remove_unfinished_work(&control, &control).unwrap(),
+            [copy.as_path()]
+        );
+        drop(busy);
+        assert!(
+            remove_unfinished_work(&control, &control)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!copy.exists());
     }
 
     #[test]

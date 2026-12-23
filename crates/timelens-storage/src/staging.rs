@@ -75,16 +75,21 @@ fn remove_left_stage(stage: &Path, name: &str) -> io::Result<bool> {
     let marker = match open_marker(stage, OpenOptions::new().read(true)) {
         Ok(marker) => marker,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let Some(random) = stage_random(name, RESTORE_STAGE_PREFIX) else {
-                return Ok(true);
-            };
-            if looks_random(random) {
-                if holds_only_a_restore(stage)? {
-                    fs::remove_dir_all(stage)?;
-                    eprintln!("removed what an earlier version left: {}", stage.display());
+            // One that cannot be read may be a copy too.
+            let may_be_a_copy = match stage_random(name, RESTORE_STAGE_PREFIX) {
+                Some(random) if looks_random(random) => {
+                    if holds_only_a_restore(stage)? {
+                        fs::remove_dir_all(stage)?;
+                        eprintln!("removed what an earlier version left: {}", stage.display());
+                    }
+                    false
                 }
-            } else if holds_only_a_restore(stage).unwrap_or(false) {
                 // Somebody may have named it, so only they can tell.
+                Some(_) => holds_only_a_restore(stage).unwrap_or(true),
+                // Nor did a move or a recovery of an earlier version leave a marker.
+                None => holds_a_dataset(stage).unwrap_or(true),
+            };
+            if may_be_a_copy {
                 eprintln!(
                     "this may be a copy of the data that an earlier version left, and is not removed: {}",
                     stage.display()
@@ -179,6 +184,17 @@ fn holds_only_a_restore(stage: &Path) -> io::Result<bool> {
     Ok(any)
 }
 
+/// Whether a folder has any part of a dataset in it, however far its copy got.
+fn holds_a_dataset(stage: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(stage)? {
+        let name = entry?.file_name();
+        if name == DATABASE_FILE || name == KEY_FILE || name == "snapshots" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the disk or share the full path `path` is on is there just now.
 fn disk_is_connected(path: &Path) -> bool {
     path.ancestors().last().is_some_and(Path::exists)
@@ -195,50 +211,78 @@ impl Storage {
     /// into: folders that may be one of these or their own, or `directory` itself while
     /// its disk is not connected.
     pub fn remove_unfinished_work(directory: &Path) -> io::Result<Vec<PathBuf>> {
-        let named = |path: &Path, error: io::Error| {
-            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-        };
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if !disk_is_connected(directory) => {
-                eprintln!("{} is not connected: {error}", directory.display());
-                return Ok(vec![directory.to_owned()]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(named(directory, error)),
-        };
-        let mut left = Vec::new();
-        let mut result = Ok(());
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                // Windows could answer every further read the same way.
-                Err(error) => return Err(result.err().unwrap_or(named(directory, error))),
-            };
-            let name = entry.file_name();
-            // Links are neither, so nothing outside the folder is ever followed.
-            let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else {
-                continue;
-            };
-            let removed = if kind.is_dir()
-                && STAGE_PREFIXES
-                    .iter()
-                    .any(|prefix| stage_random(name, prefix).is_some())
-            {
-                remove_left_stage(&entry.path(), name).map(|settled| {
-                    if !settled {
-                        left.push(entry.path());
-                    }
-                })
-            } else if kind.is_file() && is_unfinished_key_file(name) {
-                fs::remove_file(entry.path())
-            } else {
-                continue;
-            };
-            result = result.and(removed.map_err(|error| named(&entry.path(), error)));
+        let (left, failed) = clean_directory(directory);
+        match failed.into_iter().next() {
+            Some((path, error)) => Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            )),
+            None => Ok(left),
         }
-        result.map(|()| left)
     }
+
+    /// Like `remove_unfinished_work`, in a directory that others use too: what cannot
+    /// be removed there is no failure, but among what it returns.
+    pub fn try_remove_unfinished_work(directory: &Path) -> Vec<PathBuf> {
+        let (mut left, failed) = clean_directory(directory);
+        left.extend(failed.into_iter().map(|(path, _)| path));
+        left
+    }
+}
+
+/// What `Storage::remove_unfinished_work` does: where a copy may still be, and what
+/// could not be removed or looked into.
+fn clean_directory(directory: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, io::Error)>) {
+    let mut left = Vec::new();
+    let mut failed = Vec::new();
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if !disk_is_connected(directory) => {
+            eprintln!("{} is not connected: {error}", directory.display());
+            left.push(directory.to_owned());
+            return (left, failed);
+        }
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                failed.push((directory.to_owned(), error));
+            }
+            return (left, failed);
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // Windows could answer every further read the same way.
+            Err(error) => {
+                failed.push((directory.to_owned(), error));
+                break;
+            }
+        };
+        let name = entry.file_name();
+        // Links are neither, so nothing outside the folder is ever followed.
+        let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else {
+            continue;
+        };
+        let removed = if kind.is_dir()
+            && STAGE_PREFIXES
+                .iter()
+                .any(|prefix| stage_random(name, prefix).is_some())
+        {
+            remove_left_stage(&entry.path(), name).map(|settled| {
+                if !settled {
+                    left.push(entry.path());
+                }
+            })
+        } else if kind.is_file() && is_unfinished_key_file(name) {
+            fs::remove_file(entry.path())
+        } else {
+            continue;
+        };
+        if let Err(error) = removed {
+            failed.push((entry.path(), error));
+        }
+    }
+    (left, failed)
 }
 
 /// How much is copied at a time. The tests copy small datasets, so theirs is small
@@ -632,11 +676,18 @@ pub(crate) mod tests {
         ] {
             fs::write(directory.path().join(name), b"kept").unwrap();
         }
-        assert!(
-            Storage::remove_unfinished_work(directory.path())
-                .unwrap()
-                .is_empty()
+        // Three could be from an earlier version, which left no marker in them.
+        fs::create_dir(directory.path().join("timelens-move-d4E5f6")).unwrap();
+        assert_eq!(
+            sorted(Storage::remove_unfinished_work(directory.path()).unwrap()),
+            [
+                "timelens-move-202612",
+                "timelens-move-a1B2c3",
+                "timelens-recovered-backup"
+            ]
+            .map(|name| directory.path().join(name))
         );
+        fs::remove_dir(directory.path().join("timelens-move-d4E5f6")).unwrap();
         assert_eq!(
             names(directory.path()),
             [
@@ -703,6 +754,29 @@ pub(crate) mod tests {
         for (name, _) in kept {
             assert!(directory.path().join(name).join(DATABASE_FILE).exists());
         }
+    }
+
+    #[test]
+    fn a_folder_without_a_marker_that_cannot_be_read_may_be_a_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let folders = ["timelens-recovered-a1B2c3", "timelens-restore-backup"]
+            .map(|name| directory.path().join(name));
+        for folder in &folders {
+            fs::create_dir_all(folder.join("snapshots")).unwrap();
+        }
+        // FILE_FLAG_BACKUP_SEMANTICS, which opens a folder.
+        let _held = [&folders[0], &folders[1].join("snapshots")].map(|folder| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(0x0200_0000)
+                .open(folder)
+                .unwrap()
+        });
+        assert_eq!(
+            sorted(Storage::try_remove_unfinished_work(directory.path())),
+            folders
+        );
     }
 
     #[test]

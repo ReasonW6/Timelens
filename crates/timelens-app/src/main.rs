@@ -120,14 +120,14 @@ fn require_ordinary_privilege() -> Result<()> {
     Ok(())
 }
 
-/// How `--uninstall-data` ends when everything it could find is deleted but a copy of
-/// the data may be somewhere else. The uninstaller goes on and tells the user;
+/// How `--uninstall-data` ends when everything it could find is deleted but the data or
+/// a copy of it may be somewhere else. The uninstaller goes on and tells the user;
 /// `maintenance.ps1` and `Timelens.iss` know the number.
 const COPY_MAY_REMAIN: i32 = 20;
 
 /// Deletes everything Timelens keeps for this user, when the uninstaller asks.
-/// Returns where a copy of the data may still be.
-fn delete_user_data(options: &Options) -> Result<Vec<PathBuf>> {
+/// Returns what to tell the user of data that may still be somewhere.
+fn delete_user_data(options: &Options) -> Result<Vec<String>> {
     let _instance = SingleInstanceGuard::acquire_core()?;
     let _collector =
         SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
@@ -176,11 +176,8 @@ fn run() -> Result<()> {
         let left = delete_user_data(&options).inspect_err(|_| log())?;
         if !left.is_empty() {
             log();
-            for path in left {
-                diagnostics::record(&format!(
-                    "the data is deleted, but a copy of it may still be here: {}",
-                    path.display()
-                ));
+            for line in left {
+                diagnostics::record(&line);
             }
             std::process::exit(COPY_MAY_REMAIN);
         }
@@ -486,5 +483,29 @@ fn apply_qa_viewport(window: &AppWindow) {
         window
             .window()
             .set_size(slint::LogicalSize::new(width as f32, height as f32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COPY_MAY_REMAIN;
+
+    /// Any other number stops the uninstaller, as a failure does.
+    #[test]
+    fn the_uninstaller_knows_the_number_for_data_that_may_remain() {
+        let installer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer");
+        for (script, line) in [
+            (
+                "maintenance.ps1",
+                format!("$copyMayRemain = {COPY_MAY_REMAIN}"),
+            ),
+            (
+                "Timelens.iss",
+                format!("CopyMayRemainCode = {COPY_MAY_REMAIN};"),
+            ),
+        ] {
+            let text = std::fs::read_to_string(installer.join(script)).unwrap();
+            assert!(text.lines().any(|found| found.trim() == line), "{line}");
+        }
     }
 }

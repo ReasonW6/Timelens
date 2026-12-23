@@ -31,7 +31,7 @@ pub fn resolve(control: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 /// Like `resolve`, for deleting the data: a location that is gone while its disk is
-/// there has been deleted before, by an attempt that failed later on.
+/// there may have been deleted before, by an attempt that failed later on.
 pub fn resolve_for_deletion(control: &Path) -> Result<PathBuf> {
     match noted_location(control)? {
         Some(target) if !target.try_exists()? => Ok(target),
@@ -114,8 +114,9 @@ pub fn adopt_initial(control: &Path, destination: &Path) -> Result<bool> {
 /// the collector's own, which `Storage::delete_owned_dataset` knows. Add a new
 /// setting or note here too, or deleting the data at uninstall leaves it behind. Only
 /// `data_ui::WORK_DIRECTORIES_FILE` is not among them, and goes on its own terms.
+/// `LOCATION` is last: deleting that fails before it is tried again with it, and so
+/// looks beside the data once more.
 const CONTROL_FILES: &[&str] = &[
-    LOCATION,
     NEXT_LOCATION,
     crate::appearance::FILE,
     crate::data_ui::NEXT_WORK_DIRECTORIES_FILE,
@@ -126,11 +127,16 @@ const CONTROL_FILES: &[&str] = &[
     crate::ui_scale::FILE,
     diagnostics::CORE_LOG_FILE,
     diagnostics::COLLECTOR_LOG_FILE,
+    LOCATION,
 ];
 
 /// Deletes the dataset in `data` and everything Timelens keeps in `control`. Nothing
-/// may be using either. Returns where a copy of the data may still be.
-pub fn delete_user_data(control: &Path, data: &Path) -> Result<Vec<PathBuf>> {
+/// may be using either. Returns what to tell the user of data that may still be
+/// somewhere, one line for each place.
+pub fn delete_user_data(control: &Path, data: &Path) -> Result<Vec<String>> {
+    // Deleted by an attempt that failed later on, or moved, renamed or on another disk
+    // with that letter: only the user knows.
+    let gone = data != control && !data.try_exists()?;
     // One left behind would be a whole dataset with its key.
     let left = crate::data_ui::remove_unfinished_work(control, data)
         .context("unfinished work could not be cleaned up")?;
@@ -139,7 +145,16 @@ pub fn delete_user_data(control: &Path, data: &Path) -> Result<Vec<PathBuf>> {
         timelens_storage::Storage::delete_owned_dataset(control)?;
     }
     delete_all(control)?;
-    Ok(left)
+    let moved = gone.then(|| {
+        format!(
+            "the data was no longer at its recorded location: {}",
+            data.display()
+        )
+    });
+    let copies = left
+        .iter()
+        .map(|path| format!("a copy of the data may still be here: {}", path.display()));
+    Ok(moved.into_iter().chain(copies).collect())
 }
 
 /// Deletes those files, and the control directory once nothing else is in it.
@@ -240,7 +255,7 @@ mod tests {
         fs::write(control.join(LOCATION), b"x").unwrap();
         assert_eq!(
             delete_user_data(&control, &control).unwrap(),
-            [PathBuf::from(&missing)]
+            [format!("a copy of the data may still be here: {missing}")]
         );
         let left = fs::read_dir(&control)
             .unwrap()
@@ -284,7 +299,66 @@ mod tests {
 
         // Starting still asks for the data instead of beginning with none.
         assert!(resolve(&control).is_err());
-        assert!(delete().unwrap().is_empty());
+        // Whether it was deleted or moved is for the user to say.
+        assert_eq!(
+            delete().unwrap(),
+            [format!(
+                "the data was no longer at its recorded location: {}",
+                data.display()
+            )]
+        );
+        assert!(!control.exists());
+    }
+
+    #[test]
+    fn data_that_was_renamed_is_told_of_and_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let data = root.path().join("data");
+        let renamed = root.path().join("renamed");
+        fs::create_dir(&data).unwrap();
+        publish(&control, &data).unwrap();
+        fs::write(data.join("data-key.dpapi"), b"key").unwrap();
+        fs::rename(&data, &renamed).unwrap();
+        let told = delete_user_data(&control, &resolve_for_deletion(&control).unwrap()).unwrap();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].ends_with(&data.display().to_string()), "{told:?}");
+        assert!(renamed.join("data-key.dpapi").exists());
+        assert!(!control.exists());
+    }
+
+    #[test]
+    fn deleting_again_still_knows_what_may_be_beside_the_data() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control").join("Timelens");
+        let data = root.path().join("records").join("data");
+        let copy = root.path().join("records").join("timelens-restore-backup");
+        for directory in [&data, &copy] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("data-key.dpapi"), b"key").unwrap();
+        }
+        publish(&control, &data).unwrap();
+        let scale = control.join(crate::ui_scale::FILE);
+        fs::write(&scale, b"x").unwrap();
+        let delete = || delete_user_data(&control, &resolve_for_deletion(&control)?);
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&scale)
+            .unwrap();
+        assert!(delete().is_err());
+        assert!(!data.exists());
+        drop(busy);
+        let told = delete().unwrap();
+        assert!(
+            told.contains(&format!(
+                "a copy of the data may still be here: {}",
+                copy.display()
+            )),
+            "{told:?}"
+        );
+        assert!(copy.join("data-key.dpapi").exists());
         assert!(!control.exists());
     }
 
