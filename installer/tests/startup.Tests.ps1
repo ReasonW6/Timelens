@@ -285,6 +285,9 @@ public static class Program {
     public static int Main(string[] arguments) {
         string line = string.Join("|", arguments);
         System.IO.File.AppendAllText(@"$calls", line + "\n");
+        string result = @"$TestDrive\uninstall-result.txt";
+        if (line == "--uninstall-data" && System.IO.File.Exists(result))
+            return int.Parse(System.IO.File.ReadAllText(result));
         return line.Contains("Denied") ? 1 : 0;
     }
 }
@@ -314,6 +317,20 @@ public static class Program {
             Invoke-InstalledScript 'maintenance.ps1' @('-Mode', 'PrepareUpgrade') | Should Be 0
             Invoke-InstalledScript 'register-tasks.ps1' @() | Should Be 0
             @(Get-ScheduledTask -TaskPath $task | ForEach-Object { $_.Triggers[0].Enabled }) -join ' ' | Should Be 'False False'
+
+            # Data that could not be deleted keeps the installation, to try again.
+            Set-Content -LiteralPath "$TestDrive\uninstall-result.txt" 1
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 1
+            Get-Content -LiteralPath $reason -Raw | Should Match 'returned 1'
+            Get-TaskNames | Should Be 'Collector Core'
+            # A copy that may be somewhere else does not: only the uninstaller hears of it.
+            Set-Content -LiteralPath "$TestDrive\uninstall-result.txt" 20
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 20
+            Test-Path -LiteralPath $reason | Should Be $false
+            Get-TaskNames | Should Be ''
+            Remove-Item -LiteralPath "$TestDrive\uninstall-result.txt"
+            Invoke-InstalledScript 'register-tasks.ps1' @() | Should Be 0
+            Get-TaskNames | Should Be 'Collector Core'
 
             Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 0
             Get-TaskNames | Should Be ''

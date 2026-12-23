@@ -296,6 +296,8 @@ fn stage_parent(storage: &Storage) -> PathBuf {
 /// `remove_unfinished_work` does once every directory is clean, and until then it is
 /// the one trace of where a copy may still be.
 pub const WORK_DIRECTORIES_FILE: &str = "restore-stage-parents.txt";
+/// Where a shorter list is written before it replaces the other.
+pub const NEXT_WORK_DIRECTORIES_FILE: &str = "restore-stage-parents.next";
 
 /// Notes that a dataset is about to be put together in `directory`.
 pub fn remember_work_directory(control: &Path, directory: &Path) {
@@ -303,9 +305,8 @@ pub fn remember_work_directory(control: &Path, directory: &Path) {
         return;
     }
     let line = directory.display().to_string();
-    let known =
-        noted_work_directories(control).is_ok_and(|noted| noted.lines().any(|known| known == line));
-    if known {
+    let noted = noted_work_directories(control).unwrap_or_default();
+    if noted.lines().any(|known| known == line) {
         return;
     }
     // Added at the end, so a list that cannot be read keeps what it has.
@@ -322,11 +323,37 @@ pub fn remember_work_directory(control: &Path, directory: &Path) {
     }
 }
 
+/// An error of a list names it, as the user may have to look into it.
+fn in_list(list: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", list.display()))
+}
+
 fn noted_work_directories(control: &Path) -> std::io::Result<String> {
-    match fs::read_to_string(control.join(WORK_DIRECTORIES_FILE)) {
+    let list = control.join(WORK_DIRECTORIES_FILE);
+    match fs::read_to_string(&list) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        noted => noted,
+        noted => noted.map_err(|error| in_list(&list, error)),
     }
+}
+
+/// Makes `left` the list, or removes the list with nothing left in it. Cut short, it
+/// is the old list that stays.
+fn note_left_directories(control: &Path, left: &str) -> std::io::Result<()> {
+    let list = control.join(WORK_DIRECTORIES_FILE);
+    if left.is_empty() {
+        return match fs::remove_file(&list) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed.map_err(|error| in_list(&list, error)),
+        };
+    }
+    let next = control.join(NEXT_WORK_DIRECTORIES_FILE);
+    fs::File::create(&next)
+        .and_then(|mut file| {
+            file.write_all(left.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|error| in_list(&next, error))?;
+    fs::rename(&next, &list).map_err(|error| in_list(&list, error))
 }
 
 /// Removes what a restore, a move or a recovery cut short by the process ending
@@ -334,37 +361,70 @@ fn noted_work_directories(control: &Path) -> std::io::Result<String> {
 /// in or beside the data directory, and wherever one was noted. A noted directory
 /// stays noted until it is clean, also while its disk is not connected. Beside the
 /// data directory, where versions without these notes unpacked, there may be
-/// another user's work too, so there it only tries. Returns the first failure,
-/// after trying everywhere; a disk that is not connected is none.
-pub fn remove_unfinished_work(control: &Path, data: &Path) -> std::io::Result<()> {
+/// another user's work too, so there it only tries. Fails with the first failure,
+/// after trying everywhere.
+///
+/// Returns where a copy may still be all the same: directories on a disk that is not
+/// connected, and folders that may be a copy or the user's own.
+pub fn remove_unfinished_work(control: &Path, data: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut unsettled = Vec::new();
+    let mut failed = None;
+    // Whether nothing is left in there.
+    let mut look_into =
+        |directory: &Path, only_try: bool| match Storage::remove_unfinished_work(directory) {
+            Ok(left) => {
+                let clean = left.is_empty();
+                for path in left {
+                    if !unsettled.contains(&path) {
+                        unsettled.push(path);
+                    }
+                }
+                clean
+            }
+            Err(error) => {
+                if !only_try {
+                    failed.get_or_insert(error);
+                }
+                false
+            }
+        };
     if let Some(parent) = data.parent() {
-        let _ = Storage::remove_unfinished_work(parent);
+        look_into(parent, true);
     }
-    let mut result = Ok(());
-    for directory in [control, data] {
-        result = result.and(Storage::remove_unfinished_work(directory).map(|_| ()));
-    }
-    let noted = noted_work_directories(control)?;
+    look_into(control, false);
+    look_into(data, false);
     let mut left = String::new();
-    for line in noted.lines().filter(|line| !line.is_empty()) {
-        let cleaned = Storage::remove_unfinished_work(Path::new(line));
-        if !matches!(cleaned, Ok(true)) {
-            left.push_str(line);
-            left.push('\n');
+    let noted = noted_work_directories(control);
+    let mut damaged = None;
+    for line in noted.as_deref().unwrap_or_default().lines() {
+        let directory = Path::new(line);
+        if line.is_empty() || (directory.is_absolute() && look_into(directory, false)) {
+            continue;
         }
-        result = result.and(cleaned.map(|_| ()));
+        if !directory.is_absolute() {
+            damaged.get_or_insert_with(|| {
+                in_list(
+                    &control.join(WORK_DIRECTORIES_FILE),
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("not the full path of a folder: {line:?}"),
+                    ),
+                )
+            });
+        }
+        left.push_str(line);
+        left.push('\n');
     }
-    let list = control.join(WORK_DIRECTORIES_FILE);
-    result.and(if left.is_empty() {
-        match fs::remove_file(&list) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            removed => removed,
-        }
-    } else if left != noted {
-        fs::write(&list, left)
-    } else {
-        Ok(())
-    })
+    // A list that cannot be read keeps what it has, and nothing passes for clean.
+    let written = match noted {
+        Ok(noted) if noted == left && !left.is_empty() => Ok(()),
+        Ok(_) => note_left_directories(control, &left),
+        Err(error) => Err(error),
+    };
+    match failed.or(damaged).or(written.err()) {
+        Some(error) => Err(error),
+        None => Ok(unsettled),
+    }
 }
 
 pub fn install(
@@ -793,10 +853,126 @@ mod tests {
             .find(|path| !Path::new(&path[..3]).exists())
             .unwrap();
         remember_work_directory(control.path(), Path::new(&missing));
-        remove_unfinished_work(control.path(), control.path()).unwrap();
+        assert_eq!(
+            remove_unfinished_work(control.path(), control.path()).unwrap(),
+            [PathBuf::from(&missing)]
+        );
         assert_eq!(
             noted_work_directories(control.path()).unwrap(),
             format!("{missing}\n")
+        );
+    }
+
+    #[test]
+    fn a_folder_that_may_be_a_copy_is_told_of_and_stays_noted() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let elsewhere = root.path().join("elsewhere");
+        let clean = root.path().join("clean");
+        // What an earlier version left can have a name like one the user chose.
+        let copies = [root.path(), &elsewhere].map(|at| at.join("timelens-restore-backup"));
+        for copy in &copies {
+            fs::create_dir_all(copy).unwrap();
+            fs::write(copy.join("data-key.dpapi"), b"key").unwrap();
+        }
+        fs::create_dir(&clean).unwrap();
+        remember_work_directory(&control, &clean);
+        remember_work_directory(&control, &elsewhere);
+        let mut told = remove_unfinished_work(&control, &control).unwrap();
+        told.sort();
+        let mut expected = copies.to_vec();
+        expected.sort();
+        assert_eq!(told, expected);
+        assert!(
+            copies
+                .iter()
+                .all(|copy| copy.join("data-key.dpapi").exists())
+        );
+        assert_eq!(
+            noted_work_directories(&control).unwrap(),
+            format!("{}\n", elsewhere.display())
+        );
+        assert!(!control.join(NEXT_WORK_DIRECTORIES_FILE).exists());
+
+        // Once the user has dealt with them there is nothing more to tell.
+        for copy in &copies {
+            fs::remove_dir_all(copy).unwrap();
+        }
+        assert_eq!(
+            remove_unfinished_work(&control, &control).unwrap(),
+            [""; 0].map(PathBuf::from)
+        );
+        assert!(!control.join(WORK_DIRECTORIES_FILE).exists());
+    }
+
+    #[test]
+    fn a_line_that_is_no_full_path_is_a_damaged_list_and_the_others_are_still_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let elsewhere = root.path().join("elsewhere");
+        let copy = elsewhere.join("timelens-restore-a1B2c3");
+        fs::create_dir_all(&copy).unwrap();
+        fs::create_dir(&control).unwrap();
+        fs::write(copy.join("data-key.dpapi"), b"key").unwrap();
+        let list = control.join(WORK_DIRECTORIES_FILE);
+        fs::write(&list, format!("lens\\Data\n{}\n", elsewhere.display())).unwrap();
+        let error = remove_unfinished_work(&control, &control).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains(&list.display().to_string()),
+            "{error}"
+        );
+        assert!(!copy.exists());
+        assert_eq!(fs::read_to_string(&list).unwrap(), "lens\\Data\n");
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_replaced_or_removed_is_named_and_stays_whole() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let control = tempfile::tempdir().unwrap();
+        let clean = tempfile::tempdir().unwrap();
+        let list = control.path().join(WORK_DIRECTORIES_FILE);
+        let missing = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| format!("{}:\\Timelens", char::from(letter)))
+            .find(|path| !Path::new(&path[..3]).exists())
+            .unwrap();
+        for others in [String::new(), format!("{missing}\n")] {
+            let text = format!("{}\n{others}", clean.path().display());
+            fs::write(&list, &text).unwrap();
+            // Another program reads it and lets nobody replace or remove it.
+            let busy = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&list)
+                .unwrap();
+            let error = remove_unfinished_work(control.path(), control.path()).unwrap_err();
+            assert!(
+                error.to_string().contains(&list.display().to_string()),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&list).unwrap(), text);
+            drop(busy);
+        }
+    }
+
+    #[test]
+    fn a_failure_before_the_list_could_not_be_read_is_the_one_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let control = tempfile::tempdir().unwrap();
+        let stage = control.path().join("timelens-restore-a1B2c3");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("data-key.dpapi"), b"key").unwrap();
+        fs::write(control.path().join(WORK_DIRECTORIES_FILE), b"\xff\n").unwrap();
+        let _busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(stage.join("data-key.dpapi"))
+            .unwrap();
+        let error = remove_unfinished_work(control.path(), control.path()).unwrap_err();
+        assert!(
+            error.to_string().contains(&stage.display().to_string()),
+            "{error}"
         );
     }
 
@@ -807,7 +983,11 @@ mod tests {
         let list = control.path().join(WORK_DIRECTORIES_FILE);
         fs::write(&list, b"\xff\xfe\n").unwrap();
         remember_work_directory(control.path(), elsewhere.path());
-        assert!(remove_unfinished_work(control.path(), control.path()).is_err());
+        let error = remove_unfinished_work(control.path(), control.path()).unwrap_err();
+        assert!(
+            error.to_string().contains(&list.display().to_string()),
+            "{error}"
+        );
         let kept = fs::read(&list).unwrap();
         assert!(kept.starts_with(b"\xff\xfe\n"));
         assert!(kept.len() > 3);

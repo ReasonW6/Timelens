@@ -23,3 +23,4 @@ if (-not $ElevatedDir) { $ElevatedDir = Split-Path -Parent $PSScriptRoot }
 if (-not $InstallDir) { $InstallDir = $ElevatedDir }
 & (Join-Path $PSScriptRoot 'maintenance.ps1') -InstallDir $InstallDir -ElevatedDir $ElevatedDir `
     -Mode Uninstall -DataMode $DataMode -TaskPath $TaskPath -DataDirectory $DataDirectory -ErrorFile $ErrorFile
+exit $LASTEXITCODE

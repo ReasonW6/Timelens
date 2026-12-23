@@ -18,6 +18,26 @@ pub fn control_directory() -> Result<PathBuf> {
     )
 }
 pub fn resolve(control: &Path) -> Result<PathBuf> {
+    let target = noted_location(control)?;
+    if !target.is_dir() {
+        bail!(tr!(
+            "已设置的数据位置不可用：{}。请连接原磁盘或进入恢复界面。",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+/// Like `resolve`, for deleting the data: a location that is gone while its disk is
+/// there has been deleted before, by an attempt that failed later on.
+pub fn resolve_for_deletion(control: &Path) -> Result<PathBuf> {
+    let target = noted_location(control)?;
+    if target.try_exists()? {
+        return resolve(control);
+    }
+    Ok(target)
+}
+/// The location on record, on a disk that is connected but maybe not there itself.
+fn noted_location(control: &Path) -> Result<PathBuf> {
     let path = control.join(LOCATION);
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
@@ -34,14 +54,9 @@ pub fn resolve(control: &Path) -> Result<PathBuf> {
     let target = text
         .strip_prefix("Timelens data location v1\n")
         .context(tr!("数据位置设置格式无效"))?;
-    let target = timelens_storage::Storage::validate_data_destination(Path::new(target))?;
-    if !target.is_dir() {
-        bail!(tr!(
-            "已设置的数据位置不可用：{}。请连接原磁盘或进入恢复界面。",
-            target.display()
-        ));
-    }
-    Ok(target)
+    Ok(timelens_storage::Storage::validate_data_destination(
+        Path::new(target),
+    )?)
 }
 pub fn publish(control: &Path, destination: &Path) -> timelens_storage::Result<()> {
     fs::create_dir_all(control)?;
@@ -102,6 +117,7 @@ const CONTROL_FILES: &[&str] = &[
     LOCATION,
     NEXT_LOCATION,
     crate::appearance::FILE,
+    crate::data_ui::NEXT_WORK_DIRECTORIES_FILE,
     crate::i18n::FILE,
     crate::pause::FILE,
     crate::short_apps::FILE,
@@ -111,10 +127,24 @@ const CONTROL_FILES: &[&str] = &[
     diagnostics::COLLECTOR_LOG_FILE,
 ];
 
+/// Deletes the dataset in `data` and everything Timelens keeps in `control`. Nothing
+/// may be using either. Returns where a copy of the data may still be.
+pub fn delete_user_data(control: &Path, data: &Path) -> Result<Vec<PathBuf>> {
+    // One left behind would be a whole dataset with its key.
+    let left = crate::data_ui::remove_unfinished_work(control, data)
+        .context("unfinished work could not be cleaned up")?;
+    timelens_storage::Storage::delete_owned_dataset(data)?;
+    if data != control {
+        timelens_storage::Storage::delete_owned_dataset(control)?;
+    }
+    delete_all(control)?;
+    Ok(left)
+}
+
 /// Deletes those files, and the control directory once nothing else is in it.
 /// They live only there: a moved dataset may have unrelated files of these names
 /// beside it.
-pub fn delete_all(control: &Path) -> Result<()> {
+fn delete_all(control: &Path) -> Result<()> {
     for name in CONTROL_FILES {
         match fs::remove_file(control.join(name)) {
             Ok(()) => {}
@@ -194,14 +224,13 @@ mod tests {
             .find(|path| !Path::new(&path[..3]).exists())
             .unwrap();
         let back = root.path().join("back");
-        let delete = || {
-            crate::data_ui::remove_unfinished_work(&control, &control).unwrap();
-            delete_all(&control).unwrap();
-        };
         crate::data_ui::remember_work_directory(&control, Path::new(&missing));
         crate::data_ui::remember_work_directory(&control, &back);
         fs::write(control.join(LOCATION), b"x").unwrap();
-        delete();
+        assert_eq!(
+            delete_user_data(&control, &control).unwrap(),
+            [PathBuf::from(&missing)]
+        );
         let left = fs::read_dir(&control)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -210,10 +239,61 @@ mod tests {
         let list = control.join(crate::data_ui::WORK_DIRECTORIES_FILE);
         assert_eq!(fs::read_to_string(&list).unwrap(), format!("{missing}\n"));
 
-        // With every directory there to look into, nothing is left at all.
+        // The disk is back, with the copy on it: that goes, and then the list.
+        let copy = back.join("timelens-restore-a1B2c3");
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join("data-key.dpapi"), b"key").unwrap();
         fs::write(&list, format!("{}\n", back.display())).unwrap();
-        delete();
+        assert!(delete_user_data(&control, &control).unwrap().is_empty());
+        assert!(!copy.exists() && back.exists());
         assert!(!control.exists());
+    }
+
+    #[test]
+    fn deleting_again_goes_on_where_the_data_is_gone_but_not_the_settings() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        publish(&control, &data).unwrap();
+        fs::write(data.join("data-key.dpapi"), b"key").unwrap();
+        let delete = || {
+            let data = resolve_for_deletion(&control)?;
+            delete_user_data(&control, &data)
+        };
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(control.join(LOCATION))
+            .unwrap();
+        assert!(delete().is_err());
+        assert!(!data.exists() && control.exists());
+        drop(busy);
+
+        // Starting still asks for the data instead of beginning with none.
+        assert!(resolve(&control).is_err());
+        assert!(delete().unwrap().is_empty());
+        assert!(!control.exists());
+    }
+
+    #[test]
+    fn data_that_is_not_deleted_yet_is_not_taken_for_it() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        // Nobody can tell while the disk is away.
+        let missing = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| format!("{}:\\Timelens", char::from(letter)))
+            .find(|path| !Path::new(&path[..3]).exists())
+            .unwrap();
+        publish(&control, Path::new(&missing)).unwrap();
+        assert!(resolve_for_deletion(&control).is_err());
+        // And a file there is something else.
+        let file = root.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        publish(&control, &file).unwrap();
+        assert!(resolve_for_deletion(&control).is_err());
     }
 
     /// Each setting names its file in a constant ending in `FILE`.

@@ -164,7 +164,13 @@ if ($DataDirectory) {
     $dataArgument = ' --data-dir "' + $data + '"'
 }
 
-function Invoke-UserCore([string] $Arguments) {
+# How `Timelens.exe --uninstall-data` ends when the data is deleted but a copy may
+# still be somewhere it could not look into. That is no failure: trying again would
+# find the same. Handed on to the uninstaller, which tells the user.
+$copyMayRemain = 20
+
+# Returns how the core ended: 0, or $Accepted. Anything else fails.
+function Invoke-UserCore([string] $Arguments, [int] $Accepted = 0) {
     if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw 'The ordinary-privilege maintenance executable is missing.' }
     $user = Get-ProductUser
     $service = New-Object -ComObject 'Schedule.Service'
@@ -187,7 +193,8 @@ function Invoke-UserCore([string] $Arguments) {
             $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $name
             if ((Get-Date) - $started -gt [TimeSpan]::FromMinutes(5)) { throw 'Per-user maintenance timed out; uninstall has not continued.' }
         } while ($state.State -eq 'Running' -or $state.State -eq 'Queued' -or $info.LastRunTime -lt $started.AddSeconds(-1))
-        if ($info.LastTaskResult -ne 0) { throw "Per-user maintenance returned $($info.LastTaskResult). Local data may require recovery. The reason is in timelens.log, by default in the user's %LOCALAPPDATA%\Timelens folder." }
+        if ($info.LastTaskResult -notin @(0, $Accepted)) { throw "Per-user maintenance returned $($info.LastTaskResult). Local data may require recovery. The reason is in timelens.log, by default in the user's %LOCALAPPDATA%\Timelens folder." }
+        return [int] $info.LastTaskResult
     } finally {
         Stop-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
@@ -201,7 +208,7 @@ function Get-ProductProcesses {
 }
 
 if (@(Get-ProductProcesses).Count -gt 0) {
-    try { Invoke-UserCore '--shutdown' } catch { Write-Verbose 'The prior version did not acknowledge graceful shutdown; stopping only its registered tasks.' }
+    try { [void] (Invoke-UserCore '--shutdown') } catch { Write-Verbose 'The prior version did not acknowledge graceful shutdown; stopping only its registered tasks.' }
     $deadline = (Get-Date).AddSeconds(20)
     while (@(Get-ProductProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
 }
@@ -214,7 +221,8 @@ foreach ($process in @(Get-ProductProcesses)) {
 if (@(Get-ProductProcesses).Count -gt 0) { throw 'Timelens is still using its installation files.' }
 
 if ($Mode -eq 'Uninstall') {
-    if ($DataMode -eq 'Delete') { Invoke-UserCore '--uninstall-data' }
+    $result = 0
+    if ($DataMode -eq 'Delete') { $result = Invoke-UserCore '--uninstall-data' -Accepted $copyMayRemain }
     foreach ($task in $tasks) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $task.TaskName -Confirm:$false }
     $service = New-Object -ComObject 'Schedule.Service'
     $service.Connect()
@@ -222,4 +230,5 @@ if ($Mode -eq 'Uninstall') {
         $folder = $service.GetFolder($TaskPath.TrimEnd('\'))
         if ($folder.GetTasks(0).Count -eq 0) { $service.GetFolder('\').DeleteFolder($TaskPath.Trim('\'), 0) }
     } catch [IO.FileNotFoundException] { }
+    exit $result
 }

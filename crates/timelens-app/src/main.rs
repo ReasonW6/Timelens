@@ -120,21 +120,20 @@ fn require_ordinary_privilege() -> Result<()> {
     Ok(())
 }
 
+/// How `--uninstall-data` ends when everything it could find is deleted but a copy of
+/// the data may be somewhere else. The uninstaller goes on and tells the user;
+/// `maintenance.ps1` and `Timelens.iss` know the number.
+const COPY_MAY_REMAIN: i32 = 20;
+
 /// Deletes everything Timelens keeps for this user, when the uninstaller asks.
-fn delete_user_data(options: &Options) -> Result<()> {
+/// Returns where a copy of the data may still be.
+fn delete_user_data(options: &Options) -> Result<Vec<PathBuf>> {
     let _instance = SingleInstanceGuard::acquire_core()?;
     let _collector =
         SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
-    let data = options.data_directory()?;
     let control = options.control_directory()?;
-    // One left behind would be a whole dataset with its key.
-    data_ui::remove_unfinished_work(&control, &data)
-        .context("unfinished work could not be cleaned up")?;
-    Storage::delete_owned_dataset(&data)?;
-    if data != control {
-        Storage::delete_owned_dataset(&control)?;
-    }
-    local_config::delete_all(&control)
+    let data = local_config::resolve_for_deletion(&control)?;
+    local_config::delete_user_data(&control, &data)
 }
 
 fn main() -> Result<()> {
@@ -166,12 +165,26 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if options.uninstall_data {
-        // Logging starts only once it failed: the log is among what gets deleted.
-        return delete_user_data(&options).inspect_err(|_| {
+        // Logging starts only once there is something to tell: the log is among what
+        // gets deleted.
+        let log = || {
             if let Ok(control) = options.control_directory() {
+                let _ = std::fs::create_dir_all(&control);
                 diagnostics::install(control.join(diagnostics::CORE_LOG_FILE), "Timelens");
             }
-        });
+        };
+        let left = delete_user_data(&options).inspect_err(|_| log())?;
+        if !left.is_empty() {
+            log();
+            for path in left {
+                diagnostics::record(&format!(
+                    "the data is deleted, but a copy of it may still be here: {}",
+                    path.display()
+                ));
+            }
+            std::process::exit(COPY_MAY_REMAIN);
+        }
+        return Ok(());
     }
     #[cfg(debug_assertions)]
     let qa_headless = qa::start_headless(options.data_directory.as_deref())?;

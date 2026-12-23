@@ -69,13 +69,14 @@ fn open_marker(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
 }
 
 /// Remove the folder `stage` if it is a stage nobody works in any more. The
-/// folders around it are the user's, so one that cannot be told for sure stays.
-fn remove_left_stage(stage: &Path, name: &str) -> io::Result<()> {
+/// folders around it are the user's, so one that cannot be told for sure stays;
+/// `false` means that it did, though it may be a copy of the data.
+fn remove_left_stage(stage: &Path, name: &str) -> io::Result<bool> {
     let marker = match open_marker(stage, OpenOptions::new().read(true)) {
         Ok(marker) => marker,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let Some(random) = stage_random(name, RESTORE_STAGE_PREFIX) else {
-                return Ok(());
+                return Ok(true);
             };
             if looks_random(random) {
                 if holds_only_a_restore(stage)? {
@@ -88,22 +89,23 @@ fn remove_left_stage(stage: &Path, name: &str) -> io::Result<()> {
                     "this may be a copy of the data that an earlier version left, and is not removed: {}",
                     stage.display()
                 );
+                return Ok(false);
             }
-            return Ok(());
+            return Ok(true);
         }
         Err(error) => return Err(error),
     };
     let mut text = String::new();
     // Read as text, anything else is somebody's own file.
     if (&marker).take(1024).read_to_string(&mut text).is_err() || text != marker_text(name) {
-        return Ok(());
+        return Ok(true);
     }
     clear_stage(stage)?;
     drop(marker);
     fs::remove_file(stage.join(STAGE_MARKER))?;
     fs::remove_dir(stage)?;
     eprintln!("removed unfinished work: {}", stage.display());
-    Ok(())
+    Ok(true)
 }
 
 /// Remove everything in `stage` but its marker, which goes last: a stage that can
@@ -177,7 +179,7 @@ fn holds_only_a_restore(stage: &Path) -> io::Result<bool> {
     Ok(any)
 }
 
-/// Whether the disk or share `path` is on is there just now.
+/// Whether the disk or share the full path `path` is on is there just now.
 fn disk_is_connected(path: &Path) -> bool {
     path.ancestors().last().is_some_and(Path::exists)
 }
@@ -187,9 +189,12 @@ impl Storage {
     /// `directory`: folders a restore, a move or a recovery put a dataset together
     /// in, which hold a whole copy with its key, and half-written key files. Work
     /// that is still going on is left alone. An error names the first thing that could
-    /// not be removed, after trying all of them; `false` means that the disk is not
-    /// connected, so nobody can tell.
-    pub fn remove_unfinished_work(directory: &Path) -> io::Result<bool> {
+    /// not be removed, after trying all of them.
+    ///
+    /// Returns where a copy of the data may still be, which only the user can look
+    /// into: folders that may be one of these or their own, or `directory` itself while
+    /// its disk is not connected.
+    pub fn remove_unfinished_work(directory: &Path) -> io::Result<Vec<PathBuf>> {
         let named = |path: &Path, error: io::Error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         };
@@ -197,17 +202,18 @@ impl Storage {
             Ok(entries) => entries,
             Err(error) if !disk_is_connected(directory) => {
                 eprintln!("{} is not connected: {error}", directory.display());
-                return Ok(false);
+                return Ok(vec![directory.to_owned()]);
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(named(directory, error)),
         };
-        let mut result = Ok(true);
+        let mut left = Vec::new();
+        let mut result = Ok(());
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 // Windows could answer every further read the same way.
-                Err(error) => return result.and(Err(named(directory, error))),
+                Err(error) => return Err(result.err().unwrap_or(named(directory, error))),
             };
             let name = entry.file_name();
             // Links are neither, so nothing outside the folder is ever followed.
@@ -219,16 +225,19 @@ impl Storage {
                     .iter()
                     .any(|prefix| stage_random(name, prefix).is_some())
             {
-                remove_left_stage(&entry.path(), name)
+                remove_left_stage(&entry.path(), name).map(|settled| {
+                    if !settled {
+                        left.push(entry.path());
+                    }
+                })
             } else if kind.is_file() && is_unfinished_key_file(name) {
                 fs::remove_file(entry.path())
             } else {
                 continue;
             };
-            let removed = removed.map_err(|error| named(&entry.path(), error));
-            result = result.and_then(|gone| removed.map(|()| gone));
+            result = result.and(removed.map_err(|error| named(&entry.path(), error)));
         }
-        result
+        result.map(|()| left)
     }
 }
 
@@ -575,6 +584,11 @@ pub(crate) mod tests {
         path
     }
 
+    fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        paths.sort();
+        paths
+    }
+
     /// Open the file at `path` as a program does that shares it with nobody.
     pub(crate) fn open_alone(path: &Path) -> File {
         OpenOptions::new()
@@ -618,7 +632,11 @@ pub(crate) mod tests {
         ] {
             fs::write(directory.path().join(name), b"kept").unwrap();
         }
-        assert!(Storage::remove_unfinished_work(directory.path()).unwrap());
+        assert!(
+            Storage::remove_unfinished_work(directory.path())
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             names(directory.path()),
             [
@@ -634,7 +652,10 @@ pub(crate) mod tests {
                 "timelens-restore-k3Ep1t",
             ]
         );
-        assert!(Storage::remove_unfinished_work(&directory.path().join("missing")).unwrap());
+        assert_eq!(
+            Storage::remove_unfinished_work(&directory.path().join("missing")).unwrap(),
+            [""; 0].map(PathBuf::from)
+        );
     }
 
     #[test]
@@ -673,7 +694,11 @@ pub(crate) mod tests {
         for (name, extra) in kept {
             make(name, extra);
         }
-        assert!(Storage::remove_unfinished_work(directory.path()).unwrap());
+        // The first four hold what a restore does, so the user hears of them.
+        assert_eq!(
+            sorted(Storage::remove_unfinished_work(directory.path()).unwrap()),
+            [0, 1, 2, 3].map(|kept_as| directory.path().join(kept[kept_as].0))
+        );
         assert_eq!(names(directory.path()), kept.map(|(name, _)| name));
         for (name, _) in kept {
             assert!(directory.path().join(name).join(DATABASE_FILE).exists());
@@ -699,7 +724,11 @@ pub(crate) mod tests {
         assert!(Storage::remove_unfinished_work(directory.path()).is_err());
         assert_eq!(names(&path), [STAGE_MARKER, DATABASE_FILE]);
         drop(held);
-        assert!(Storage::remove_unfinished_work(directory.path()).unwrap());
+        assert!(
+            Storage::remove_unfinished_work(directory.path())
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(names(directory.path()), [""; 0]);
     }
 
@@ -711,7 +740,10 @@ pub(crate) mod tests {
             .find(|root| !Path::new(root).exists())
             .unwrap();
         for directory in [missing.clone(), format!("{missing}Timelens")] {
-            assert!(!Storage::remove_unfinished_work(Path::new(&directory)).unwrap());
+            assert_eq!(
+                Storage::remove_unfinished_work(Path::new(&directory)).unwrap(),
+                [PathBuf::from(&directory)]
+            );
         }
     }
 }
