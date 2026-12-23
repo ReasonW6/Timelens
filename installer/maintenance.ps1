@@ -223,12 +223,18 @@ if (@(Get-ProductProcesses).Count -gt 0) { throw 'Timelens is still using its in
 if ($Mode -eq 'Uninstall') {
     $result = 0
     if ($DataMode -eq 'Delete') { $result = Invoke-UserCore '--uninstall-data' -Accepted $copyMayRemain }
-    foreach ($task in $tasks) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $task.TaskName -Confirm:$false }
-    $service = New-Object -ComObject 'Schedule.Service'
-    $service.Connect()
     try {
-        $folder = $service.GetFolder($TaskPath.TrimEnd('\'))
-        if ($folder.GetTasks(0).Count -eq 0) { $service.GetFolder('\').DeleteFolder($TaskPath.Trim('\'), 0) }
-    } catch [IO.FileNotFoundException] { }
+        foreach ($task in $tasks) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $task.TaskName -Confirm:$false }
+        $service = New-Object -ComObject 'Schedule.Service'
+        $service.Connect()
+        try {
+            $folder = $service.GetFolder($TaskPath.TrimEnd('\'))
+            if ($folder.GetTasks(0).Count -eq 0) { $service.GetFolder('\').DeleteFolder($TaskPath.Trim('\'), 0) }
+        } catch [IO.FileNotFoundException] { }
+    } catch {
+        if ($result -ne $copyMayRemain) { throw }
+        # Trying again deletes the log that says where.
+        throw "$($_.Exception.Message) Some data may also remain. Before trying again, look through the places listed at the end of timelens.log, by default in the user's %LOCALAPPDATA%\Timelens folder."
+    }
     exit $result
 }

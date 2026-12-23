@@ -135,8 +135,8 @@ const CONTROL_FILES: &[&str] = &[
 /// somewhere, one line for each place.
 pub fn delete_user_data(control: &Path, data: &Path) -> Result<Vec<String>> {
     // Deleted by an attempt that failed later on, or moved, renamed or on another disk
-    // with that letter: only the user knows.
-    let gone = data != control && !data.try_exists()?;
+    // with that letter, where a folder of that name may be too: only the user knows.
+    let gone = data != control && !timelens_storage::Storage::holds_dataset(data);
     // One left behind would be a whole dataset with its key.
     let left = crate::data_ui::remove_unfinished_work(control, data)
         .context("unfinished work could not be cleaned up")?;
@@ -147,7 +147,8 @@ pub fn delete_user_data(control: &Path, data: &Path) -> Result<Vec<String>> {
     delete_all(control)?;
     let moved = gone.then(|| {
         format!(
-            "the data was no longer at its recorded location: {}",
+            "the data was not at its recorded location (an earlier uninstall may have deleted it, \
+             or it was moved or renamed, or the drive letter changed): {}",
             data.display()
         )
     });
@@ -300,12 +301,12 @@ mod tests {
         // Starting still asks for the data instead of beginning with none.
         assert!(resolve(&control).is_err());
         // Whether it was deleted or moved is for the user to say.
-        assert_eq!(
-            delete().unwrap(),
-            [format!(
-                "the data was no longer at its recorded location: {}",
-                data.display()
-            )]
+        let told = delete().unwrap();
+        assert_eq!(told.len(), 1);
+        assert!(
+            told[0].starts_with("the data was not at its recorded location")
+                && told[0].ends_with(&data.display().to_string()),
+            "{told:?}"
         );
         assert!(!control.exists());
     }
@@ -325,6 +326,26 @@ mod tests {
         assert!(told[0].ends_with(&data.display().to_string()), "{told:?}");
         assert!(renamed.join("data-key.dpapi").exists());
         assert!(!control.exists());
+    }
+
+    #[test]
+    fn data_that_is_gone_from_its_folder_is_told_of_and_data_that_was_there_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("notes.txt"), b"mine").unwrap();
+        for there in [true, false] {
+            publish(&control, &data).unwrap();
+            if there {
+                fs::write(data.join("timelens.sqlite3"), b"data").unwrap();
+            }
+            let told =
+                delete_user_data(&control, &resolve_for_deletion(&control).unwrap()).unwrap();
+            assert_eq!(told.is_empty(), there, "{told:?}");
+            assert!(!data.join("timelens.sqlite3").exists());
+            assert!(data.join("notes.txt").exists() && !control.exists());
+        }
     }
 
     #[test]

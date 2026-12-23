@@ -323,8 +323,17 @@ public static class Program {
             Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 1
             Get-Content -LiteralPath $reason -Raw | Should Match 'returned 1'
             Get-TaskNames | Should Be 'Collector Core'
-            # A copy that may be somewhere else does not: only the uninstaller hears of it.
+            # A copy may be somewhere else, but what comes after the data fails: the reason
+            # says to look first, as trying again deletes the list.
             Set-Content -LiteralPath "$TestDrive\uninstall-result.txt" 20
+            $service = New-Object -ComObject 'Schedule.Service'
+            $service.Connect()
+            $held = $task.Trim('\') + '\Held'
+            [void] $service.GetFolder('\').CreateFolder($held)
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 1
+            Get-Content -LiteralPath $reason -Raw | Should Match 'Before trying again.*timelens\.log'
+            $service.GetFolder('\').DeleteFolder($held, 0)
+            # With nothing in the way it is no failure: only the uninstaller hears of it.
             Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 20
             Test-Path -LiteralPath $reason | Should Be $false
             Get-TaskNames | Should Be ''
