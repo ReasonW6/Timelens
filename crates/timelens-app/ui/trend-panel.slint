@@ -28,7 +28,8 @@ export global TrendState {
     in-out property <[TrendCategory]> categories;
 }
 
-// Bars over a shared scale, with the hovered one told above them.
+// Bars over a shared scale, with the hovered one told above them. From the
+// keyboard they are one stop, where the arrow keys go from bar to bar.
 component BarChart inherits VerticalLayout {
     in property <[TrendBar]> bars;
     in property <string> top;
@@ -41,16 +42,41 @@ component BarChart inherits VerticalLayout {
     // Set by each bar as the pointer enters and leaves it, which keeps the
     // text above out of the layout's own bindings.
     private property <int> hovered: -1;
-    private property <bool> pointing: root.hovered >= 0 && root.hovered < root.bars.length;
+    // The bar the arrow keys are on.
+    private property <int> picked: 0;
+    private property <int> told: root.hovered >= 0 ? root.hovered : keys.has-focus ? min(root.picked, root.bars.length - 1) : -1;
+    private property <bool> pointing: root.told >= 0 && root.told < root.bars.length;
+    function pick(index: int) { root.picked = max(0, min(root.bars.length - 1, index)); }
     spacing: 8px;
     Text {
-        text: root.pointing ? root.bars[root.hovered].tip + " · " + root.bars[root.hovered].value : root.idle-text;
+        text: root.pointing ? root.bars[root.told].tip + " · " + root.bars[root.told].value : root.idle-text;
         color: root.pointing ? Theme.ink : Theme.ink-3;
         font-size: 12px;
         overflow: elide;
     }
     plot := Rectangle {
         height: root.plot-height + 20px;
+        accessible-role: list;
+        accessible-label: root.idle-text;
+        accessible-item-count: root.bars.length;
+        forward-focus: keys;
+        keys := FocusScope {
+            width: 0px;
+            enabled: root.bars.length > 0;
+            focus-on-click: false;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow { root.pick(root.told - 1); return accept; }
+                if event.text == Key.RightArrow { root.pick(root.told + 1); return accept; }
+                if event.text == Key.Home { root.pick(0); return accept; }
+                if event.text == Key.End { root.pick(root.bars.length - 1); return accept; }
+                return reject;
+            }
+        }
+        if keys.has-focus : Rectangle {
+            x: root.axis - 3px; y: -3px;
+            width: parent.width - root.axis + 6px; height: root.plot-height + 6px;
+            border-radius: 6px; border-width: 2px; border-color: Theme.focus;
+        }
         // The scale: its top and middle, and the base line.
         Text { x: 0px; y: -6px; width: root.axis - 8px; text: root.top; color: Theme.ink-3; font-size: 11px; horizontal-alignment: right; }
         Rectangle { x: root.axis; y: 0px; width: parent.width - root.axis; height: 1px; background: Theme.line; }
@@ -61,8 +87,12 @@ component BarChart inherits VerticalLayout {
             y: 0px;
             width: root.slot;
             height: root.plot-height;
-            background: index == root.hovered ? Theme.hover-tint : transparent;
+            background: index == root.told ? Theme.hover-tint : transparent;
             border-radius: 3px;
+            accessible-role: list-item;
+            accessible-label: bar.tip + " · " + bar.value;
+            accessible-item-index: index;
+            accessible-item-selected: index == root.told;
             // A bar leaves a gap to its neighbors and stays narrow when few.
             Rectangle {
                 width: min(48px, parent.width - 2 * max(1px, min(4px, root.slot * 0.15)));

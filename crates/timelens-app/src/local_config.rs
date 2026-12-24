@@ -122,6 +122,7 @@ const CONTROL_FILES: &[&str] = &[
     crate::data_ui::NEXT_WORK_DIRECTORIES_FILE,
     crate::i18n::FILE,
     crate::pause::FILE,
+    crate::pause::NEXT_FILE,
     crate::short_apps::FILE,
     crate::tray::EXPLAINED_FILE,
     crate::ui_scale::FILE,

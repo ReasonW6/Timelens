@@ -23,7 +23,8 @@ use crate::{
     AppWindow, DayAnchor, HistoryItem, ItemAction, Page, Participant, RangeOrigin, SegmentRow,
     ShareSlice, ShellState, StackApp, TimelineState, UiState, app_icon, format_duration,
     grouped_count, refresh_timeline,
-    status_ui::show_status,
+    status_ui::show_failure,
+    storage_errors::error_text,
     timeline_view::{self, ActivityEntry, ParticipantRole, Unrecorded},
     unix_time_ms,
 };
@@ -96,6 +97,8 @@ pub struct HistoryState {
     generation: u64,
     paging: paging::Paging,
     detail_job: Option<DetailJob>,
+    /// The times shown in the detail pane, by the activity they belong to.
+    detail: Option<(String, TimelineSnapshot)>,
 }
 
 impl HistoryState {
@@ -110,6 +113,7 @@ impl HistoryState {
             generation: GENERATION.load(Ordering::Acquire),
             paging: paging::Paging::default(),
             detail_job: None,
+            detail: None,
         }
     }
 }
@@ -250,7 +254,8 @@ fn build_day(
     }
 }
 
-/// The day of the week of `date`, in words.
+/// The day of the week of `date` in full, for where it stands on its own;
+/// `timeline_view::weekday_name` is the short one beside a date in a title.
 pub(crate) fn weekday(date: NaiveDate) -> &'static str {
     [
         tr!("星期一"),
@@ -383,7 +388,7 @@ fn matches_query(entry: &DayEntry, query: &str) -> bool {
 
 fn unrecorded_title(span: &Unrecorded) -> String {
     let why = if span.count > 1 {
-        trn!(span.count, "记录中断 {} 次", span.count)
+        trn!(span.count, "记录缺口 {} 段", span.count)
     } else {
         match span.reason.as_str() {
             "collector_restart" => tr!("采集器未运行"),
@@ -824,6 +829,34 @@ pub fn reset(state: &Rc<RefCell<HistoryState>>) {
     paging::reset(&mut state);
     state.loaded = -1;
     state.selected = None;
+    state.detail = None;
+}
+
+/// Shows application names and icons that were still being read when the rows,
+/// a search over them or the detail pane were made.
+pub fn names_arrived(
+    window: &AppWindow,
+    storage: &Arc<Mutex<Storage>>,
+    state: &Rc<RefCell<HistoryState>>,
+) {
+    paging::names_arrived(window, storage, state);
+    let state = state.borrow();
+    let Some(entry) = state.selected.as_ref().and_then(|key| find(&state, key)) else {
+        return;
+    };
+    show_application(window, &entry);
+    if let Some((_, span)) = state.detail.as_ref().filter(|(key, _)| *key == entry.key) {
+        show_detail(window, &entry, span);
+    }
+}
+
+/// The detail pane's application.
+fn show_application(window: &AppWindow, entry: &DayEntry) {
+    let timeline = window.global::<TimelineState>();
+    let identity = entry.entry.identity.as_deref().unwrap_or_default();
+    timeline.set_detail_name(app_icon::display_name(identity, &entry.entry.name).into());
+    timeline.set_detail_icon(app_icon::for_identity(identity));
+    timeline.set_detail_tint(app_icon::tint(identity));
 }
 
 fn find(state: &HistoryState, key: &str) -> Option<Arc<DayEntry>> {
@@ -851,15 +884,12 @@ fn select(
     s.selected = Some(key.to_owned());
     timeline.set_selected(key.into());
     let (start, end) = (entry.entry.started_utc_ms, entry.entry.ended_utc_ms);
-    let identity = entry.entry.identity.as_deref().unwrap_or_default();
     let date = Local
         .timestamp_millis_opt(start)
         .single()
         .map(|d| d.format(tr!("%-m月%-d日")).to_string())
         .unwrap_or_default();
-    timeline.set_detail_name(app_icon::display_name(identity, &entry.entry.name).into());
-    timeline.set_detail_icon(app_icon::for_identity(identity));
-    timeline.set_detail_tint(app_icon::tint(identity));
+    show_application(window, &entry);
     timeline.set_detail_when(format!("{date} · {}–{}", clock(start), clock(end)).into());
     timeline.set_detail_duration(format_duration(entry.entry.duration_ms).into());
     timeline.set_detail_loading(true);
@@ -1076,7 +1106,7 @@ fn focus_range(
         state.selected_identity = entry.entry.identity.clone();
     }
     if let Err(error) = refresh_timeline(window, storage, ui_state) {
-        show_status(window, tr!("刷新失败：{}", error));
+        show_failure(window, tr!("刷新失败：{}", error_text(&error)));
     }
 }
 
@@ -1105,7 +1135,7 @@ pub fn install(
             if let Some(window) = weak.upgrade()
                 && let Err(error) = paging::refresh(&window, &storage, &state)
             {
-                show_status(&window, tr!("读取历史失败：{}", error));
+                show_failure(&window, tr!("读取历史失败：{}", error_text(&error)));
             }
         });
     }
@@ -1165,7 +1195,10 @@ pub fn install(
                 return;
             };
             match result {
-                Ok(span) => show_detail(&window, &entry, &span),
+                Ok(span) => {
+                    show_detail(&window, &entry, &span);
+                    s.detail = Some((key, span));
+                }
                 Err(error) => {
                     let timeline = window.global::<TimelineState>();
                     timeline.set_detail_loading(false);
@@ -1225,17 +1258,17 @@ pub fn install(
                 return;
             };
             let Ok(date) = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d") else {
-                show_status(&window, tr!("请输入有效日期，格式为 YYYY-MM-DD"));
+                show_failure(&window, tr!("请输入有效日期，格式为 YYYY-MM-DD"));
                 return;
             };
             let offset = (Local::now().date_naive() - date).num_days();
             if offset < 0 {
-                show_status(&window, tr!("日期不能晚于今天"));
+                show_failure(&window, tr!("日期不能晚于今天"));
                 return;
             }
             let s = state.borrow();
             if offset as i32 > s.horizon {
-                show_status(&window, tr!("这一天早于最早的记录"));
+                show_failure(&window, tr!("这一天早于最早的记录"));
                 return;
             }
             drop(s);

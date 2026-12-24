@@ -3,19 +3,27 @@
 //! Extraction reads an EXE's icon resources through Shell, or a packaged or
 //! AppUserModelID application's Start menu entry; it never launches the
 //! application. Names come from FileDescription version resources or that entry,
-//! never window titles. Successful reads and failures are cached on the UI thread.
+//! never window titles.
+//!
+//! Reading touches the disk and Shell, which may take long, so it happens on a
+//! worker thread. The UI thread asks as it draws, shows a stand-in, and draws
+//! again once `take_arrived` says that something came in.
 
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
     path::{Component, Path, PathBuf, Prefix},
     ptr::{NonNull, null_mut},
-    time::Instant,
+    sync::{Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
 };
 
+use crate::icon_cache::IconCache;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use timelens_storage::ApplicationIconSource;
 use windows::{
     Win32::{
         Foundation::SIZE,
@@ -29,7 +37,7 @@ use windows::{
             GetDriveTypeW, GetFileAttributesW, GetFileVersionInfoSizeW, GetFileVersionInfoW,
             INVALID_FILE_ATTRIBUTES, VerQueryValueW,
         },
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
         UI::{
             Shell::{
@@ -47,65 +55,275 @@ const ICON_SIZE: u32 = 256;
 // DIB height below makes its memory order top-to-bottom, matching Slint.
 const STRIDE: usize = ICON_SIZE as usize * 4;
 const BYTE_COUNT: usize = STRIDE * ICON_SIZE as usize;
-const CACHE_CAPACITY: usize = 256;
+/// The largest icons drawn are 44 to 48 pixels, tripled on the densest displays;
+/// they are kept no larger, so all of a dataset's icons fit in the cache.
+const KEPT_SIZE: u32 = 144;
 const MAX_VERSION_RESOURCE_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_DESCRIPTION_UTF16_UNITS: usize = 1_024;
 
 thread_local! {
-    static CACHE: RefCell<crate::icon_cache::IconCache> = RefCell::new(crate::icon_cache::IconCache::default());
-    static NAME_CACHE: RefCell<VecDeque<(String, Option<String>)>> = const { RefCell::new(VecDeque::new()) };
-    static TINT_CACHE: RefCell<VecDeque<(String, slint::Color)>> = const { RefCell::new(VecDeque::new()) };
-    static SOURCES: RefCell<Vec<timelens_storage::ApplicationIconSource>> = const { RefCell::new(Vec::new()) };
+    static CACHE: RefCell<IconCache> = RefCell::new(IconCache::default());
+    static APPS: RefCell<HashMap<String, App>> = RefCell::new(HashMap::new());
+    static SOURCES: RefCell<Vec<ApplicationIconSource>> = const { RefCell::new(Vec::new()) };
+    /// Whether something came in since it was last shown, and when that was.
+    static ARRIVED: Cell<bool> = const { Cell::new(false) };
+    static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-pub fn register_sources(sources: Vec<timelens_storage::ApplicationIconSource>) {
+/// What is known of one application, with its icon in the cache. Kept for every
+/// application asked for, a few dozen bytes each.
+#[derive(Default)]
+struct App {
+    name: Option<String>,
+    tint: Option<slint::Color>,
+    /// Whether a read is on its way.
+    reading: bool,
+    /// When to read it (again): at once at first and after its source changed,
+    /// later after a read that found no icon.
+    due: Option<Instant>,
+    failures: u32,
+}
+
+/// One application to read, with the source it had when asked for.
+#[derive(Clone)]
+struct Request {
+    identity: String,
+    source: Option<ApplicationIconSource>,
+}
+
+/// What reading an application found.
+#[derive(Default)]
+struct Found {
+    icon: Option<Pixels>,
+    tint: Option<slint::Color>,
+    name: Option<String>,
+}
+
+/// Premultiplied pixels, which unlike an image may cross threads.
+type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+
+/// Requests waiting for the worker, which runs while there are any.
+struct Queue {
+    waiting: VecDeque<Request>,
+    running: bool,
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+    waiting: VecDeque::new(),
+    running: false,
+});
+
+fn queue() -> MutexGuard<'static, Queue> {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn register_sources(sources: Vec<ApplicationIconSource>) {
     SOURCES.with(|previous| {
         let mut previous = previous.borrow_mut();
         if *previous == sources {
             return;
         }
-        for source in &sources {
-            if !previous.contains(source) {
-                CACHE.with(|c| c.borrow_mut().invalidate(&source.identity));
-                NAME_CACHE.with(|c| c.borrow_mut().retain(|(id, _)| id != &source.identity));
-                TINT_CACHE.with(|c| c.borrow_mut().retain(|(id, _)| id != &source.identity));
+        APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            for source in &sources {
+                // What is shown stays until the new source has been read.
+                if !previous.contains(source)
+                    && let Some(app) = apps.get_mut(&source.identity)
+                {
+                    app.due = Some(Instant::now());
+                    app.reading = false;
+                    app.failures = 0;
+                }
             }
-        }
+        });
         *previous = sources;
     });
 }
 
-/// Return the application's high-resolution icon, or an empty image for the
-/// caller's generic fallback. `path:` identities on local drives and `aumid:`
-/// identities registered in the Start menu qualify. Other AUMIDs fall back to
-/// the executable recorded for that identity; no application-name allowlist is used.
-///
-/// The bounded cache includes failures, so periodic timeline refreshes do not
-/// repeatedly touch the executable. Icons remain cached for this process's
-/// lifetime unless evicted or their recorded source changes. Failed reads retry
-/// after 30 seconds so a transient installation/permission failure can recover.
-pub fn for_identity(identity: &str) -> Image {
-    if let Some(image) = CACHE.with(|cache| cache.borrow_mut().get(identity, Instant::now())) {
-        return image;
-    }
+fn source_of(identity: &str) -> Option<ApplicationIconSource> {
+    SOURCES.with(|sources| {
+        sources
+            .borrow()
+            .iter()
+            .find(|source| source.identity == identity)
+            .cloned()
+    })
+}
 
-    // Do not hold the RefCell borrow while calling Shell or GDI.
-    let source = SOURCES.with(|s| s.borrow().iter().find(|s| s.identity == identity).cloned());
-    let registered_identity = source
+/// Has an application read unless that was done or is under way, then says what
+/// `known` picks from what is known of it so far.
+fn ask<T>(identity: &str, known: impl FnOnce(&App) -> T) -> T {
+    // An activity nobody was focused in belongs to no application.
+    if identity.is_empty() {
+        return known(&App::default());
+    }
+    APPS.with(|apps| {
+        let mut apps = apps.borrow_mut();
+        if !apps.contains_key(identity) {
+            apps.insert(
+                identity.to_owned(),
+                App {
+                    due: Some(Instant::now()),
+                    ..App::default()
+                },
+            );
+        }
+        let app = apps.get_mut(identity).expect("just inserted");
+        if !app.reading && app.due.is_some_and(|due| due <= Instant::now()) {
+            app.reading = true;
+            app.due = None;
+            request(Request {
+                identity: identity.to_owned(),
+                source: source_of(identity),
+            });
+        }
+        known(app)
+    })
+}
+
+/// Queues a read, starting the worker if none runs. It ends with the queue, so
+/// no thread stays around for the rare application met later.
+fn request(request: Request) {
+    let mut queue = queue();
+    queue.waiting.push_back(request);
+    if queue.running {
+        return;
+    }
+    queue.running = true;
+    drop(queue);
+    thread::spawn(|| {
+        // Shell's image factory wants a single-threaded apartment.
+        // SAFETY: Initializes COM for this new thread, and is undone below once nothing here uses it any more.
+        let joined = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        loop {
+            let next = {
+                let mut queue = self::queue();
+                let next = queue.waiting.pop_front();
+                queue.running = next.is_some();
+                next
+            };
+            let Some(request) = next else {
+                break;
+            };
+            let found = read(&request);
+            // Without an event loop the process is ending.
+            let _ = slint::invoke_from_event_loop(move || arrived(&request, found, Instant::now()));
+        }
+        if joined {
+            // SAFETY: Balances the successful initialization above; every COM object of this thread is gone.
+            unsafe { CoUninitialize() };
+        }
+    });
+}
+
+/// Takes in what the worker found.
+fn arrived(request: &Request, found: Found, now: Instant) {
+    // The source changed meanwhile: it is asked for again with the new one.
+    if source_of(&request.identity) != request.source {
+        return;
+    }
+    let mut changed = false;
+    APPS.with(|apps| {
+        let mut apps = apps.borrow_mut();
+        let app = apps.entry(request.identity.clone()).or_default();
+        app.reading = false;
+        if found.icon.is_some() {
+            app.failures = 0;
+            app.due = None;
+        } else {
+            // An installation or update under way can pass; an application that
+            // is gone stays gone.
+            app.failures += 1;
+            app.due = Some(now + retry_after(app.failures));
+        }
+        if found.name.is_some() && app.name != found.name {
+            app.name = found.name;
+            changed = true;
+        }
+        if found.icon.is_some() && app.tint != found.tint {
+            app.tint = found.tint;
+            changed = true;
+        }
+    });
+    if let Some(icon) = found.icon {
+        CACHE.with(|cache| {
+            let image = Image::from_rgba8_premultiplied(icon);
+            changed |= cache.borrow_mut().insert(&request.identity, image);
+        });
+    }
+    if changed {
+        ARRIVED.set(true);
+    }
+}
+
+/// How long after `failures` reads in a row without an icon the next one waits:
+/// half a minute, doubling up to half an hour.
+fn retry_after(failures: u32) -> Duration {
+    Duration::from_secs(30 << failures.saturating_sub(1).min(6)).min(Duration::from_secs(1_800))
+}
+
+/// Whether to draw again because names or icons came in. While more are on
+/// their way, once a second is enough.
+pub(crate) fn take_arrived(now: Instant) -> bool {
+    let settled = !queue().running;
+    let due = ARRIVED.get()
+        && (settled
+            || SHOWN
+                .get()
+                .is_none_or(|shown| now.duration_since(shown) >= Duration::from_secs(1)));
+    if due {
+        ARRIVED.set(false);
+        SHOWN.set(Some(now));
+    }
+    due
+}
+
+/// Says that what came in could not be shown yet.
+pub(crate) fn show_again() {
+    ARRIVED.set(true);
+}
+
+/// Everything about one application, read from its own files or its Start menu
+/// entry. For the worker thread.
+fn read(request: &Request) -> Found {
+    let Request { identity, source } = request;
+    let registered = source
         .as_ref()
-        .and_then(|s| s.app_user_model_id.as_ref())
+        .and_then(|source| source.app_user_model_id.as_ref())
         .map(|id| format!("aumid:{id}"));
-    let image = extract(identity)
-        .or_else(|| extract_app_item(registered_identity.as_deref().unwrap_or(identity)))
-        .or_else(|| {
-            source
-                .as_ref()
-                .and_then(|s| s.executable_path.as_ref())
-                .and_then(|path| extract(&format!("path:{path}")))
-        })
-        .map(readable_icon)
-        .unwrap_or_default();
-    CACHE.with(|cache| cache.borrow_mut().insert(identity, image, Instant::now()))
+    let recorded = source
+        .as_ref()
+        .and_then(|source| source.executable_path.as_ref())
+        .map(|path| format!("path:{path}"));
+    let icon = extract(identity)
+        .or_else(|| extract_app_item(registered.as_deref().unwrap_or(identity)))
+        .or_else(|| recorded.as_deref().and_then(extract))
+        .map(readable_icon);
+    Found {
+        name: read_file_description(identity)
+            .or_else(|| app_item_name(identity))
+            .or_else(|| recorded.as_deref().and_then(read_file_description)),
+        tint: icon.as_ref().and_then(icon_tint),
+        icon: icon
+            .as_ref()
+            .and_then(Image::to_rgba8_premultiplied)
+            .map(|pixels| fitted(pixels, KEPT_SIZE)),
+    }
+}
+
+/// Return the application's icon, or an empty image for the caller's generic
+/// fallback until it is read or where there is none. `path:` identities on local
+/// drives and `aumid:` identities registered in the Start menu qualify. Other
+/// AUMIDs fall back to the executable recorded for that identity; no
+/// application-name allowlist is used.
+///
+/// An icon is read once, and again when its recorded source changes; failed reads
+/// are tried again after 30 seconds and then ever more rarely.
+pub fn for_identity(identity: &str) -> Image {
+    ask(identity, |_| ());
+    CACHE
+        .with(|cache| cache.borrow_mut().get(identity))
+        .unwrap_or_default()
 }
 
 /// The software renderer samples raster images without a reduction filter.
@@ -114,15 +332,10 @@ pub fn for_identity(identity: &str) -> Image {
 pub fn for_display(image: Image, physical_size: i32) -> Image {
     let size = physical_size.clamp(1, ICON_SIZE as i32) as u32;
     let original = image.size();
-    if original.width == 0 || original.height == 0 {
-        return image;
-    }
-    let longest = u64::from(original.width.max(original.height));
-    let dimension =
-        |value| ((u64::from(value) * u64::from(size) + longest / 2) / longest).max(1) as u32;
-    let width = dimension(original.width);
-    let height = dimension(original.height);
-    if original.width == width && original.height == height {
+    if original.width == 0
+        || original.height == 0
+        || fitted_size(original.width, original.height, size) == (original.width, original.height)
+    {
         return image;
     }
     if let Some(scaled) = CACHE.with(|cache| cache.borrow_mut().get_size(&image, size)) {
@@ -131,6 +344,30 @@ pub fn for_display(image: Image, physical_size: i32) -> Image {
     let Some(pixels) = image.to_rgba8_premultiplied() else {
         return image;
     };
+    let scaled = Image::from_rgba8_premultiplied(scaled_to(&pixels, size));
+    CACHE.with(|cache| cache.borrow_mut().insert_size(image, size, scaled.clone()));
+    scaled
+}
+
+/// `width` by `height` with the longer side made `size`.
+fn fitted_size(width: u32, height: u32, size: u32) -> (u32, u32) {
+    let longest = u64::from(width.max(height)).max(1);
+    let side = |value| ((u64::from(value) * u64::from(size) + longest / 2) / longest).max(1) as u32;
+    (side(width), side(height))
+}
+
+/// The pixels with neither side over `size`.
+fn fitted(pixels: Pixels, size: u32) -> Pixels {
+    if pixels.width().max(pixels.height()) <= size {
+        pixels
+    } else {
+        scaled_to(&pixels, size)
+    }
+}
+
+/// The pixels, premultiplied, with the longer side made `size`.
+pub(crate) fn scaled_to(pixels: &Pixels, size: u32) -> Pixels {
+    let (width, height) = fitted_size(pixels.width(), pixels.height(), size);
     let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
         pixels.width(),
         pixels.height(),
@@ -150,13 +387,7 @@ pub fn for_display(image: Image, physical_size: i32) -> Image {
             pixel[channel] = pixel[channel].min(pixel[3]);
         }
     }
-    let scaled = Image::from_rgba8_premultiplied(SharedPixelBuffer::clone_from_slice(
-        resized.as_raw(),
-        width,
-        height,
-    ));
-    CACHE.with(|cache| cache.borrow_mut().insert_size(image, size, scaled.clone()));
-    scaled
+    SharedPixelBuffer::clone_from_slice(resized.as_raw(), width, height)
 }
 
 /// White transparent artwork needs a backing on the light native surfaces.
@@ -220,24 +451,7 @@ const TINTS: [(u8, u8, u8); 12] = [
 /// application always reads the same on rails, bars and fallback icons. It follows
 /// the dominant hue of the application's own icon when there is one.
 pub fn tint(identity: &str) -> slint::Color {
-    if let Some(color) = TINT_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(key, _)| key == identity)
-            .map(|(_, color)| *color)
-    }) {
-        return color;
-    }
-    let color = icon_tint(&for_identity(identity)).unwrap_or_else(|| palette_tint(identity));
-    TINT_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= CACHE_CAPACITY {
-            cache.pop_back();
-        }
-        cache.push_front((identity.to_owned(), color));
-    });
-    color
+    ask(identity, |app| app.tint).unwrap_or_else(|| palette_tint(identity))
 }
 
 fn palette_tint(identity: &str) -> slint::Color {
@@ -344,44 +558,11 @@ fn from_hsl(hue: f32, saturation: f32, lightness: f32) -> (u8, u8, u8) {
 
 /// Prefer a readable FileDescription from the executable's version resource, then
 /// the Start menu name of an `aumid:` identity, then the FileDescription of the
-/// executable recorded for an unregistered one. Otherwise use the stored name.
-/// Failures cache None, rather than the fallback, so later stored-name changes
-/// remain visible. The same local-path restrictions and cache bounds as icons
-/// apply; an updated EXE's description may remain cached until eviction/restart.
+/// executable recorded for an unregistered one. Otherwise, and until that is
+/// read, use the stored name. The same local-path restrictions as for icons apply;
+/// an updated EXE's description may stay until a restart.
 pub fn display_name(identity: &str, fallback: &str) -> String {
-    let cached = NAME_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let index = cache.iter().position(|(key, _)| key == identity)?;
-        let entry = cache.remove(index)?;
-        let name = entry.1.clone();
-        cache.push_front(entry);
-        Some(name)
-    });
-    let name = match cached {
-        Some(name) => name,
-        None => {
-            let name = read_file_description(identity)
-                .or_else(|| app_item_name(identity))
-                .or_else(|| {
-                    let path = SOURCES.with(|s| {
-                        s.borrow()
-                            .iter()
-                            .find(|s| s.identity == identity)
-                            .and_then(|s| s.executable_path.clone())
-                    })?;
-                    read_file_description(&format!("path:{path}"))
-                });
-            NAME_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if cache.len() >= CACHE_CAPACITY {
-                    cache.pop_back();
-                }
-                cache.push_front((identity.to_owned(), name.clone()));
-            });
-            name
-        }
-    };
-    name.unwrap_or_else(|| fallback.to_owned())
+    ask(identity, |app| app.name.clone()).unwrap_or_else(|| fallback.to_owned())
 }
 
 fn read_file_description(identity: &str) -> Option<String> {
@@ -515,14 +696,8 @@ fn app_item(identity: &str) -> Option<IShellItem> {
     if aumid.is_empty() || aumid.contains(['\0', '\\', '/']) {
         return None;
     }
-    // The first lookup can run before the windowing backend has initialized COM
-    // on the UI thread. Joining the single-threaded apartment the UI thread uses
-    // is harmless when it already has (S_FALSE), and the thread lives as long
-    // as the process, so it is never uninitialized.
-    // SAFETY: Initializes COM for this icon thread; an existing initialization is fine.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let name = wide(OsStr::new(&format!("shell:AppsFolder\\{aumid}")));
-    // SAFETY: COM is initialized on this thread and `name` is a NUL-terminated wide string that outlives the call.
+    // SAFETY: The worker thread initialized COM, and `name` is a NUL-terminated wide string that outlives the call.
     unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.ok()
 }
 
@@ -847,9 +1022,11 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_name, icon_tint, premultiplied_from_bgra, readable_description,
-        recover_premultiplied_rgba,
+        APPS, ARRIVED, Found, KEPT_SIZE, Request, display_name, icon_tint, premultiplied_from_bgra,
+        read, readable_description, recover_premultiplied_rgba,
     };
+    use std::time::{Duration, Instant};
+    use timelens_storage::ApplicationIconSource;
 
     #[test]
     fn shell_bitmaps_become_valid_premultiplied_rgba() {
@@ -994,26 +1171,95 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unregistered_app_ids_use_recorded_executables_and_invalidate_failed_reads() {
-        let executable = std::env::current_exe().unwrap();
-        let path = format!("path:{}", executable.display());
-        let expected = super::for_identity(&path);
-        assert!(
-            expected.size().width > 0,
-            "the app test executable carries its icon resource"
-        );
-        let identity = "aumid:Timelens.Unregistered.Icon.Regression";
-        assert_eq!(super::for_identity(identity).size().width, 0);
-        super::register_sources(vec![timelens_storage::ApplicationIconSource {
+    /// The app's own executable, which carries an icon resource.
+    fn executable() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn request(identity: &str, executable: Option<String>) -> Request {
+        Request {
             identity: identity.into(),
-            executable_path: Some(executable.to_string_lossy().into_owned()),
-            app_user_model_id: Some("Timelens.Unregistered.Icon.Regression".into()),
-        }]);
-        assert_eq!(
-            super::for_identity(identity).to_rgba8().unwrap().as_slice(),
-            expected.to_rgba8().unwrap().as_slice()
-        );
+            source: executable.map(|path| ApplicationIconSource {
+                identity: identity.into(),
+                executable_path: Some(path),
+                app_user_model_id: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn unregistered_app_ids_use_recorded_executables() {
+        let own = read(&request(&format!("path:{}", executable()), None));
+        let icon = own.icon.expect("the test executable has an icon");
+        assert!(icon.width() <= KEPT_SIZE && icon.height() <= KEPT_SIZE);
+        let identity = "aumid:Timelens.Unregistered.Icon.Regression";
+        assert!(read(&request(identity, None)).icon.is_none());
+        let recorded = read(&request(identity, Some(executable())));
+        assert_eq!(recorded.icon.unwrap().as_bytes(), icon.as_bytes());
+        assert_eq!(recorded.name, own.name);
+    }
+
+    #[test]
+    fn stand_ins_give_way_to_what_was_read_and_only_that_draws_again() {
+        let now = Instant::now();
+        let identity = "aumi:arriving";
+        assert_eq!(display_name(identity, "stored.exe"), "stored.exe");
+        assert_eq!(super::for_identity(identity).size().width, 0);
+        assert_eq!(super::tint(identity), super::palette_tint(identity));
+        let asked = request(identity, None);
+        super::arrived(&asked, Found::default(), now);
+        // Nothing came of it, so nothing is drawn again.
+        assert!(!ARRIVED.get());
+        let red = slint::Color::from_rgb_u8(200, 40, 40);
+        let found = || Found {
+            icon: Some(SharedPixelBuffer::new(8, 8)),
+            tint: Some(red),
+            name: Some("Friendly".into()),
+        };
+        super::arrived(&asked, found(), now);
+        assert!(ARRIVED.take());
+        assert_eq!(display_name(identity, "stored.exe"), "Friendly");
+        assert_eq!(super::for_identity(identity).size().width, 8);
+        assert_eq!(super::tint(identity), red);
+        super::arrived(&asked, found(), now);
+        assert!(!ARRIVED.get());
+    }
+
+    #[test]
+    fn a_changed_source_is_read_again_and_a_late_answer_for_the_old_one_is_dropped() {
+        let now = Instant::now();
+        let identity = "aumi:moving";
+        display_name(identity, "");
+        let old = request(identity, None);
+        let new = request(identity, Some(r"C:\new\app.exe".into()));
+        let named = |name: &str| Found {
+            name: Some(name.into()),
+            ..Found::default()
+        };
+        super::arrived(&old, named("Old"), now);
+        super::register_sources(vec![new.source.clone().unwrap()]);
+        super::arrived(&old, named("Late"), now);
+        // What was known stays until the new source has been read.
+        assert_eq!(display_name(identity, ""), "Old");
+        assert!(APPS.with(|apps| apps.borrow()[identity].reading));
+        super::arrived(&new, named("New"), now);
+        assert_eq!(display_name(identity, ""), "New");
+    }
+
+    #[test]
+    fn failed_reads_are_tried_again_ever_more_rarely() {
+        let now = Instant::now();
+        let identity = "aumi:failing";
+        display_name(identity, "");
+        let asked = request(identity, None);
+        for wait in [30, 60, 120, 240, 480, 960, 1_800, 1_800] {
+            super::arrived(&asked, Found::default(), now);
+            let due = APPS.with(|apps| apps.borrow()[identity].due.unwrap());
+            assert_eq!(due.duration_since(now), Duration::from_secs(wait));
+        }
     }
 
     fn solid_icon(r: u8, g: u8, b: u8) -> Image {

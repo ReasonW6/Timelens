@@ -311,6 +311,10 @@ msgstr "Excluded apps"
 msgid "不记录输入"
 msgstr "No input"
 
+#: collector_link.rs
+msgid "与 Timelens 在同一目录"
+msgstr "in the same folder as Timelens"
+
 #: data_ui.rs
 msgid "两次输入的备份密码不一致"
 msgstr "The backup passwords don't match"
@@ -350,6 +354,10 @@ msgstr "Choose a snapshot on the left to preview"
 #: collection_ui.rs history.rs labels.rs
 msgid "会话断开"
 msgstr "Session disconnected"
+
+#: collector_link.rs
+msgid "位于已登记的目录"
+msgstr "in the registered folder"
 
 #: recovery.rs
 msgid "你可以检查原位置，或将数据恢复到另一个目录。"
@@ -807,6 +815,10 @@ msgstr "Invalid snapshot hash"
 msgid "快照已导出到 {}"
 msgstr "Snapshot exported to {}"
 
+#: labels.rs
+msgid "快照排除"
+msgstr "Excluded from snapshots"
+
 #: snapshot_ui.rs
 msgid "快照策略失败：{}"
 msgstr "Snapshot settings failed: {}"
@@ -1025,6 +1037,10 @@ msgstr "Cannot check the Timelens process privileges"
 msgid "无法确认启动设置是否完成，请重新打开常规查看状态"
 msgstr "Cannot confirm the startup setting finished; reopen General to check its status"
 
+#: data_ui.rs
+msgid "无法请求采集器暂停"
+msgstr "Couldn't ask the collector to pause"
+
 #: storage_errors.rs
 msgid "无法读取原数据库的数据结构"
 msgstr "Cannot read the original database schema"
@@ -1060,12 +1076,6 @@ msgstr "Time unknown"
 #: pause.rs
 msgid "明天 {} 自动继续"
 msgstr "Resumes tomorrow at {}"
-
-#: apps_ui.rs
-msgid "明确缺口 {} 段"
-msgid_plural "明确缺口 {} 段"
-msgstr[0] "{} monitoring gap"
-msgstr[1] "{} monitoring gaps"
 
 #: history.rs
 msgid "星期一"
@@ -1161,14 +1171,6 @@ msgstr "No Timelens startup task found; use the installed version"
 msgid "未找到 Timelens 采集器启动任务，请重新安装"
 msgstr "No Timelens collector startup task found; please reinstall"
 
-#: snapshot_ui.rs
-msgid "未知原因"
-msgstr "Unknown reason"
-
-#: recovery.rs
-msgid "未知恢复操作"
-msgstr "Unknown recovery action"
-
 #: apps_ui.rs
 msgid "未观察 {}"
 msgstr "Unobserved {}"
@@ -1202,6 +1204,14 @@ msgstr "Preparing…"
 #: data_ui.rs
 msgid "正在切换到新位置…"
 msgstr "Switching to the new location…"
+
+#: tray.rs
+msgid "正在处理数据，完成后会自动退出…"
+msgstr "Finishing work on your data, then quitting…"
+
+#: recovery.rs
+msgid "正在处理数据，完成后才能关闭窗口。"
+msgstr "Working on your data. You can close this window once it is done."
 
 #: snapshot_ui.rs storage_lock.rs
 msgid "正在处理数据，请稍后再试"
@@ -1259,6 +1269,10 @@ msgstr "Not captured: {}"
 msgid "没有缺失数据"
 msgstr "No missing data"
 
+#: pause.rs
+msgid "没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
+msgstr "Couldn't save when to resume, so recording won't resume by itself after Timelens restarts: {}"
+
 #: collection_ui.rs
 msgid "活动名单：{}\n输入名单：{}\n快照名单：{}"
 msgstr "Activity list: {}\nInput list: {}\nSnapshot list: {}"
@@ -1311,9 +1325,9 @@ msgstr "The file already exists; choose a new name"
 msgid "目标父目录不可用"
 msgstr "Target parent folder unavailable"
 
-#: storage_errors.rs
-msgid "目标目录必须为空；V1 不合并数据集"
-msgstr "The target folder must be empty; V1 doesn't merge datasets"
+#: qa.rs storage_errors.rs
+msgid "目标目录必须为空；Timelens 不会合并数据"
+msgstr "The target folder must be empty; Timelens doesn't merge data"
 
 #: tray.rs
 msgid "直到手动继续"
@@ -1411,11 +1425,11 @@ msgstr "Focused {}"
 msgid "解密图片尺寸与元数据不一致"
 msgstr "Decrypted image size doesn't match its metadata"
 
-#: history.rs
-msgid "记录中断 {} 次"
-msgid_plural "记录中断 {} 次"
-msgstr[0] "{} recording gap"
-msgstr[1] "{} recording gaps"
+#: apps_ui.rs history.rs
+msgid "记录缺口 {} 段"
+msgid_plural "记录缺口 {} 段"
+msgstr[0] "{} monitoring gap"
+msgstr[1] "{} monitoring gaps"
 
 #: history.rs labels.rs
 msgid "记录过多，部分丢失"
@@ -1583,12 +1597,6 @@ msgstr "Quit incomplete: {}"
 msgid "退出（停止记录）…"
 msgstr "Quit (stop recording)…"
 
-#: timeline_ui.rs
-msgid "选中 {} · {} 个应用"
-msgid_plural "选中 {} · {} 个应用"
-msgstr[0] "Selected {} · {} app"
-msgstr[1] "Selected {} · {} apps"
-
 #: data_ui.rs
 msgid "选择 Timelens 备份"
 msgstr "Choose a Timelens backup"
@@ -1648,10 +1656,6 @@ msgstr "Keyboard {} · Left {} · Middle {} · Right {}"
 #: apps_ui.rs
 msgid "键盘 {} · 鼠标 {}"
 msgstr "Keyboard {} · Mouse {}"
-
-#: labels.rs
-msgid "隐私排除"
-msgstr "Privacy exclusion"
 
 #: recovery.rs
 msgid "需要将数据结构从版本 {} 升级到 {}。这会重建快照与缺失记录的约束，保留全部记录。升级期间会锁定数据库，并建立临时加密安全副本；检查成功后删除副本，失败自动回滚。"

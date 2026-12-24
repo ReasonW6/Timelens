@@ -17,7 +17,8 @@ use timelens_storage::Storage;
 
 use crate::i18n::tr;
 use crate::state::ActionStatus;
-use crate::{AppWindow, snapshot::run_heavy_task, storage_lock::lock_storage};
+use crate::storage_errors::error_text;
+use crate::{AppWindow, StatusKind, heavy_task, storage_lock::lock_storage};
 
 /// Runs `work` on the storage as a heavy task: one at a time, waiting for
 /// whatever holds the lock. For worker threads only.
@@ -25,7 +26,7 @@ pub(crate) fn with_storage<T>(
     storage: &Arc<Mutex<Storage>>,
     work: impl FnOnce(&mut Storage) -> Result<T>,
 ) -> Result<T> {
-    run_heavy_task(|| work(&mut *lock_storage(storage)?))
+    heavy_task::run(|| work(&mut *lock_storage(storage)?))
 }
 
 /// The long actions a click starts, such as cleaning up or deleting snapshots.
@@ -69,6 +70,7 @@ impl Actions {
         let action = self.begin();
         if action.is_none() {
             let _ = self.sender.send(ActionStatus {
+                kind: StatusKind::Result,
                 message: tr!("正在处理数据，请稍后再试").to_owned(),
                 refresh: false,
             });
@@ -97,18 +99,20 @@ impl Action {
     /// Shows a status while the action goes on.
     pub(crate) fn say(&self, message: String) {
         let _ = self.sender.send(ActionStatus {
+            kind: StatusKind::Progress,
             message,
             refresh: false,
         });
     }
 
     /// Does `work` on a worker thread, then reports what `describe` makes of
-    /// the result. `refresh` has the pages read the dataset again.
+    /// the result: how it went, or what the user has to know went wrong.
+    /// `refresh` has the pages read the dataset again.
     pub(crate) fn run<T>(
         self,
         refresh: bool,
         work: impl FnOnce(&mut Storage) -> Result<T> + Send + 'static,
-        describe: impl FnOnce(Result<T>) -> String + Send + 'static,
+        describe: impl FnOnce(Result<T>) -> std::result::Result<String, String> + Send + 'static,
     ) {
         thread::spawn(move || {
             let result = with_storage(&self.storage, work);
@@ -118,8 +122,13 @@ impl Action {
             // Over before it is reported, so the refresh the report asks for
             // finds the controls enabled again.
             drop(running);
+            let (kind, message) = match describe(result) {
+                Ok(message) => (StatusKind::Result, message),
+                Err(message) => (StatusKind::Failure, message),
+            };
             let _ = sender.send(ActionStatus {
-                message: describe(result),
+                kind,
+                message,
                 refresh,
             });
         });
@@ -134,7 +143,7 @@ impl Action {
         finish: impl FnOnce(AppWindow, std::result::Result<T, String>) + Send + 'static,
     ) {
         thread::spawn(move || {
-            let result = with_storage(&self.storage, work).map_err(|error| error.to_string());
+            let result = with_storage(&self.storage, work).map_err(|error| error_text(&error));
             let _ = window.upgrade_in_event_loop(move |window| {
                 drop(self);
                 finish(window, result);
@@ -164,6 +173,7 @@ mod tests {
         assert!(actions.begin_or_report().is_none());
         let refused = statuses.try_recv().unwrap();
         assert_eq!(refused.message, "正在处理数据，请稍后再试");
+        assert_eq!(refused.kind, StatusKind::Result);
         assert!(!refused.refresh);
 
         let later = actions.clone();
@@ -172,11 +182,12 @@ mod tests {
             |storage| Ok(storage.schema_version()?),
             move |version| {
                 assert!(!later.running());
-                format!("{}", version.unwrap())
+                Ok(format!("{}", version.unwrap()))
             },
         );
         let done = statuses.recv().unwrap();
         assert!(done.refresh);
+        assert_eq!(done.kind, StatusKind::Result);
         assert!(done.message.parse::<i64>().unwrap() > 0);
         assert!(actions.begin().is_some());
     }
@@ -187,10 +198,11 @@ mod tests {
         actions.begin().unwrap().run(
             false,
             |_| anyhow::bail!("full"),
-            |result: Result<()>| result.unwrap_err().to_string(),
+            |result: Result<()>| Err(result.unwrap_err().to_string()),
         );
         let failed = statuses.recv().unwrap();
         assert_eq!(failed.message, "full");
+        assert_eq!(failed.kind, StatusKind::Failure);
         assert!(!failed.refresh);
         assert!(!actions.running());
         drop(actions.begin().unwrap());

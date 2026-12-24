@@ -303,6 +303,10 @@ msgstr "記録しないアプリ"
 msgid "不记录输入"
 msgstr "入力を記録しない"
 
+#: collector_link.rs
+msgid "与 Timelens 在同一目录"
+msgstr "Timelens と同じフォルダー"
+
 #: data_ui.rs
 msgid "两次输入的备份密码不一致"
 msgstr "2 回入力したバックアップのパスワードが一致しません"
@@ -342,6 +346,10 @@ msgstr "左からスナップショットを選んでプレビュー"
 #: collection_ui.rs history.rs labels.rs
 msgid "会话断开"
 msgstr "セッション切断"
+
+#: collector_link.rs
+msgid "位于已登记的目录"
+msgstr "登録済みのフォルダー"
 
 #: recovery.rs
 msgid "你可以检查原位置，或将数据恢复到另一个目录。"
@@ -789,6 +797,10 @@ msgstr "スナップショットのハッシュが無効です"
 msgid "快照已导出到 {}"
 msgstr "スナップショットのエクスポート先: {}"
 
+#: labels.rs
+msgid "快照排除"
+msgstr "スナップショットの除外"
+
 #: snapshot_ui.rs
 msgid "快照策略失败：{}"
 msgstr "スナップショットの設定に失敗しました: {}"
@@ -1006,6 +1018,10 @@ msgstr "Timelens のプロセス権限を確認できません"
 msgid "无法确认启动设置是否完成，请重新打开常规查看状态"
 msgstr "起動設定が完了したか確認できません。「一般」を開き直して状態を確認してください"
 
+#: data_ui.rs
+msgid "无法请求采集器暂停"
+msgstr "コレクターに一時停止を要求できません"
+
 #: storage_errors.rs
 msgid "无法读取原数据库的数据结构"
 msgstr "元のデータベースの構造を読み取ることができません"
@@ -1041,11 +1057,6 @@ msgstr "時刻不明"
 #: pause.rs
 msgid "明天 {} 自动继续"
 msgstr "明日 {} に自動で再開"
-
-#: apps_ui.rs
-msgid "明确缺口 {} 段"
-msgid_plural "明确缺口 {} 段"
-msgstr[0] "記録の欠落 {} 件"
 
 #: history.rs
 msgid "星期一"
@@ -1138,14 +1149,6 @@ msgstr "Timelens の起動タスクが見つかりません。インストール
 msgid "未找到 Timelens 采集器启动任务，请重新安装"
 msgstr "Timelens コレクターの起動タスクが見つかりません。再インストールしてください"
 
-#: snapshot_ui.rs
-msgid "未知原因"
-msgstr "原因不明"
-
-#: recovery.rs
-msgid "未知恢复操作"
-msgstr "不明な復元操作"
-
 #: apps_ui.rs
 msgid "未观察 {}"
 msgstr "未観測 {}"
@@ -1178,6 +1181,14 @@ msgstr "準備中…"
 #: data_ui.rs
 msgid "正在切换到新位置…"
 msgstr "新しい場所に切り替えています…"
+
+#: tray.rs
+msgid "正在处理数据，完成后会自动退出…"
+msgstr "データの処理が終わりしだい終了します…"
+
+#: recovery.rs
+msgid "正在处理数据，完成后才能关闭窗口。"
+msgstr "データを処理しています。終わるまでこのウィンドウは閉じられません。"
 
 #: snapshot_ui.rs storage_lock.rs
 msgid "正在处理数据，请稍后再试"
@@ -1235,6 +1246,10 @@ msgstr "未撮影: {}"
 msgid "没有缺失数据"
 msgstr "欠落したデータはありません"
 
+#: pause.rs
+msgid "没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
+msgstr "自動再開の時刻を保存できませんでした。Timelens を再起動すると自動では再開しません：{}"
+
 #: collection_ui.rs
 msgid "活动名单：{}\n输入名单：{}\n快照名单：{}"
 msgstr "活動リスト: {}\n入力リスト: {}\nスナップショット リスト: {}"
@@ -1287,9 +1302,9 @@ msgstr "ファイルは既に存在します。新しい名前を選んでくだ
 msgid "目标父目录不可用"
 msgstr "移動先の親フォルダーを使えません"
 
-#: storage_errors.rs
-msgid "目标目录必须为空；V1 不合并数据集"
-msgstr "移動先のフォルダーは空にしてください。V1 はデータセットを結合しません"
+#: qa.rs storage_errors.rs
+msgid "目标目录必须为空；Timelens 不会合并数据"
+msgstr "移動先のフォルダーは空にしてください。Timelens はデータを結合しません"
 
 #: tray.rs
 msgid "直到手动继续"
@@ -1387,10 +1402,10 @@ msgstr "フォーカス {}"
 msgid "解密图片尺寸与元数据不一致"
 msgstr "復号した画像のサイズがメタデータと一致しません"
 
-#: history.rs
-msgid "记录中断 {} 次"
-msgid_plural "记录中断 {} 次"
-msgstr[0] "記録の中断 {} 回"
+#: apps_ui.rs history.rs
+msgid "记录缺口 {} 段"
+msgid_plural "记录缺口 {} 段"
+msgstr[0] "記録の欠落 {} 件"
 
 #: history.rs labels.rs
 msgid "记录过多，部分丢失"
@@ -1557,11 +1572,6 @@ msgstr "終了が未完了です: {}"
 msgid "退出（停止记录）…"
 msgstr "終了（記録を停止）…"
 
-#: timeline_ui.rs
-msgid "选中 {} · {} 个应用"
-msgid_plural "选中 {} · {} 个应用"
-msgstr[0] "選択 {} · アプリ {} 個"
-
 #: data_ui.rs
 msgid "选择 Timelens 备份"
 msgstr "Timelens バックアップを選択"
@@ -1621,10 +1631,6 @@ msgstr "キーボード {} · 左 {} · 中 {} · 右 {}"
 #: apps_ui.rs
 msgid "键盘 {} · 鼠标 {}"
 msgstr "キーボード {} · マウス {}"
-
-#: labels.rs
-msgid "隐私排除"
-msgstr "プライバシーの除外"
 
 #: recovery.rs
 msgid "需要将数据结构从版本 {} 升级到 {}。这会重建快照与缺失记录的约束，保留全部记录。升级期间会锁定数据库，并建立临时加密安全副本；检查成功后删除副本，失败自动回滚。"

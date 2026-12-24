@@ -3,15 +3,14 @@
 
 use std::path::PathBuf;
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, SharedString};
 
-use crate::{AppWindow, SettingsState, ShellState, StatusKind, i18n};
+use crate::{AppWindow, SettingsState, ShellState, StatusKind};
 
 /// The toast's and the about page's callbacks.
 pub(crate) fn install(window: &AppWindow) {
     let settings = window.global::<SettingsState>();
     let shell = window.global::<ShellState>();
-    shell.on_status_kind(|message| status_kind(&message));
     shell.on_status_path(|message| {
         status_path(&message)
             .map(|path| path.to_string_lossy().into_owned())
@@ -29,22 +28,32 @@ pub(crate) fn install(window: &AppWindow) {
     settings.on_open_project(|| open_in_browser(PROJECT_URL));
 }
 
-/// Shows `message` in the toast; an empty one takes the toast away.
-pub(crate) fn show_status(window: &AppWindow, message: impl Into<slint::SharedString>) {
-    window
-        .global::<ShellState>()
-        .set_action_status(message.into());
+/// Says in the toast how something went; it fades by itself.
+pub(crate) fn show_result(window: &AppWindow, message: impl Into<SharedString>) {
+    show(window, StatusKind::Result, message);
 }
 
-/// How the toast treats a status.
-fn status_kind(message: &str) -> StatusKind {
-    if i18n::reads_as_failure(message) {
-        StatusKind::Failure
-    } else if message.ends_with('…') {
-        StatusKind::Progress
-    } else {
-        StatusKind::Result
-    }
+/// Says in the toast what is still going on, until something replaces it.
+pub(crate) fn show_progress(window: &AppWindow, message: impl Into<SharedString>) {
+    show(window, StatusKind::Progress, message);
+}
+
+/// Says in the toast what failed or cannot be done; it stays until dismissed.
+pub(crate) fn show_failure(window: &AppWindow, message: impl Into<SharedString>) {
+    show(window, StatusKind::Failure, message);
+}
+
+/// Takes the toast away.
+pub(crate) fn clear(window: &AppWindow) {
+    show(window, StatusKind::Result, "");
+}
+
+/// Shows a status of a kind known only as it comes in.
+pub(crate) fn show(window: &AppWindow, kind: StatusKind, message: impl Into<SharedString>) {
+    let shell = window.global::<ShellState>();
+    // The kind first: the toast decides whether to fade as the words change.
+    shell.set_status_kind(kind);
+    shell.set_action_status(message.into());
 }
 
 /// The file an export status names, when it still exists. Every language puts

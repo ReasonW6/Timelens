@@ -160,7 +160,7 @@ pub(crate) fn snapshot_reason_label(reason: SnapshotMissingReason) -> &'static s
         SnapshotMissingReason::SecureDesktop => tr!("安全桌面/UAC"),
         SnapshotMissingReason::SessionDisconnected => tr!("会话断开"),
         SnapshotMissingReason::RemoteSession => tr!("远程会话"),
-        SnapshotMissingReason::PrivacyExclusion => tr!("隐私排除"),
+        SnapshotMissingReason::PrivacyExclusion => tr!("快照排除"),
         SnapshotMissingReason::CaptureFailed => tr!("捕获失败"),
         SnapshotMissingReason::LowDisk => tr!("可用空间低于 2 GB"),
         SnapshotMissingReason::RetentionCleaned => tr!("保留策略已清理"),

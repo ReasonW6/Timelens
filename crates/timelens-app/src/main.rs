@@ -10,7 +10,9 @@ mod collection_ui;
 mod collector_link;
 mod collector_task;
 mod data_ui;
+mod file_dialog;
 mod general_ui;
+mod heavy_task;
 mod history;
 mod i18n;
 mod icon_cache;
@@ -26,6 +28,7 @@ mod recovery;
 mod short_apps;
 mod snapshot;
 mod snapshot_grid;
+mod snapshot_scale;
 mod snapshot_ui;
 mod startup;
 mod state;
@@ -42,6 +45,8 @@ mod ui_scale;
 mod ui_tick;
 mod window_chrome;
 mod window_placement;
+#[cfg(test)]
+mod window_tests;
 
 use i18n::tr;
 use std::{

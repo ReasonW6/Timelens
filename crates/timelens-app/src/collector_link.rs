@@ -10,19 +10,45 @@ use std::{
 
 use timelens_ipc::{
     BatchRejection, COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, CollectorServer,
-    LiveAnswer, PROTOCOL_VERSION,
+    LiveAnswer, PROTOCOL_VERSION, PeerVerification,
 };
 use timelens_storage::Storage;
 
-use crate::{AppWindow, CollectorState, i18n::tr, live_input, storage_lock::lock_storage};
+use crate::{
+    AppWindow, CollectorState, i18n::tr, live_input, storage_errors::error_text,
+    storage_lock::lock_storage,
+};
 
 /// The collector's executable names the pipe handshake accepts.
 pub(crate) const COLLECTOR_NAMES: &[&str] = &["timelens-collector.exe", "Timelens.Collector.exe"];
 
 /// The outcome of one pipe connection, for the window's collector line.
 pub(crate) enum CollectorStatus {
-    Connected(String),
+    /// The collector's process, and how its place was checked.
+    Connected(u32, PeerVerification),
+    /// Its delivery was stored, but not that it is well.
+    HealthNotSaved(String),
     Failed(String),
+}
+
+impl CollectorStatus {
+    /// The status in the interface language. Clearing all data pauses the
+    /// collector, so a connection failing then is no failure.
+    pub(crate) fn text(&self, resetting: bool) -> String {
+        match self {
+            Self::Connected(process, verification) => tr!(
+                "已验证采集器 · PID {} · {}",
+                process,
+                match verification {
+                    PeerVerification::ProtectedSiblingPath => tr!("与 Timelens 在同一目录"),
+                    PeerVerification::RegisteredPeerPath => tr!("位于已登记的目录"),
+                }
+            ),
+            _ if resetting => tr!("正在安全暂停采集器…").into(),
+            Self::HealthNotSaved(error) => tr!("数据库状态写入失败：{}", error),
+            Self::Failed(error) => tr!("握手失败：{}", error),
+        }
+    }
 }
 
 /// Serves the collector pipe on its own thread for as long as the window
@@ -84,18 +110,16 @@ pub(crate) fn spawn(
                         )
                         .map_err(Into::into)
                 }) {
-                    Ok(()) => CollectorStatus::Connected(tr!(
-                        "已验证采集器 · PID {} · {}",
-                        report.peer_process_id,
-                        format!("{:?}", report.verification)
-                    )),
-                    Err(error) => CollectorStatus::Failed(tr!("数据库状态写入失败：{}", error)),
+                    Ok(()) => {
+                        CollectorStatus::Connected(report.peer_process_id, report.verification)
+                    }
+                    Err(error) => CollectorStatus::HealthNotSaved(error_text(&error)),
                 },
                 Err(error) => CollectorStatus::Failed(error.to_string()),
             };
             // Serve the next one at once after a delivered batch so a backlog drains
             // quickly; pause only after a failure to avoid spinning.
-            let failed = matches!(status, CollectorStatus::Failed(_));
+            let failed = !matches!(status, CollectorStatus::Connected(..));
             if status_sender.send(status).is_err() {
                 break;
             }

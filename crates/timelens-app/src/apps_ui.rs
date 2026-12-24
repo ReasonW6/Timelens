@@ -19,9 +19,14 @@ use crate::i18n::{tr, trn};
 use crate::state::{AppsScope, AppsState, Coverage, UiState};
 use crate::{
     AppRow, AppWindow, Page, SegmentRow, SettingsState, ShellState, StatsFormat, StatsState,
-    StatsTab, WindowRow, app_icon, data_ui, format_duration, gap_reason_label, grouped_count,
-    history, live_input, moment_label, ratio, short_apps, span_label, status_ui::show_status,
-    storage_lock::lock_storage, timeline_ui, timeline_view, ui_model, unix_time_ms,
+    StatsTab, WindowRow, app_icon,
+    file_dialog::{self, Owner},
+    format_duration, gap_reason_label, grouped_count, history, live_input, moment_label, ratio,
+    short_apps, span_label,
+    status_ui::show_failure,
+    storage_errors::error_text,
+    storage_lock::lock_storage,
+    timeline_ui, timeline_view, ui_model, unix_time_ms,
 };
 
 /// The application list's own callbacks: choosing an application, by row or
@@ -82,6 +87,13 @@ pub(crate) fn install(
         }
         true
     });
+}
+
+/// Shows application names and icons that were still being read when the totals
+/// were shown.
+pub(crate) fn names_arrived(window: &AppWindow, ui_state: &Rc<RefCell<UiState>>) {
+    let shown = ui_state.borrow().apps.shown.clone();
+    rerender_shown(window, ui_state, shown);
 }
 
 /// Shows the totals already on screen again, for another selection or rule,
@@ -523,7 +535,7 @@ fn render_application(
         tint,
     })
     .collect::<Vec<_>>();
-    stats.set_segments(ModelRc::new(VecModel::from(segments)));
+    stats.set_segments(ui_model::sync(stats.get_segments(), segments, |_, _| true));
 }
 
 /// How much of the chosen range was observed, and the stretches it is missing.
@@ -564,7 +576,7 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
         note.push(tr!("未观察 {}", format_duration(unobserved)));
     }
     if gap_count > 0 {
-        note.push(trn!(gap_count, "明确缺口 {} 段", gap_count));
+        note.push(trn!(gap_count, "记录缺口 {} 段", gap_count));
     }
     if cleaned_count > 0 {
         note.push(trn!(cleaned_count, "已清理 {} 段", cleaned_count));
@@ -600,7 +612,7 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
         }
         .into(),
     );
-    stats.set_gaps(ModelRc::new(VecModel::from(rows)));
+    stats.set_gaps(ui_model::sync(stats.get_gaps(), rows, |a, b| a == b));
 }
 
 /// Exports the statistics of the chosen range: each application's time and
@@ -621,30 +633,39 @@ pub(crate) fn install_export_callback(
             StatsFormat::Json => ("json", ExportFormat::Json),
             StatsFormat::Csv => ("csv", ExportFormat::Csv),
         };
-        let path = match data_ui::choose_file(true, extension) {
-            Ok(Some(path)) => path,
-            Ok(None) => return,
-            Err(error) => {
-                show_status(&window, tr!("无法选择位置：{}", error));
+        let owner = Owner::of(window.window());
+        let actions = actions.clone();
+        let weak = weak.clone();
+        thread::spawn(move || {
+            let path = match file_dialog::choose_file(owner, true, extension) {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = weak.upgrade_in_event_loop(move |window| {
+                        show_failure(&window, tr!("无法选择位置：{}", error_text(&error)));
+                    });
+                    return;
+                }
+            };
+            // Other work may have started while the user chose.
+            let Some(action) = actions.begin_or_report() else {
                 return;
-            }
-        };
-        let Some(action) = actions.begin() else {
-            return;
-        };
-        let saved = path.clone();
-        action.run(
-            false,
-            move |storage| {
-                let now = unix_time_ms();
-                let range = stats_range(storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
-                Ok(storage.backup().export_range(range, now, &path, format)?)
-            },
-            move |result| match result {
-                Ok(()) => tr!("统计已导出到 {}", saved.display()),
-                Err(error) => tr!("导出失败：{}", error),
-            },
-        );
+            };
+            let saved = path.clone();
+            action.run(
+                false,
+                move |storage| {
+                    let now = unix_time_ms();
+                    let range =
+                        stats_range(storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
+                    Ok(storage.backup().export_range(range, now, &path, format)?)
+                },
+                move |result| match result {
+                    Ok(()) => Ok(tr!("统计已导出到 {}", saved.display())),
+                    Err(error) => Err(tr!("导出失败：{}", error_text(&error))),
+                },
+            );
+        });
     });
 }
 

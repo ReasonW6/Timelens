@@ -1,4 +1,6 @@
 
+import { Theme } from "theme.slint";
+
 // A control on the viewer's backdrop, which stays dark in both themes.
 component ViewerButton inherits Rectangle {
     in property <image> icon;
@@ -10,7 +12,7 @@ component ViewerButton inherits Rectangle {
     height: 36px;
     min-width: 36px;
     border-radius: self.height / 2;
-    background: !root.enabled ? transparent : touch.pressed ? #ffffff3d : touch.has-hover ? #ffffff26 : transparent;
+    background: !root.enabled ? transparent : touch.pressed ? Theme.viewer-press : touch.has-hover ? Theme.viewer-hover : transparent;
     accessible-role: button;
     accessible-label: root.label != "" ? root.label : root.text;
     accessible-enabled: root.enabled;
@@ -21,9 +23,9 @@ component ViewerButton inherits Rectangle {
         spacing: 6px;
         if root.icon.width > 0 : VerticalLayout {
             alignment: center;
-            Image { width: 18px; height: 18px; source: root.icon; colorize: !root.enabled ? #ffffff47 : root.danger ? #ff9b94 : #ffffffe6; }
+            Image { width: 18px; height: 18px; source: root.icon; colorize: !root.enabled ? Theme.viewer-ink-4 : root.danger ? Theme.viewer-danger : Theme.viewer-ink; }
         }
-        if root.text != "" : Text { text: root.text; color: !root.enabled ? #ffffff47 : root.danger ? #ff9b94 : #ffffffe6; font-size: 13px; vertical-alignment: center; }
+        if root.text != "" : Text { text: root.text; color: !root.enabled ? Theme.viewer-ink-4 : root.danger ? Theme.viewer-danger : Theme.viewer-ink; font-size: 13px; vertical-alignment: center; }
     }
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
@@ -86,7 +88,7 @@ export component PhotoViewer inherits Rectangle {
     }
     changed source => { root.fit-window(); }
     changed active => { if root.active { keys.focus(); } }
-    background: #0b0e16;
+    background: Theme.viewer-bg;
     accessible-role: groupbox;
     accessible-label: @tr("快照大图");
 
@@ -146,13 +148,13 @@ export component PhotoViewer inherits Rectangle {
             }
             if root.can-previous : ViewerButton {
                 x: 16px; y: (parent.height - self.height) / 2; width: 44px; height: 44px;
-                background: #00000059;
+                background: Theme.viewer-scrim;
                 icon: @image-url("icons/chevron-left.svg"); label: @tr("上一张");
                 clicked => { root.step(-1); }
             }
             if root.can-next : ViewerButton {
                 x: parent.width - self.width - 16px; y: (parent.height - self.height) / 2; width: 44px; height: 44px;
-                background: #00000059;
+                background: Theme.viewer-scrim;
                 icon: @image-url("icons/chevron-right.svg"); label: @tr("下一张");
                 clicked => { root.step(1); }
             }
@@ -161,8 +163,8 @@ export component PhotoViewer inherits Rectangle {
         HorizontalLayout {
             y: 0px; height: 56px;
             padding-left: 24px; padding-right: 12px; spacing: 4px;
-            Text { text: root.detail; color: #ffffffd9; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-            Text { text: root.position; color: #ffffff8c; font-size: 12px; vertical-alignment: center; }
+            Text { text: root.detail; color: Theme.viewer-ink-2; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            Text { text: root.position; color: Theme.viewer-ink-3; font-size: 12px; vertical-alignment: center; }
             Rectangle { width: 12px; }
             VerticalLayout { alignment: center; ViewerButton { icon: @image-url("icons/download.svg"); text: @tr("导出"); enabled: root.can-export; clicked => { root.export(); } } }
             VerticalLayout { alignment: center; ViewerButton { icon: @image-url("icons/trash.svg"); text: @tr("删除…"); danger: true; enabled: root.can-delete; clicked => { root.delete(); } } }
@@ -174,13 +176,13 @@ export component PhotoViewer inherits Rectangle {
             y: parent.height - 56px; height: 44px;
             width: zoom-bar.preferred-width; x: (parent.width - self.width) / 2;
             border-radius: 22px;
-            background: #ffffff14;
+            background: Theme.viewer-fill;
             zoom-bar := HorizontalLayout {
                 padding: 4px; spacing: 2px;
                 ViewerButton { icon: @image-url("icons/zoom-out.svg"); label: @tr("缩小（-）"); enabled: root.scale > min(root.fit, 1) * 1.001; clicked => { root.zoom-to(root.scale * 0.8, stage.width / 2, stage.height / 2); } }
-                Text { width: 52px; text: Math.round(root.scale * 100) + "%"; color: #ffffffe6; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                Text { width: 52px; text: Math.round(root.scale * 100) + "%"; color: Theme.viewer-ink; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
                 ViewerButton { icon: @image-url("icons/zoom-in.svg"); label: @tr("放大（+）"); enabled: root.scale < 7.99; clicked => { root.zoom-to(root.scale * 1.25, stage.width / 2, stage.height / 2); } }
-                Rectangle { width: 1px; background: #ffffff26; }
+                Rectangle { width: 1px; background: Theme.viewer-hover; }
                 ViewerButton { icon: @image-url("icons/maximize.svg"); text: @tr("适应窗口"); enabled: !root.fitted; clicked => { root.fit-window(); } }
                 ViewerButton { text: "1:1"; label: @tr("实际大小（1）"); enabled: root.fitted || root.zoom != 1; clicked => { root.zoom-to(1, stage.width / 2, stage.height / 2); } }
             }

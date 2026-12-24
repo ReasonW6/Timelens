@@ -1,16 +1,21 @@
-use crate::{i18n::tr, storage_lock::lock_storage};
+use crate::{
+    heavy_task,
+    i18n::tr,
+    snapshot_scale::{Shrinker, lay_over},
+    storage_lock::lock_storage,
+};
 use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::{Arc, Condvar, Mutex, TryLockError},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
-use image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops::FilterType};
+use anyhow::{Context, Result, bail};
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use timelens_ipc::COLLECTOR_RESET_PAUSED_FILE;
 use timelens_observer::{WindowObservation, WindowObserver};
 use timelens_storage::{
@@ -39,10 +44,10 @@ use windows::{
                 IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
             },
             Gdi::{
-                BI_RGB, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
-                GetDIBits, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-                MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+                BI_RGB, BITMAP, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+                GdiFlush, GetDC, GetObjectW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL,
+                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::FileSystem::GetDiskFreeSpaceExW,
@@ -59,7 +64,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetCursorPos,
-            GetIconInfo, GetSystemMetrics, ICONINFO, SM_REMOTESESSION,
+            GetIconInfo, GetSystemMetrics, HICON, ICONINFO, SM_REMOTESESSION,
         },
     },
     core::{Interface, PCWSTR, PWSTR},
@@ -67,7 +72,14 @@ use windows::{
 
 const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_SNAPSHOT_DIMENSION: u32 = 1280;
-static HEAVY_TASK_GATE: Mutex<()> = Mutex::new(());
+/// How late a slot's image may still be taken and be that slot's own. Later it
+/// would be a catch-up image, which a slot never gets.
+const SLOT_GRACE: Duration = Duration::from_secs(5);
+/// Slots missed in sleep that are recorded at most, the newest ones: over a
+/// month of one a minute. Only a clock set years ahead goes past it.
+const SLEEP_SLOTS: i64 = 50_000;
+/// How many of them are written while holding the storage lock once.
+const SLEEP_SLOTS_AT_ONCE: usize = 500;
 static SCHEDULER_WAKE: SchedulerWake = SchedulerWake {
     revision: Mutex::new(0),
     changed: Condvar::new(),
@@ -170,7 +182,7 @@ pub fn spawn_scheduler(storage: Arc<Mutex<Storage>>, data_directory: PathBuf) {
 }
 
 pub fn capture_now(storage: &Arc<Mutex<Storage>>, data_directory: &Path) -> Result<CaptureSummary> {
-    run_heavy_task(|| {
+    heavy_task::run(|| {
         let policy = lock_storage(storage)?.snapshots().policy()?;
         let mut observer = WindowObserver::new().context("failed to initialize window observer")?;
         capture_slot(
@@ -182,13 +194,6 @@ pub fn capture_now(storage: &Arc<Mutex<Storage>>, data_directory: &Path) -> Resu
             &mut observer,
         )
     })
-}
-
-pub fn run_heavy_task<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _guard = HEAVY_TASK_GATE
-        .lock()
-        .map_err(|_| anyhow!("heavy-task gate poisoned"))?;
-    operation()
 }
 
 /// The pixels of a preview, which unlike an image may cross threads.
@@ -224,14 +229,6 @@ pub(crate) fn decode_thumbnail(webp: &[u8]) -> Result<slint::SharedPixelBuffer<s
         thumbnail.width(),
         thumbnail.height(),
     ))
-}
-
-fn try_run_heavy_task<T>(operation: impl FnOnce() -> Result<T>) -> Option<Result<T>> {
-    match HEAVY_TASK_GATE.try_lock() {
-        Ok(_guard) => Some(operation()),
-        Err(TryLockError::WouldBlock) => None,
-        Err(TryLockError::Poisoned(_)) => Some(Err(anyhow!("heavy-task gate poisoned"))),
-    }
 }
 
 struct Scheduler {
@@ -324,30 +321,43 @@ impl Scheduler {
         if lock_storage(&self.storage)?.is_quarantined() {
             return Ok(());
         }
-        while self.next_slot_utc_ms < latest_due {
-            self.record_sleep_slot(self.next_slot_utc_ms, policy.capture_all_displays)?;
-            self.next_slot_utc_ms = self.next_slot_utc_ms.saturating_add(interval_ms);
-        }
-        if resumed_from_sleep && latest_due < now.saturating_sub(5_000) {
-            self.record_sleep_slot(latest_due, policy.capture_all_displays)?;
-        } else {
-            let captured = try_run_heavy_task(|| {
-                if self.observer.is_none() {
-                    self.observer = Some(
-                        WindowObserver::new().context("failed to initialize window observer")?,
-                    );
-                }
-                let observer = self.observer.as_mut().expect("observer is initialized");
-                capture_slot(
-                    &self.storage,
-                    &self.data_directory,
-                    policy,
-                    latest_due,
-                    SnapshotTrigger::Scheduled,
-                    observer,
-                )?;
-                Ok(())
-            });
+        let grace_ms = SLOT_GRACE.as_millis() as i64;
+        let late = resumed_from_sleep && latest_due < now.saturating_sub(grace_ms);
+        let missed = slept_slots(
+            self.next_slot_utc_ms,
+            if late {
+                latest_due.saturating_add(interval_ms)
+            } else {
+                latest_due
+            },
+            interval_ms,
+            policy
+                .retention_days
+                .map(|days| now.saturating_sub(i64::from(days) * 86_400_000)),
+        );
+        self.record_sleep_slots(&missed, policy.capture_all_displays)?;
+        if !late {
+            // Another heavy task gets a moment to end, as most do.
+            let captured = heavy_task::TURN
+                .take_within(SLOT_GRACE)
+                .map(|_turn| -> Result<()> {
+                    if self.observer.is_none() {
+                        self.observer = Some(
+                            WindowObserver::new()
+                                .context("failed to initialize window observer")?,
+                        );
+                    }
+                    let observer = self.observer.as_mut().expect("observer is initialized");
+                    capture_slot(
+                        &self.storage,
+                        &self.data_directory,
+                        policy,
+                        latest_due,
+                        SnapshotTrigger::Scheduled,
+                        observer,
+                    )?;
+                    Ok(())
+                });
             match captured {
                 Some(Ok(())) => {}
                 Some(Err(error)) => {
@@ -373,7 +383,11 @@ impl Scheduler {
         Ok(())
     }
 
-    fn record_sleep_slot(&self, slot_utc_ms: i64, all_displays: bool) -> Result<()> {
+    /// Records slots nobody was awake for. The displays are those there now.
+    fn record_sleep_slots(&self, slots: &[i64], all_displays: bool) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
         let targets = if all_displays {
             enumerate_outputs().unwrap_or_default()
         } else {
@@ -384,15 +398,44 @@ impl Scheduler {
         } else {
             targets.iter().map(OutputTarget::display).collect()
         };
-        record_missing(
-            &self.storage,
-            slot_utc_ms,
-            SnapshotTrigger::Scheduled,
-            &displays,
-            SnapshotMissingReason::Sleep,
-        )?;
+        for slots in slots.chunks(SLEEP_SLOTS_AT_ONCE) {
+            lock_storage(&self.storage)?
+                .snapshots()
+                .record_missing_slots(
+                    slots,
+                    &displays,
+                    SnapshotTrigger::Scheduled,
+                    SnapshotMissingReason::Sleep,
+                )?;
+        }
         Ok(())
     }
+}
+
+/// The slots from `first` up to `end`, one an interval, without those already
+/// past being kept, which the next cleanup would only delete again.
+fn slept_slots(first: i64, end: i64, interval_ms: i64, kept_since: Option<i64>) -> Vec<i64> {
+    let mut first = first;
+    let skip_to = |first: i64, bound: i64| {
+        let missing = bound.saturating_sub(first).max(0);
+        first.saturating_add(
+            missing
+                .saturating_add(interval_ms - 1)
+                .div_euclid(interval_ms)
+                .saturating_mul(interval_ms),
+        )
+    };
+    if let Some(bound) = kept_since {
+        first = skip_to(first, bound);
+    }
+    let newest = end.saturating_sub(interval_ms.saturating_mul(SLEEP_SLOTS));
+    if first < newest {
+        eprintln!("snapshot slots before the newest {SLEEP_SLOTS} missed ones are not recorded");
+        first = skip_to(first, newest);
+    }
+    (first..end)
+        .step_by(usize::try_from(interval_ms).unwrap_or(usize::MAX))
+        .collect()
 }
 
 /// How long the scheduler waits after `failures` failed ticks in a row: one
@@ -737,21 +780,24 @@ fn select_display_index(
         .or_else(|| (!displays.is_empty()).then_some(0))
 }
 
-/// The display's pixels, with the pointer drawn in.
+/// The display's image, bounded in size, with the pointer drawn in.
 fn grab_output(target: &OutputTarget) -> Result<RgbaImage> {
+    let desktop = &target.desc.DesktopCoordinates;
     let mut image = match duplicate_frame(target)? {
         Some(image) => image,
         // A still desktop may present nothing after the pointer-only first frame;
         // copy the same area through GDI instead.
-        None => copy_screen_area(&target.desc.DesktopCoordinates)?,
+        None => copy_screen_area(desktop)?,
     };
-    overlay_cursor(&mut image, &target.desc.DesktopCoordinates)?;
+    // An image without the pointer is still the slot's image.
+    if let Err(error) = overlay_cursor(&mut image, desktop) {
+        eprintln!("snapshot taken without the pointer: {error:#}");
+    }
     Ok(image)
 }
 
-/// The grabbed pixels, bounded in size and encoded for storage.
+/// The image encoded for storage.
 fn encode_output(image: RgbaImage) -> Result<CapturedFrame> {
-    let image = bound_image(image, MAX_SNAPSHOT_DIMENSION);
     let (width, height) = image.dimensions();
     let (channel_low, channel_high) = image
         .as_raw()
@@ -776,7 +822,8 @@ fn encode_output(image: RgbaImage) -> Result<CapturedFrame> {
     })
 }
 
-/// The output's image through desktop duplication, unrotated, or `None` when no
+/// The output's image through desktop duplication, bounded and turned the way it
+/// is seen, or `None` when no
 /// frame presenting the desktop arrives in time.
 fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
     let (device, context) = create_device(&target.adapter)?;
@@ -826,20 +873,17 @@ fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `staging` is a CPU-readable staging texture created above, and `mapped` is a live out value.
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
-        let converted = copy_mapped_rgba_rotated(&source_desc, &mapped, target.desc.Rotation);
+        let image = shrink_mapped(&source_desc, &mapped);
         // SAFETY: `staging` was mapped above and is unmapped once, after the copy that read it.
         unsafe { context.Unmap(&staging, 0) };
-        let (width, height) =
-            rotated_dimensions(source_desc.Width, source_desc.Height, target.desc.Rotation);
-        RgbaImage::from_raw(width, height, converted?)
-            .context("captured desktop buffer has inconsistent dimensions")
+        Ok(rotate_image(image?, target.desc.Rotation))
     })();
     // SAFETY: The frame acquired above is released once, after its texture is no longer used.
     let released = unsafe { duplication.ReleaseFrame() };
     result.and_then(|image| released.map(|_| Some(image)).map_err(Into::into))
 }
 
-/// Copy a desktop area, in physical pixels, through GDI.
+/// Copy a desktop area, given in physical pixels, through GDI, bounded in size.
 fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     if width <= 0 || height <= 0 {
@@ -860,6 +904,8 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
         }
         // SAFETY: `memory` and `bitmap` are live; the previous object is selected back below.
         let old = unsafe { SelectObject(memory, HGDIOBJ(bitmap.0)) };
+        // Copied in one go, so what moves meanwhile is not torn; only reading
+        // it out goes in bands.
         // SAFETY: Both DCs are live, and the copied rectangle is the bitmap's own size.
         let copied = unsafe {
             BitBlt(
@@ -874,38 +920,12 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
                 SRCCOPY | CAPTUREBLT,
             )
         };
+        let image = copied
+            .map_err(anyhow::Error::from)
+            .and_then(|()| shrink_dc(memory, width, height));
         // SAFETY: Puts back the object that the earlier SelectObject returned.
         unsafe { SelectObject(memory, old) };
-        copied?;
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB.0;
-        let mut pixels = vec![0_u8; width as usize * height as usize * 4];
-        // SAFETY: `memory` and `bitmap` are live; `info` describes 32-bit top-down rows of `width`, so `pixels` holds exactly `height` rows.
-        let lines = unsafe {
-            GetDIBits(
-                memory,
-                bitmap,
-                0,
-                height as u32,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        };
-        if lines != height {
-            bail!("failed to read the screen copy");
-        }
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        RgbaImage::from_raw(width as u32, height as u32, pixels)
-            .context("screen copy has inconsistent dimensions")
+        image
     })();
     // SAFETY: Each GDI object created above is released once here, whether or not the copy succeeded.
     unsafe {
@@ -914,6 +934,107 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
         ReleaseDC(None, screen);
     }
     result
+}
+
+/// Rows of a screen copy read at once.
+const ROWS_AT_ONCE: i32 = 64;
+
+/// The top-left `width` by `height` pixels of a DC, bounded in size.
+fn shrink_dc(source: HDC, width: i32, height: i32) -> Result<RgbaImage> {
+    let band = Dib::new(width, height.min(ROWS_AT_ONCE))?;
+    let mut shrinker = Shrinker::new(width as u32, height as u32, MAX_SNAPSHOT_DIMENSION);
+    let mut rgb = Vec::with_capacity(width as usize * 3);
+    for top in (0..height).step_by(ROWS_AT_ONCE as usize) {
+        let rows = ROWS_AT_ONCE.min(height - top);
+        // SAFETY: Both DCs are live for the call, and the band has room for `rows` rows of `width`.
+        unsafe { BitBlt(band.dc, 0, 0, width, rows, Some(source), 0, top, SRCCOPY) }?;
+        for row in band
+            .pixels()
+            .chunks_exact(width as usize * 4)
+            .take(rows as usize)
+        {
+            rgb.clear();
+            rgb.extend(
+                row.chunks_exact(4)
+                    .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]),
+            );
+            shrinker.push(&rgb);
+        }
+    }
+    shrinker.finish()
+}
+
+/// A bitmap of 32-bit BGR rows from the top, in memory both GDI and this
+/// process reach, with a DC to draw on it.
+struct Dib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    bytes: usize,
+}
+
+impl Dib {
+    fn new(width: i32, height: i32) -> Result<Self> {
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        // SAFETY: A null DC asks for one compatible with the screen; it is deleted on drop or on the error path below.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            bail!("failed to create a drawing context");
+        }
+        let mut bits = null_mut();
+        // SAFETY: `info` outlives the call and `bits` is a live out pointer; the DIB memory belongs to the bitmap, which is deleted on drop.
+        let created = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let bitmap = match created {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                // SAFETY: `dc` was created above and is deleted once on this error path.
+                let _ = unsafe { DeleteDC(dc) };
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            dc,
+            bitmap,
+            // SAFETY: `dc` and `bitmap` are live; the previous object is selected back on drop.
+            old: unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) },
+            bits: bits.cast(),
+            bytes: width as usize * height as usize * 4,
+        })
+    }
+
+    /// Makes every pixel the same grey.
+    fn fill(&mut self, grey: u8) {
+        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have batched.
+        let _ = unsafe { GdiFlush() };
+        // SAFETY: CreateDIBSection gave `bits`, which the bitmap owns until this is dropped: at 32 bits a pixel, `bytes` bytes without padding. `&mut self` keeps every slice over them away.
+        unsafe { std::ptr::write_bytes(self.bits, grey, self.bytes) };
+    }
+
+    /// What has been drawn so far.
+    fn pixels(&self) -> &[u8] {
+        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have batched, so the memory holds it before it is read.
+        let _ = unsafe { GdiFlush() };
+        // SAFETY: The `bytes` bytes the bitmap owns until this is dropped; GDI has finished writing them, and callers draw again only once they are done with the slice.
+        unsafe { std::slice::from_raw_parts(self.bits, self.bytes) }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
 }
 
 fn create_device(adapter: &IDXGIAdapter) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -952,10 +1073,11 @@ fn duplicate_output(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGI
     unsafe { output1.DuplicateOutput(device) }.map_err(Into::into)
 }
 
-fn copy_mapped_rgba(
+/// The mapped desktop, bounded in size, read row by row.
+fn shrink_mapped(
     desc: &D3D11_TEXTURE2D_DESC,
     mapped: &D3D11_MAPPED_SUBRESOURCE,
-) -> Result<Vec<u8>> {
+) -> Result<RgbaImage> {
     let bytes_per_pixel = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
         4
     } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
@@ -967,8 +1089,8 @@ fn copy_mapped_rgba(
     if mapped.pData.is_null() || (mapped.RowPitch as usize) < row_bytes {
         bail!("desktop duplication returned an invalid mapped surface");
     }
-    let pixel_count = desc.Width as usize * desc.Height as usize;
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let mut shrinker = Shrinker::new(desc.Width, desc.Height, MAX_SNAPSHOT_DIMENSION);
+    let mut rgb = Vec::with_capacity(desc.Width as usize * 3);
     for y in 0..desc.Height as usize {
         // SAFETY: `pData` is non-null and each mapped row holds at least `row_bytes` (both checked above); rows `0..Height` lie inside the mapped subresource, which stays mapped until the caller unmaps it.
         let row = unsafe {
@@ -977,90 +1099,24 @@ fn copy_mapped_rgba(
                 row_bytes,
             )
         };
-        if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-            for pixel in row.chunks_exact(4) {
-                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-            }
+        rgb.clear();
+        if bytes_per_pixel == 4 {
+            rgb.extend(
+                row.chunks_exact(4)
+                    .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]),
+            );
         } else {
-            for pixel in row.chunks_exact(8) {
-                for channel in 0..3 {
-                    let bits = u16::from_le_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
-                    rgba.push(tone_map_scrgb(half_to_f32(bits)));
-                }
-                rgba.push(255);
-            }
+            rgb.extend(row.chunks_exact(8).flat_map(|pixel| {
+                [0, 2, 4].map(|at| {
+                    tone_map_scrgb(half_to_f32(u16::from_le_bytes([pixel[at], pixel[at + 1]])))
+                })
+            }));
         }
+        shrinker.push(&rgb);
     }
-    Ok(rgba)
+    shrinker.finish()
 }
 
-fn rotated_dimensions(width: u32, height: u32, rotation: DXGI_MODE_ROTATION) -> (u32, u32) {
-    if rotation == DXGI_MODE_ROTATION_ROTATE90 || rotation == DXGI_MODE_ROTATION_ROTATE270 {
-        (height, width)
-    } else {
-        (width, height)
-    }
-}
-
-/// Convert the mapped pixels directly into the rotated output, retaining one
-/// full RGBA buffer instead of an unrotated buffer and another rotated copy.
-fn copy_mapped_rgba_rotated(
-    desc: &D3D11_TEXTURE2D_DESC,
-    mapped: &D3D11_MAPPED_SUBRESOURCE,
-    rotation: DXGI_MODE_ROTATION,
-) -> Result<Vec<u8>> {
-    if rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION(0) {
-        return copy_mapped_rgba(desc, mapped);
-    }
-    let stride = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-        4
-    } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        8
-    } else {
-        bail!("unsupported desktop duplication format {}", desc.Format.0);
-    };
-    let (width, height) = (desc.Width as usize, desc.Height as usize);
-    if mapped.pData.is_null() || (mapped.RowPitch as usize) < width * stride {
-        bail!("desktop duplication returned an invalid mapped surface");
-    }
-    let (output_width, _) = rotated_dimensions(desc.Width, desc.Height, rotation);
-    let mut rgba = vec![0; width * height * 4];
-    for y in 0..height {
-        // SAFETY: `pData` is non-null and each mapped row holds at least `width * stride` bytes (both checked above); rows `0..height` lie inside the mapped subresource, which stays mapped until the caller unmaps it.
-        let row = unsafe {
-            std::slice::from_raw_parts(
-                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                width * stride,
-            )
-        };
-        for (x, pixel) in row.chunks_exact(stride).enumerate() {
-            let color = if stride == 4 {
-                [pixel[2], pixel[1], pixel[0], 255]
-            } else {
-                let channel = |index: usize| {
-                    tone_map_scrgb(half_to_f32(u16::from_le_bytes([
-                        pixel[index * 2],
-                        pixel[index * 2 + 1],
-                    ])))
-                };
-                [channel(0), channel(1), channel(2), 255]
-            };
-            let (to_x, to_y) = if rotation == DXGI_MODE_ROTATION_ROTATE90 {
-                (height - 1 - y, x)
-            } else if rotation == DXGI_MODE_ROTATION_ROTATE180 {
-                (width - 1 - x, height - 1 - y)
-            } else {
-                debug_assert_eq!(rotation, DXGI_MODE_ROTATION_ROTATE270);
-                (y, width - 1 - x)
-            };
-            let offset = (to_y * output_width as usize + to_x) * 4;
-            rgba[offset..offset + 4].copy_from_slice(&color);
-        }
-    }
-    Ok(rgba)
-}
-
-#[cfg(test)]
 fn rotate_image(image: RgbaImage, rotation: DXGI_MODE_ROTATION) -> RgbaImage {
     if rotation == DXGI_MODE_ROTATION_ROTATE90 {
         image::imageops::rotate90(&image)
@@ -1074,106 +1130,112 @@ fn rotate_image(image: RgbaImage, rotation: DXGI_MODE_ROTATION) -> RgbaImage {
     }
 }
 
-fn bound_image(image: RgbaImage, maximum: u32) -> RgbaImage {
-    let (width, height) = image.dimensions();
-    if width <= maximum && height <= maximum {
-        return image;
-    }
-    let scale = maximum as f64 / f64::from(width.max(height));
-    let new_width = (f64::from(width) * scale).round().max(1.0) as u32;
-    let new_height = (f64::from(height) * scale).round().max(1.0) as u32;
-    image::imageops::resize(&image, new_width, new_height, FilterType::Triangle)
-}
-
-fn overlay_cursor(image: &mut RgbaImage, desktop_rect: &RECT) -> Result<()> {
+/// Draws the pointer where it is, as large as the image shows the desktop.
+fn overlay_cursor(image: &mut RgbaImage, desktop: &RECT) -> Result<()> {
     let mut cursor = CURSORINFO {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: `cursor.cbSize` is set and `cursor` is a live out value.
     unsafe { GetCursorInfo(&mut cursor) }?;
+    let at = cursor.ptScreenPos;
     if cursor.flags != CURSOR_SHOWING
-        || cursor.ptScreenPos.x < desktop_rect.left
-        || cursor.ptScreenPos.x >= desktop_rect.right
-        || cursor.ptScreenPos.y < desktop_rect.top
-        || cursor.ptScreenPos.y >= desktop_rect.bottom
+        || !(desktop.left..desktop.right).contains(&at.x)
+        || !(desktop.top..desktop.bottom).contains(&at.y)
     {
         return Ok(());
     }
-
-    let width = image.width();
-    let height = image.height();
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
-    info.bmiHeader.biWidth = width as i32;
-    info.bmiHeader.biHeight = -(height as i32);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB.0;
-    // SAFETY: A null DC asks for one compatible with the screen; it is deleted below.
-    let dc = unsafe { CreateCompatibleDC(None) };
-    if dc.is_invalid() {
-        bail!("failed to create cursor composition context");
-    }
-    let mut bits = null_mut();
-    // SAFETY: `info` outlives the call and `bits` is a live out pointer; the DIB memory belongs to `bitmap`, which is deleted below.
-    let bitmap = match unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }
-    {
-        Ok(bitmap) => bitmap,
-        Err(error) => {
-            // SAFETY: `dc` was created above and is deleted once on this error path.
-            let _ = unsafe { DeleteDC(dc) };
-            return Err(error.into());
+    let drawn = draw_cursor(cursor.hCursor.into())?;
+    let scale = f64::from(image.width()) / f64::from(desktop.right - desktop.left);
+    let scaled = |length: i32| f64::from(length) * scale;
+    let size = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
+    let (width, height) = drawn.on_black.dimensions();
+    let shrink = |image: &RgbaImage| -> Result<RgbaImage> {
+        let mut shrinker = Shrinker::to(width, height, size(width), size(height));
+        let mut rgb = Vec::with_capacity(width as usize * 3);
+        for row in image.rows() {
+            rgb.clear();
+            rgb.extend(row.flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+            shrinker.push(&rgb);
         }
+        shrinker.finish()
     };
-    // SAFETY: `dc` and `bitmap` are live; the previous object is selected back below.
-    let old = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
-    let byte_count = width as usize * height as usize * 4;
-    // SAFETY: CreateDIBSection succeeded, so `bits` points at the DIB's pixels, owned
-    // by `bitmap` until it is deleted below. At 32 bits per pixel every row is
-    // already DWORD-aligned, so the top-down DIB is exactly `width * height * 4`
-    // bytes with no row padding. Nothing has drawn into it yet, and this slice is
-    // last used before DrawIconEx writes the same memory through `dc`.
-    let dib = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, byte_count) };
-    for (source, destination) in image.as_raw().chunks_exact(4).zip(dib.chunks_exact_mut(4)) {
-        destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
-    }
-    let mut icon_info = ICONINFO::default();
-    // SAFETY: The cursor handle is passed by value and `icon_info` is a live out value whose bitmaps are deleted below.
-    let draw_result =
-        unsafe { GetIconInfo(cursor.hCursor.into(), &mut icon_info) }.and_then(|_| {
-            let x = cursor.ptScreenPos.x - desktop_rect.left - icon_info.xHotspot as i32;
-            let y = cursor.ptScreenPos.y - desktop_rect.top - icon_info.yHotspot as i32;
-            // SAFETY: `dc` holds the selected DIB, and the cursor handle is passed by value.
-            unsafe { DrawIconEx(dc, x, y, cursor.hCursor.into(), 0, 0, 0, None, DI_NORMAL) }
-        });
-    if !icon_info.hbmMask.is_invalid() {
-        // SAFETY: GetIconInfo created this mask bitmap for the caller, which deletes it once.
-        let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmMask.0)) };
-    }
-    if !icon_info.hbmColor.is_invalid() {
-        // SAFETY: GetIconInfo created this colour bitmap for the caller, which deletes it once.
-        let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmColor.0)) };
-    }
-    if draw_result.is_ok() {
-        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have
-        // batched, so the DIB's memory holds the cursor before it is read below.
-        let _ = unsafe { GdiFlush() };
-        // SAFETY: The same `byte_count` bytes as above, still owned by `bitmap`, which
-        // is deleted only after this read. GDI has finished writing (flushed above),
-        // and no mutable reference to the memory is alive any more.
-        let dib = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_count) };
-        for (source, destination) in dib.chunks_exact(4).zip(image.as_mut().chunks_exact_mut(4)) {
-            destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+    lay_over(
+        image,
+        &shrink(&drawn.on_black)?,
+        &shrink(&drawn.on_white)?,
+        scaled(at.x - desktop.left - drawn.hotspot.x).round() as i64,
+        scaled(at.y - desktop.top - drawn.hotspot.y).round() as i64,
+    );
+    Ok(())
+}
+
+/// A pointer drawn on black and on white, which together tell how it covers any
+/// background, and the point in it that points.
+struct DrawnCursor {
+    on_black: RgbaImage,
+    on_white: RgbaImage,
+    hotspot: POINT,
+}
+
+/// Pointers are far smaller; a larger answer is not one.
+const MAX_CURSOR_SIDE: i32 = 1024;
+
+fn draw_cursor(cursor: HICON) -> Result<DrawnCursor> {
+    let mut icon = ICONINFO::default();
+    // SAFETY: The cursor handle is passed by value and `icon` is a live out value whose bitmaps are deleted below.
+    unsafe { GetIconInfo(cursor, &mut icon) }?;
+    let mut shape = BITMAP::default();
+    // A pointer without colours has its two masks in one bitmap, one above the other.
+    let colored = !icon.hbmColor.is_invalid();
+    let bitmap = if colored { icon.hbmColor } else { icon.hbmMask };
+    // SAFETY: `bitmap` is live until it is deleted below, and the pointer and size describe the same live BITMAP.
+    let described = unsafe {
+        GetObjectW(
+            HGDIOBJ(bitmap.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut shape).cast()),
+        )
+    };
+    for bitmap in [icon.hbmMask, icon.hbmColor] {
+        if !bitmap.is_invalid() {
+            // SAFETY: GetIconInfo created the bitmap for the caller, which deletes it once.
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
         }
     }
-    // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once; no slice over the DIB outlives this point.
-    unsafe {
-        SelectObject(dc, old);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(dc);
+    let width = shape.bmWidth;
+    let height = if colored {
+        shape.bmHeight
+    } else {
+        shape.bmHeight / 2
+    };
+    let sides = 1..=MAX_CURSOR_SIDE;
+    if described == 0 || !sides.contains(&width) || !sides.contains(&height) {
+        bail!("the pointer has no usable size ({width}x{height})");
     }
-    draw_result.map_err(Into::into)
+    Ok(DrawnCursor {
+        on_black: draw_icon_on(cursor, width, height, 0)?,
+        on_white: draw_icon_on(cursor, width, height, 255)?,
+        hotspot: POINT {
+            x: icon.xHotspot as i32,
+            y: icon.yHotspot as i32,
+        },
+    })
+}
+
+/// The icon drawn at its own size on a background of one grey.
+fn draw_icon_on(icon: HICON, width: i32, height: i32, background: u8) -> Result<RgbaImage> {
+    let mut canvas = Dib::new(width, height)?;
+    canvas.fill(background);
+    // SAFETY: `canvas` holds a live DC, and the icon handle is passed by value.
+    unsafe { DrawIconEx(canvas.dc, 0, 0, icon, width, height, 0, None, DI_NORMAL) }?;
+    let pixels = canvas
+        .pixels()
+        .chunks_exact(4)
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
+        .collect();
+    RgbaImage::from_raw(width as u32, height as u32, pixels)
+        .context("the drawn pointer has inconsistent dimensions")
 }
 
 fn session_missing_reason() -> Option<SnapshotMissingReason> {
@@ -1405,9 +1467,14 @@ fn unix_time_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::{
+        Foundation::COLORREF,
+        Graphics::Gdi::SetPixelV,
+        UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW},
+    };
 
     #[test]
-    fn fused_rotation_matches_the_previous_pixels_for_bgra_and_hdr() {
+    fn a_mapped_desktop_is_read_in_both_formats_without_its_row_padding() {
         for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
             let stride = if format == DXGI_FORMAT_B8G8R8A8_UNORM {
                 4
@@ -1415,17 +1482,17 @@ mod tests {
                 8
             };
             let row_pitch = 3 * stride + 8;
-            let mut source = vec![0u8; row_pitch * 2];
-            for y in 0..2 {
-                for x in 0..3 {
-                    let pixel =
-                        &mut source[y * row_pitch + x * stride..y * row_pitch + (x + 1) * stride];
+            let mut source = vec![0xEE_u8; row_pitch * 2];
+            for (y, row) in source.chunks_exact_mut(row_pitch).enumerate() {
+                for (x, pixel) in row.chunks_exact_mut(stride).take(3).enumerate() {
                     if stride == 4 {
                         pixel.copy_from_slice(&[x as u8 * 40, y as u8 * 70, 200, 23]);
                     } else {
-                        for (index, value) in [0u16, 0x3800, 0x3c00, 0x3c00].into_iter().enumerate()
+                        for (channel, value) in
+                            [0_u16, 0x3800, 0x3c00, 0x3c00].into_iter().enumerate()
                         {
-                            pixel[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                            pixel[channel * 2..channel * 2 + 2]
+                                .copy_from_slice(&value.to_le_bytes());
                         }
                     }
                 }
@@ -1441,43 +1508,111 @@ mod tests {
                 RowPitch: row_pitch as u32,
                 ..Default::default()
             };
-            let original = copy_mapped_rgba(&desc, &mapped).unwrap();
-            for rotation in [
-                DXGI_MODE_ROTATION_IDENTITY,
-                DXGI_MODE_ROTATION_ROTATE90,
-                DXGI_MODE_ROTATION_ROTATE180,
-                DXGI_MODE_ROTATION_ROTATE270,
-            ] {
-                let reference = rotate_image(
-                    RgbaImage::from_raw(3, 2, original.clone()).unwrap(),
-                    rotation,
-                );
-                let (width, height) = rotated_dimensions(3, 2, rotation);
-                let actual = RgbaImage::from_raw(
-                    width,
-                    height,
-                    copy_mapped_rgba_rotated(&desc, &mapped, rotation).unwrap(),
-                )
+            let expected = RgbaImage::from_fn(3, 2, |x, y| {
+                image::Rgba(if stride == 4 {
+                    [200, y as u8 * 70, x as u8 * 40, 255]
+                } else {
+                    [0, tone_map_scrgb(0.5), tone_map_scrgb(1.0), 255]
+                })
+            });
+            let image = shrink_mapped(&desc, &mapped).unwrap();
+            assert_eq!(image, expected);
+            assert_eq!(
+                rotate_image(image.clone(), DXGI_MODE_ROTATION_IDENTITY),
+                expected
+            );
+            for rotation in [DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE270] {
+                assert_eq!(rotate_image(image.clone(), rotation).dimensions(), (2, 3));
+            }
+            let short = D3D11_MAPPED_SUBRESOURCE {
+                RowPitch: 3 * stride as u32 - 1,
+                ..mapped
+            };
+            assert!(shrink_mapped(&desc, &short).is_err());
+        }
+    }
+
+    #[test]
+    fn a_screen_copy_is_read_whole_and_the_right_way_up() {
+        // Taller than two bands, the last one short.
+        let (width, height) = (5, 2 * ROWS_AT_ONCE + 3);
+        let source = Dib::new(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                // SAFETY: `source` holds a live DC; the point lies on its bitmap.
+                unsafe {
+                    SetPixelV(
+                        source.dc,
+                        x,
+                        y,
+                        COLORREF(y as u32 | (x as u32 * 50) << 8 | 7 << 16),
+                    )
+                }
                 .unwrap();
-                assert_eq!(actual, reference);
-                let old = bound_image(reference, 2);
-                let new = bound_image(actual, 2);
-                assert_eq!(new, old);
-                let encode = |pixels: &RgbaImage| {
-                    let mut webp = Vec::new();
-                    image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
-                        .write_image(
-                            pixels.as_raw(),
-                            pixels.width(),
-                            pixels.height(),
-                            ExtendedColorType::Rgba8,
-                        )
-                        .unwrap();
-                    webp
-                };
-                assert_eq!(encode(&new), encode(&old));
             }
         }
+        let image = shrink_dc(source.dc, width, height).unwrap();
+        assert_eq!(
+            image,
+            RgbaImage::from_fn(width as u32, height as u32, |x, y| image::Rgba([
+                y as u8,
+                x as u8 * 50,
+                7,
+                255
+            ]))
+        );
+    }
+
+    #[test]
+    fn the_system_pointer_is_drawn_and_leaves_its_surroundings_clear() {
+        // SAFETY: Loads a predefined shared cursor, which is never destroyed.
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+        let drawn = draw_cursor(arrow.into()).unwrap();
+        assert_eq!(drawn.on_black.dimensions(), drawn.on_white.dimensions());
+        let clear = |black: &image::Rgba<u8>, white: &image::Rgba<u8>| {
+            black.0[..3] == [0; 3] && white.0[..3] == [255; 3]
+        };
+        let pairs = || drawn.on_black.pixels().zip(drawn.on_white.pixels());
+        assert!(pairs().any(|(black, white)| !clear(black, white)));
+        assert!(pairs().any(|(black, white)| clear(black, white)));
+    }
+
+    #[test]
+    fn slept_slots_leave_out_what_retention_would_delete_and_never_run_away() {
+        let minute = 60_000;
+        assert_eq!(
+            slept_slots(minute, 4 * minute, minute, None),
+            [minute, 2 * minute, 3 * minute]
+        );
+        assert!(slept_slots(minute, minute, minute, None).is_empty());
+        // Kept since partway between two slots: the later one is the first.
+        assert_eq!(
+            slept_slots(minute, 4 * minute, minute, Some(minute + 1)),
+            [2 * minute, 3 * minute]
+        );
+        assert!(slept_slots(minute, 4 * minute, minute, Some(10 * minute)).is_empty());
+        let ahead = minute * 60 * 24 * 365 * 70;
+        let slots = slept_slots(minute, ahead, minute, None);
+        assert_eq!(slots.len() as i64, SLEEP_SLOTS);
+        assert_eq!(*slots.last().unwrap(), ahead - minute);
+        assert_eq!(slots[0] % minute, 0);
+    }
+
+    #[test]
+    fn a_long_sleep_records_every_slot_kept_without_reading_displays_each_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let scheduler = Scheduler::new(Arc::clone(&storage), directory.path().to_path_buf());
+        let slots = slept_slots(60_000, 60_000 * 1_401, 60_000, None);
+        assert_eq!(slots.len(), 1_400);
+        scheduler.record_sleep_slots(&slots, false).unwrap();
+        // Recorded once, however often it is tried.
+        scheduler.record_sleep_slots(&slots, false).unwrap();
+        let storage = storage.lock().unwrap();
+        assert_eq!(
+            storage.snapshots().count_slots(0, i64::MAX).unwrap(),
+            (0, 1_400)
+        );
     }
 
     #[test]
@@ -1568,14 +1703,6 @@ mod tests {
         assert!(!sleep_detected(5_500, 500));
         assert!(sleep_detected(5_501, 500));
         assert!(sleep_detected(60_000, 500));
-    }
-
-    #[test]
-    fn heavy_task_gate_prevents_scheduled_overlap() {
-        let guard = HEAVY_TASK_GATE.lock().unwrap();
-        assert!(try_run_heavy_task(|| Ok(7_u8)).is_none());
-        drop(guard);
-        assert_eq!(run_heavy_task(|| Ok(7_u8)).unwrap(), 7);
     }
 
     #[test]

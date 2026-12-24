@@ -1,6 +1,7 @@
 use crate::i18n::tr;
+use crate::storage_errors::error_text;
 use anyhow::{Context, Result, anyhow, bail};
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -10,7 +11,11 @@ use std::{
 };
 use timelens_storage::{Refusal, Storage, StorageError};
 
-use crate::RecoveryWindow;
+use crate::{
+    RecoveryAction, RecoveryWindow,
+    data_ui::CollectorPause,
+    file_dialog::{self, Owner},
+};
 
 enum Update {
     Ready(Storage, String),
@@ -48,7 +53,7 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 Err(error) => (source, error.to_string(), false),
             }
         }
-        Err(error) => (control.into(), error.to_string(), false),
+        Err(error) => (control.into(), error_text(&error), false),
     };
     // Nobody can answer the recovery window in a headless QA run.
     #[cfg(debug_assertions)]
@@ -93,67 +98,35 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
     let (sender, receiver) = mpsc::channel();
     let control = control.to_path_buf();
     let weak = window.as_weak();
-    window.on_action(move|action|{
-        let Some(w)=weak.upgrade()else{return;};if w.get_busy(){return;}
-        acted.store(true,std::sync::atomic::Ordering::Release);
-        let source=PathBuf::from(w.get_source().as_str());
-        let destination=PathBuf::from(w.get_destination().as_str());
-        let archive=PathBuf::from(w.get_archive().as_str());
-        let password=zeroize::Zeroizing::new(w.get_password().to_string());
-        let candidate=Arc::clone(&candidate);let sender=sender.clone();let control=control.clone();
-        w.set_busy(true);w.set_status("".into());
-        std::thread::spawn(move||{
-            let result:Result<Update>=(||{
-                if action==6{return Ok(crate::data_ui::choose_file(false,"zip")?.map_or(Update::Canceled,Update::Archive));}
-                if action==5 && let Some(versions)=Storage::pending_upgrade(&source)? { return Ok(Update::Upgrade(upgrade_notice(versions))); }
-                if action==0||action==5{
-                    let storage=Storage::open(&source)?;
-                    if !crate::local_config::resolve(&control).is_ok_and(|current|current==source){crate::local_config::publish(&control,&source)?;}
-                    return Ok(Update::Opened(storage));
-                }
-                std::fs::create_dir_all(&control)?;
-                let _collector=crate::data_ui::pause_collector(&control)?;
-                if action==4 {
-                    let mut storage=candidate.lock().map_err(|_|anyhow!(tr!("恢复状态不可用")))?.take().context(tr!("请先校验一个新数据集"))?;
-                    storage.set_control_directory(&control)?;
-                    crate::local_config::publish(&control,storage.data_directory())?;
-                    return Ok(Update::Opened(storage));
-                }
-                let destination=Storage::validate_data_destination(&destination)?;
-                let source=Storage::validate_data_destination(&source)?;
-                if destination==source||destination.starts_with(&source)||source.starts_with(&destination){bail!(tr!("新旧目录必须分开，不能互相包含"));}
-                if destination.exists()&&std::fs::read_dir(&destination)?.next().is_some(){bail!(tr!("请选择空的新目录"));}
-                let parent=destination.parent().context(tr!("新目录无效"))?;std::fs::create_dir_all(parent)?;
-                match action {
-                    1=>{
-                        crate::data_ui::remember_work_directory(&control,parent);
-                        let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
-                        let mut storage=Storage::open(&destination)?;
-                        match storage.backup().replace(prepared,true) {
-                            // The rules are written where the collector looks once this
-                            // dataset is chosen, so here nothing waits for a restart.
-                            Err(StorageError::Refused(Refusal::RestoredRulesPending))=>{}
-                            replaced=>replaced?,
-                        }
-                        storage.maintenance().verify_integrity()?;
-                        Ok(Update::Ready(storage,tr!("备份已恢复并通过校验。").into()))
-                    },
-                    2=>Ok(Update::Ready(Storage::open(&destination)?,tr!("已建立空数据集。原件继续保留在原位置。").into())),
-                    3=>{
-                        crate::data_ui::remember_work_directory(&control,parent);
-                        let(storage,report)=Storage::recover_to_new_directory(&source,&destination)?;
-                        let mut info=tr!("已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。", report.copied_rows, report.discarded_rows, report.unreadable_tables, report.unavailable_images);
-                        if report.retention_unknown {
-                            info.push('\n');
-                            info.push_str(tr!("原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"));
-                        }
-                        Ok(Update::Ready(storage,info))
-                    },
-                    _=>bail!(tr!("未知恢复操作")),
-                }
-            })();let _=sender.send(result.unwrap_or_else(|e|Update::Failed(e.to_string())));
+    window.on_action(move |action| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        if w.get_busy() {
+            return;
+        }
+        acted.store(true, std::sync::atomic::Ordering::Release);
+        let request = Request {
+            control: control.clone(),
+            source: PathBuf::from(w.get_source().as_str()),
+            destination: PathBuf::from(w.get_destination().as_str()),
+            archive: PathBuf::from(w.get_archive().as_str()),
+            password: zeroize::Zeroizing::new(w.get_password().to_string()),
+            candidate: Arc::clone(&candidate),
+        };
+        let owner = Owner::of(w.window());
+        let sender = sender.clone();
+        w.set_busy(true);
+        w.set_status("".into());
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                request
+                    .carry_out(action, owner)
+                    .unwrap_or_else(|error| Update::Failed(error_text(&error))),
+            );
         });
     });
+    keep_open_while_busy(&window);
     let selected = Rc::new(RefCell::new(None));
     let returned = Rc::clone(&selected);
     let weak = window.as_weak();
@@ -164,6 +137,8 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
         };
         while let Ok(update) = receiver.try_recv() {
             w.set_busy(false);
+            // What closing said while busy no longer holds.
+            w.set_status("".into());
             match update {
                 Update::Ready(storage, info) => {
                     w.set_status(
@@ -187,6 +162,12 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 Update::Failed(error) => {
                     w.set_status(tr!("未切换数据位置：{}", error).into());
                     w.set_upgrade(false);
+                    // A switch that failed has used the checked dataset up.
+                    w.set_ready(
+                        candidate_for_updates
+                            .lock()
+                            .is_ok_and(|candidate| candidate.is_some()),
+                    );
                 }
                 Update::Canceled => {}
             }
@@ -201,6 +182,153 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
         .borrow_mut()
         .take()
         .ok_or_else(|| anyhow!(tr!("用户关闭了数据恢复窗口；原件仍保留")))
+}
+
+/// Closing the window ends the process, which would cut short what a worker is
+/// writing. While one works, closing only says so.
+fn keep_open_while_busy(window: &RecoveryWindow) {
+    let weak = window.as_weak();
+    window
+        .window()
+        .on_close_requested(move || match weak.upgrade() {
+            Some(window) if window.get_busy() => {
+                window.set_status(tr!("正在处理数据，完成后才能关闭窗口。").into());
+                CloseRequestResponse::KeepWindowShown
+            }
+            _ => CloseRequestResponse::HideWindow,
+        });
+}
+
+/// What the window's fields said when an action started, for its worker.
+struct Request {
+    control: PathBuf,
+    source: PathBuf,
+    destination: PathBuf,
+    archive: PathBuf,
+    password: zeroize::Zeroizing<String>,
+    /// The checked new dataset, once one is ready to switch to.
+    candidate: Arc<Mutex<Option<Storage>>>,
+}
+
+impl Request {
+    fn carry_out(self, action: RecoveryAction, owner: Owner) -> Result<Update> {
+        match action {
+            RecoveryAction::ChooseArchive => Ok(file_dialog::choose_file(owner, false, "zip")?
+                .map_or(Update::Canceled, Update::Archive)),
+            RecoveryAction::Upgrade => self.open_source(),
+            RecoveryAction::Recheck => match Storage::pending_upgrade(&self.source)? {
+                Some(versions) => Ok(Update::Upgrade(upgrade_notice(versions))),
+                None => self.open_source(),
+            },
+            RecoveryAction::UseCandidate => self.use_candidate(),
+            RecoveryAction::RestoreBackup => {
+                self.fill_new_directory(|new| self.restore_backup(new))
+            }
+            RecoveryAction::CreateEmpty => self.fill_new_directory(|new| {
+                Ok(Update::Ready(
+                    Storage::open(&new.destination)?,
+                    tr!("已建立空数据集。原件继续保留在原位置。").into(),
+                ))
+            }),
+            RecoveryAction::Salvage => self.fill_new_directory(|new| self.salvage(new)),
+        }
+    }
+
+    /// Opens the dataset where it is, upgrading it if it needs that.
+    fn open_source(&self) -> Result<Update> {
+        let storage = Storage::open(&self.source)?;
+        if !crate::local_config::resolve(&self.control).is_ok_and(|current| current == self.source)
+        {
+            crate::local_config::publish(&self.control, &self.source)?;
+        }
+        Ok(Update::Opened(storage))
+    }
+
+    fn pause_collector(&self) -> Result<CollectorPause> {
+        std::fs::create_dir_all(&self.control)?;
+        crate::data_ui::pause_collector(&self.control)
+    }
+
+    /// Switches to the new dataset checked before.
+    fn use_candidate(&self) -> Result<Update> {
+        let _collector = self.pause_collector()?;
+        let mut storage = self
+            .candidate
+            .lock()
+            .map_err(|_| anyhow!(tr!("恢复状态不可用")))?
+            .take()
+            .context(tr!("请先校验一个新数据集"))?;
+        storage.set_control_directory(&self.control)?;
+        crate::local_config::publish(&self.control, storage.data_directory())?;
+        Ok(Update::Opened(storage))
+    }
+
+    /// Has `fill` make a dataset in the new directory, which must be empty and
+    /// apart from the original.
+    fn fill_new_directory(
+        &self,
+        fill: impl FnOnce(&NewDirectory) -> Result<Update>,
+    ) -> Result<Update> {
+        let _collector = self.pause_collector()?;
+        let destination = Storage::validate_data_destination(&self.destination)?;
+        let source = Storage::validate_data_destination(&self.source)?;
+        if destination.starts_with(&source) || source.starts_with(&destination) {
+            bail!(tr!("新旧目录必须分开，不能互相包含"));
+        }
+        if destination.exists() && std::fs::read_dir(&destination)?.next().is_some() {
+            bail!(tr!("请选择空的新目录"));
+        }
+        let parent = destination
+            .parent()
+            .context(tr!("新目录无效"))?
+            .to_path_buf();
+        std::fs::create_dir_all(&parent)?;
+        fill(&NewDirectory {
+            destination,
+            source,
+            parent,
+        })
+    }
+
+    fn restore_backup(&self, new: &NewDirectory) -> Result<Update> {
+        crate::data_ui::remember_work_directory(&self.control, &new.parent);
+        let password = (!self.password.is_empty()).then_some(self.password.as_str());
+        let prepared = Storage::prepare_restore(&self.archive, password, &new.parent)?;
+        let mut storage = Storage::open(&new.destination)?;
+        match storage.backup().replace(prepared, true) {
+            // The rules are written where the collector looks once this
+            // dataset is chosen, so here nothing waits for a restart.
+            Err(StorageError::Refused(Refusal::RestoredRulesPending)) => {}
+            replaced => replaced?,
+        }
+        storage.maintenance().verify_integrity()?;
+        Ok(Update::Ready(storage, tr!("备份已恢复并通过校验。").into()))
+    }
+
+    fn salvage(&self, new: &NewDirectory) -> Result<Update> {
+        crate::data_ui::remember_work_directory(&self.control, &new.parent);
+        let (storage, report) = Storage::recover_to_new_directory(&new.source, &new.destination)?;
+        let mut info = tr!(
+            "已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。",
+            report.copied_rows,
+            report.discarded_rows,
+            report.unreadable_tables,
+            report.unavailable_images
+        );
+        if report.retention_unknown {
+            info.push('\n');
+            info.push_str(tr!("原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"));
+        }
+        Ok(Update::Ready(storage, info))
+    }
+}
+
+/// Where a new dataset goes, checked: the directory, the original and the
+/// directory's parent.
+struct NewDirectory {
+    destination: PathBuf,
+    source: PathBuf,
+    parent: PathBuf,
 }
 
 /// Whether the user can create a directory in `parent`. The probe has a fixed

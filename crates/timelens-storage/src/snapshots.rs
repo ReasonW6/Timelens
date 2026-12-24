@@ -454,6 +454,31 @@ impl Snapshots<'_> {
         Ok((inserted == 1).then(|| self.storage.connection.last_insert_rowid()))
     }
 
+    /// Records an omission of every slot on every display, all of them or none.
+    /// Returns how many were not recorded yet.
+    pub fn record_missing_slots(
+        &self,
+        slots_started_utc_ms: &[i64],
+        displays: &[SnapshotDisplay],
+        trigger: SnapshotTrigger,
+        reason: SnapshotMissingReason,
+    ) -> Result<usize> {
+        let transaction = self.storage.connection.unchecked_transaction()?;
+        let mut recorded = 0;
+        for slot in slots_started_utc_ms {
+            for display in displays {
+                if self
+                    .record_missing(*slot, display, trigger, reason)?
+                    .is_some()
+                {
+                    recorded += 1;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(recorded)
+    }
+
     pub fn store(&self, request: &SnapshotStoreRequest) -> Result<i64> {
         validate_slot(
             request.slot_started_utc_ms,

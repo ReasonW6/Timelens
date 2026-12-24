@@ -252,7 +252,7 @@ const STEPS: &[Step] = &[
     ("15-move-failed", |w| {
         let data = w.global::<DataState>();
         data.set_move_message(
-            "目标目录必须为空；V1 不合并数据集
+            "目标目录必须为空；Timelens 不会合并数据
 原来的数据没有改动，Timelens 会继续使用原位置。"
                 .into(),
         );

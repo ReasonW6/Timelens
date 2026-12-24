@@ -4,8 +4,11 @@ use crate::i18n::{tr, trn};
 use crate::{
     AppWindow, CollectionAction, CollectionPage, CollectionState, DataState, Page, RangeState,
     SettingsState, ShellState, SnapshotState, StatsState, StatsTab, UiState, app_icon,
-    format_bytes, format_duration, retention_label, status_ui::show_status,
-    storage_lock::try_lock_storage, timeline_view, ui_model, unix_time_ms,
+    format_bytes, retention_label,
+    status_ui::{self, show_failure},
+    storage_errors::error_text,
+    storage_lock::try_lock_storage,
+    timeline_view, ui_model, unix_time_ms,
 };
 use anyhow::Result;
 use chrono::{Datelike, Local, TimeZone};
@@ -15,7 +18,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
 };
-use timelens_storage::{RetentionPolicy, Storage, TimelineSnapshot};
+use timelens_storage::{Storage, TimelineSnapshot};
 
 pub fn today_state() -> UiState {
     state_for_day(unix_time_ms(), 0).unwrap_or_else(|| UiState::recent_hours(24))
@@ -68,7 +71,9 @@ pub fn install(
             if actions.running() || hours <= 0 {
                 return;
             }
-            *state.borrow_mut() = UiState::recent_hours(i64::from(hours));
+            let mut next = UiState::recent_hours(i64::from(hours));
+            next.selected_identity = state.borrow().selected_identity.clone();
+            *state.borrow_mut() = next;
             if let Some(window) = weak.upgrade() {
                 refresh(&window, &storage, &state);
             }
@@ -93,7 +98,7 @@ pub fn install(
             return;
         };
         let snapshots = window.global::<SnapshotState>();
-        show_status(&window, "");
+        status_ui::clear(&window);
         if page != Page::Snapshots && snapshots.get_selecting() {
             snapshots.invoke_check_all(false);
             snapshots.set_selecting(false);
@@ -151,10 +156,10 @@ pub fn install(
             if let Some(mut next) = parsed {
                 next.selected_identity = state.borrow().selected_identity.clone();
                 *state.borrow_mut() = next;
-                show_status(&w, "");
+                status_ui::clear(&w);
                 refresh(&w, &storage, &state);
             } else {
-                show_status(&w, tr!("请输入有效日期（YYYY-MM-DD），日期不能晚于今天"));
+                show_failure(&w, tr!("请输入有效日期（YYYY-MM-DD），日期不能晚于今天"));
             }
         });
     }
@@ -247,10 +252,10 @@ pub fn install(
                     s.range_ended_utc_ms = end.min(now);
                     s.follow_now = s.calendar_day.is_some() && end > now;
                     drop(s);
-                    show_status(&w, "");
+                    status_ui::clear(&w);
                     refresh(&w, &storage, &state);
                 }
-                Err(message) => show_status(&w, message),
+                Err(message) => show_failure(&w, message),
             }
         });
     }
@@ -296,7 +301,7 @@ pub(crate) fn refresh(
     state: &Rc<RefCell<UiState>>,
 ) {
     if let Err(error) = refresh_timeline(window, storage, state) {
-        show_status(window, tr!("刷新失败：{}", error));
+        show_failure(window, tr!("刷新失败：{}", error_text(&error)));
     }
 }
 
@@ -307,7 +312,7 @@ pub(crate) fn refresh_timeline(
     ui_state: &Rc<RefCell<UiState>>,
 ) -> Result<bool> {
     let settings = window.global::<SettingsState>();
-    let (range_started, range_ended) = {
+    {
         let mut state = ui_state.borrow_mut();
         if state.follow_now && state.calendar_day.is_some() {
             state.range_ended_utc_ms = unix_time_ms().min(state.horizon_ended_utc_ms);
@@ -322,17 +327,12 @@ pub(crate) fn refresh_timeline(
             state.range_started_utc_ms = state.horizon_started_utc_ms;
             state.range_ended_utc_ms = state.horizon_ended_utc_ms;
         }
-        (
-            state.range_started_utc_ms,
-            state.range_ended_utc_ms.min(unix_time_ms()),
-        )
-    };
-    let (snapshot, policy, paused, icon_sources, used, earliest) = {
+    }
+    let (policy, paused, icon_sources, used, earliest) = {
         let Some(storage) = try_lock_storage(storage)? else {
             return Ok(false);
         };
         (
-            storage.timeline().between(range_started, range_ended)?,
             storage.maintenance().retention_policy()?,
             storage.collection().policy()?.paused,
             storage.timeline().icon_sources()?,
@@ -354,35 +354,11 @@ pub(crate) fn refresh_timeline(
         .into(),
     );
     window.global::<CollectionState>().set_paused(paused);
-    render_snapshot(window, ui_state, snapshot, policy);
-    Ok(true)
-}
-
-/// Shows a gathered timeline and the retention policy beside it.
-fn render_snapshot(
-    window: &AppWindow,
-    ui_state: &Rc<RefCell<UiState>>,
-    snapshot: TimelineSnapshot,
-    policy: RetentionPolicy,
-) {
-    let settings = window.global::<SettingsState>();
-    let range_ms = snapshot
-        .range_ended_utc_ms
-        .saturating_sub(snapshot.range_started_utc_ms)
-        .max(1);
-    window.global::<RangeState>().set_label(
-        trn!(
-            snapshot.applications.len(),
-            "选中 {} · {} 个应用",
-            format_duration(range_ms as u64),
-            snapshot.applications.len()
-        )
-        .into(),
-    );
     settings.set_retention_value(retention_label(policy).into());
     settings.set_retention_mib(i32::try_from(policy.max_bytes / (1024 * 1024)).unwrap_or(i32::MAX));
     settings.set_retention_days(policy.days.unwrap_or(0) as i32);
-    render(window, ui_state, &snapshot);
+    render(window, ui_state);
+    Ok(true)
 }
 
 fn local_label(timestamp: i64, format: &str) -> String {
@@ -489,13 +465,14 @@ fn range_title(state: &UiState, now: i64) -> String {
     )
 }
 
-pub fn render(window: &AppWindow, state: &Rc<RefCell<UiState>>, snapshot: &TimelineSnapshot) {
+/// The shared range and the days around it, in words.
+fn render(window: &AppWindow, state: &Rc<RefCell<UiState>>) {
     let range = window.global::<RangeState>();
     let state = state.borrow();
+    let now = unix_time_ms();
     let anchor = state
         .calendar_day
-        .unwrap_or(snapshot.range_ended_utc_ms.saturating_sub(1));
-    let now = unix_time_ms();
+        .unwrap_or(state.range_ended_utc_ms.min(now).saturating_sub(1));
     let now_date = Local::now().date_naive();
     range.set_calendar_date(local_label(anchor, "%Y-%m-%d").into());
     range.set_title(range_title(&state, now).into());

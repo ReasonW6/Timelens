@@ -9,9 +9,10 @@ use std::{
 use anyhow::Result;
 use timelens_storage::{CoverageGap, SnapshotSlot, TimelineSnapshot};
 
-use crate::unix_time_ms;
+use crate::{StatusKind, unix_time_ms};
 
 pub(crate) struct ActionStatus {
+    pub(crate) kind: StatusKind,
     pub(crate) message: String,
     pub(crate) refresh: bool,
 }

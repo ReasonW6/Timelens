@@ -24,9 +24,10 @@ export global ShellState {
     in property <CollectorState> collector-state: CollectorState.waiting;
     out property <color> recording-tone: CollectionState.paused ? Theme.warn-line : root.collector-state == CollectorState.silent ? Theme.danger : root.collector-state == CollectorState.waiting ? Theme.ink-4 : Theme.ok;
 
+    // What the toast says and how it reads. Rust sets both, the kind first.
     in-out property <string> action-status;
+    in property <StatusKind> status-kind;
     in property <bool> action-busy;
-    pure callback status-kind(string) -> StatusKind;
     // The file a status names, or "" when it names none.
     pure callback status-path(string) -> string;
     callback open-folder(string);
@@ -44,7 +45,6 @@ export global RangeState {
     in property <int> selected-ymd;
     in property <bool> is-today;
     in property <bool> can-next-day;
-    in property <string> label;
     in property <string> calendar-date;
     // A page's range set from the timeline, in words; empty otherwise.
     in property <string> origin;
@@ -249,7 +249,7 @@ export global SnapshotState {
     callback delete-checked;
     callback capture-now;
     // A capture finished: what to say, and the slot to select, in ms.
-    callback captured(string, string);
+    callback captured(StatusKind, string, string);
     callback toggle-enabled;
     callback interval-selected(int);
     callback toggle-target;

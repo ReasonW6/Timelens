@@ -9,11 +9,10 @@ use std::{
     thread,
 };
 
-use anyhow::anyhow;
 use slint::{ComponentHandle, Image, Model};
 use timelens_storage::Storage;
 
-use crate::{AppWindow, SnapshotState, SnapshotUiState, snapshot};
+use crate::{AppWindow, SnapshotState, SnapshotUiState, snapshot, storage_lock::lock_storage};
 
 /// Bumped whenever the view moves, so decoding for snapshots no longer in view stops.
 static THUMBNAIL_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -54,37 +53,32 @@ pub(crate) fn load_thumbnails(
     thread::spawn(move || {
         let current = || THUMBNAIL_GENERATION.load(Ordering::Acquire) == generation;
         for slot_id in wanted {
-            let pixels = snapshot::run_heavy_task(|| {
-                if !current() {
-                    return Ok(None);
-                }
-                let image = storage
-                    .lock()
-                    .map_err(|_| anyhow!("storage lock poisoned"))?
-                    .snapshots()
-                    .load_image(slot_id)?;
-                snapshot::decode_thumbnail(&image.webp).map(Some)
-            });
-            match pixels {
-                Ok(Some(pixels)) => {
-                    let identity = slot_id.to_string();
-                    let _ = window.upgrade_in_event_loop(move |window| {
-                        let rows = window.global::<SnapshotState>().get_snapshots();
-                        if let Some((index, mut row)) = rows
-                            .iter()
-                            .enumerate()
-                            .find(|(_, row)| row.identity == identity)
-                        {
-                            row.thumb = Image::from_rgb8(pixels);
-                            rows.set_row_data(index, row);
-                        }
-                    });
-                }
-                // A newer view took over.
-                Ok(None) => return,
-                // The tile keeps its placeholder; opening it reports the error.
-                Err(_) => {}
+            // A newer view took over.
+            if !current() {
+                return;
             }
+            // Small and one at a time, so a capture or a cleanup need not wait
+            // for a screenful of these, nor these for a backup to finish.
+            let pixels = lock_storage(&storage)
+                .and_then(|storage| Ok(storage.snapshots().load_image(slot_id)?))
+                .and_then(|image| snapshot::decode_thumbnail(&image.webp));
+            // Without them the tile keeps its placeholder; opening it reports
+            // the error.
+            let Ok(pixels) = pixels else {
+                continue;
+            };
+            let identity = slot_id.to_string();
+            let _ = window.upgrade_in_event_loop(move |window| {
+                let rows = window.global::<SnapshotState>().get_snapshots();
+                if let Some((index, mut row)) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.identity == identity)
+                {
+                    row.thumb = Image::from_rgb8(pixels);
+                    rows.set_row_data(index, row);
+                }
+            });
         }
     });
 }

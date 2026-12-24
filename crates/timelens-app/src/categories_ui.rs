@@ -1,6 +1,8 @@
 //! Application categories: their names and colors, and the settings page that
 //! edits them and their folder rules.
 use crate::i18n::{tr, trn};
+use crate::status_ui::{show_failure, show_result};
+use crate::storage_errors::error_text;
 use crate::{AppWindow, CategoryItem, CategoryState};
 use anyhow::{Result, anyhow};
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
@@ -146,7 +148,7 @@ fn apply(
     let storage = match crate::storage_lock::lock_storage_now(storage) {
         Ok(storage) => storage,
         Err(error) => {
-            state.set_status(tr!("保存失败：{}", error).into());
+            show_failure(window, tr!("保存失败：{}", error_text(&error)));
             return;
         }
     };
@@ -156,14 +158,15 @@ fn apply(
             crate::trend_ui::invalidate();
             // The change is saved even when reading it back fails.
             match show(&storage) {
-                Ok(()) => state.set_status(message.into()),
-                Err(error) => {
-                    state.set_status(tr!("{}，但重新读取分类失败：{}", message, error).into())
-                }
+                Ok(()) => show_result(window, message),
+                Err(error) => show_failure(
+                    window,
+                    tr!("{}，但重新读取分类失败：{}", message, error_text(&error)),
+                ),
             }
         }
         Ok(None) => {}
-        Err(error) => state.set_status(tr!("保存失败：{}", error).into()),
+        Err(error) => show_failure(window, tr!("保存失败：{}", error_text(&error))),
     }
 }
 
@@ -217,7 +220,7 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
             if let Err(error) =
                 crate::storage_lock::lock_storage_now(&storage).and_then(|storage| show(&storage))
             {
-                state.set_status(tr!("读取分类失败：{}", error).into());
+                show_failure(&window, tr!("读取分类失败：{}", error_text(&error)));
             }
         });
     }
@@ -306,20 +309,19 @@ pub fn install(window: &AppWindow, storage: Arc<Mutex<Storage>>) {
             return;
         }
         state.set_busy(true);
+        let owner = crate::file_dialog::Owner::of(window.window());
         let weak = window.as_weak();
         let storage = storage.clone();
         // The picker waits for the user, so it runs off the UI thread.
         std::thread::spawn(move || {
-            let chosen = crate::data_ui::choose_folder(tr!("选择要归入分类的目录"));
+            let chosen = crate::file_dialog::choose_folder(owner, tr!("选择要归入分类的目录"));
             let _ = weak.upgrade_in_event_loop(move |window| {
                 window.global::<CategoryState>().set_busy(false);
                 let folder = match chosen {
                     Ok(Some(folder)) => folder,
                     Ok(None) => return,
                     Err(error) => {
-                        window
-                            .global::<CategoryState>()
-                            .set_status(tr!("保存失败：{}", error).into());
+                        show_failure(&window, tr!("保存失败：{}", error_text(&error)));
                         return;
                     }
                 };

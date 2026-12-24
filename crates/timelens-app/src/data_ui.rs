@@ -1,7 +1,12 @@
 use crate::background::with_storage;
 use crate::i18n::{tr, trn};
+use crate::status_ui::{self, show_failure, show_result};
+use crate::storage_errors::error_text;
 use crate::storage_lock::lock_storage;
-use crate::{AppWindow, DataAction, DataState, MovePhase, SnapshotUiState};
+use crate::{
+    AppWindow, DataAction, DataState, MovePhase, SnapshotUiState,
+    file_dialog::{self, Owner},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::TimeZone;
 use slint::ComponentHandle;
@@ -30,159 +35,6 @@ pub fn dataset_changed() {
     crate::snapshot::wake_scheduler();
 }
 
-pub fn choose_file(save: bool, extension: &str) -> Result<Option<PathBuf>> {
-    choose_named(save, extension, None)
-}
-
-/// Like `choose_file`, offering `name` as the file name when saving.
-pub fn choose_named(save: bool, extension: &str, name: Option<&str>) -> Result<Option<PathBuf>> {
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let mut path = vec![0_u16; 32768];
-    let (kind, open_title, save_title, default_name) = match extension {
-        "exe" => (tr!("应用程序"), tr!("选择要设置规则的应用程序"), "", ""),
-        "zip" => (
-            tr!("Timelens 备份"),
-            tr!("选择 Timelens 备份"),
-            tr!("保存备份"),
-            tr!("Timelens 备份"),
-        ),
-        "webp" => (
-            tr!("WebP 图片"),
-            tr!("选择图片"),
-            tr!("导出快照"),
-            tr!("Timelens 快照"),
-        ),
-        "json" => (
-            tr!("JSON 文件"),
-            tr!("选择文件"),
-            tr!("导出统计"),
-            tr!("Timelens 统计"),
-        ),
-        "csv" => (
-            tr!("CSV 表格"),
-            tr!("选择文件"),
-            tr!("导出统计"),
-            tr!("Timelens 统计"),
-        ),
-        _ => (
-            tr!("Timelens 文件"),
-            tr!("选择文件"),
-            tr!("导出 Timelens 文件"),
-            "Timelens",
-        ),
-    };
-    if save {
-        let name = name.map_or_else(
-            || {
-                format!(
-                    "{default_name} {}",
-                    chrono::Local::now().format("%Y-%m-%d %H-%M")
-                )
-            },
-            str::to_owned,
-        );
-        for (index, c) in format!("{name}.{extension}").encode_utf16().enumerate() {
-            path[index] = c;
-        }
-    }
-    let filter: Vec<u16> = format!("{kind} (*.{extension})\0*.{extension}\0\0")
-        .encode_utf16()
-        .collect();
-    let ext: Vec<u16> = extension.encode_utf16().chain(Some(0)).collect();
-    let title: Vec<u16> = if save { save_title } else { open_title }
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as u32,
-        lpstrFilter: filter.as_ptr(),
-        lpstrDefExt: ext.as_ptr(),
-        lpstrTitle: title.as_ptr(),
-        Flags: OFN_NOCHANGEDIR
-            | OFN_PATHMUSTEXIST
-            | OFN_EXPLORER
-            | if save { 0 } else { OFN_FILEMUSTEXIST },
-        ..Default::default()
-    };
-    // SAFETY: `dialog` points at the path, filter, extension and title buffers, which all outlive the call, and `nMaxFile` is the path buffer's length.
-    let okay = unsafe {
-        if save {
-            GetSaveFileNameW(&mut dialog)
-        } else {
-            GetOpenFileNameW(&mut dialog)
-        }
-    };
-    if okay == 0 {
-        // SAFETY: Takes no arguments and returns the last common-dialog error code.
-        let code = unsafe { CommDlgExtendedError() };
-        if code != 0 {
-            bail!(tr!("文件选择窗口失败：{}", code));
-        }
-        return Ok(None);
-    }
-    let chosen = PathBuf::from(String::from_utf16(
-        &path[..path.iter().position(|c| *c == 0).unwrap_or(path.len())],
-    )?);
-    // Exports never overwrite: a name already taken gets a number instead.
-    if save && chosen.exists() {
-        let stem = chosen
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let free = (2..1000)
-            .map(|number| chosen.with_file_name(format!("{stem} ({number}).{extension}")))
-            .find(|candidate| !candidate.exists())
-            .context(tr!("同名文件太多，请换一个文件名"))?;
-        return Ok(Some(free));
-    }
-    Ok(Some(chosen))
-}
-/// Ask for a folder with the system folder picker, titled `title`.
-pub(crate) fn choose_folder(title: &str) -> Result<Option<PathBuf>> {
-    use windows::{
-        Win32::{
-            Foundation::ERROR_CANCELLED,
-            System::Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree,
-            },
-            UI::Shell::{
-                FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-                IFileOpenDialog, SIGDN_FILESYSPATH,
-            },
-        },
-        core::{HRESULT, HSTRING},
-    };
-    // SAFETY: Initializes COM for this dialog thread; an existing initialization is fine.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    // SAFETY: COM is initialized on this thread and the CLSID is a static GUID.
-    let dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
-            .context(tr!("无法打开文件夹选择窗口"))?;
-    // SAFETY: `dialog` is a live COM interface on this thread; the options are plain flags.
-    unsafe {
-        dialog.SetOptions(
-            dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
-        )?;
-        dialog.SetTitle(&HSTRING::from(title))?;
-    }
-    // SAFETY: `dialog` is a live COM interface on this thread; no owner window is needed.
-    if let Err(error) = unsafe { dialog.Show(None) } {
-        if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-            return Ok(None);
-        }
-        bail!(tr!("文件夹选择窗口失败：{}", error));
-    }
-    // SAFETY: `dialog` is a live COM interface whose Show succeeded, so it has a result.
-    let name = unsafe { dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)? };
-    // SAFETY: GetDisplayName returned a NUL-terminated string that stays allocated until the free below.
-    let text = unsafe { name.to_string() };
-    // SAFETY: `name` was allocated with CoTaskMemAlloc, is freed once and not used again.
-    unsafe { CoTaskMemFree(Some(name.0.cast())) };
-    Ok(Some(PathBuf::from(text?)))
-}
 /// The directory a move fills: the chosen one when it is empty or new, or a
 /// Timelens folder inside it, so any existing folder can be picked.
 fn move_target(chosen: &str) -> Result<PathBuf> {
@@ -237,11 +89,17 @@ pub fn pause_collector(directory: &Path) -> Result<CollectorPause> {
     let absent = SingleInstanceGuard::acquire_collector().ok();
     let request = directory.join(COLLECTOR_RESET_REQUEST_FILE);
     let paused = directory.join(COLLECTOR_RESET_PAUSED_FILE);
-    let mut f = fs::OpenOptions::new()
+    let mut f = match fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&request)
-        .context(tr!("另一个数据维护操作正在进行"))?;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(tr!("另一个数据维护操作正在进行"))
+        }
+        Err(error) => return Err(error).context(tr!("无法请求采集器暂停")),
+    };
     f.write_all(b"replace-dataset")?;
     f.sync_all()?;
     let guard = CollectorPause {
@@ -264,9 +122,13 @@ enum Update {
     Path(PathBuf),
     Folder(PathBuf),
     Ready(String),
-    Done(String),
+    BackedUp(String),
+    /// The dataset was replaced where it is; its location stays.
+    Restored(String),
+    Exported(String),
     Checked(String),
-    Failed(String),
+    /// What was asked for, and why it failed.
+    Failed(DataAction, String),
     Canceled,
     Progress(f32, String),
     /// The message, and the data location it moved to.
@@ -453,7 +315,7 @@ pub fn install(
         // Backups and restores each have their own password field.
         let password = if action == DataAction::CreateBackup {
             if g.get_password() != g.get_password_again() {
-                g.set_status(tr!("两次输入的备份密码不一致").into());
+                show_failure(&w, tr!("两次输入的备份密码不一致"));
                 return;
             }
             g.get_password()
@@ -493,7 +355,7 @@ pub fn install(
                 Ok(())
             })();
             if let Err(e) = result {
-                g.set_status(tr!("无法进入恢复：{}", e).into());
+                show_failure(&w, tr!("无法进入恢复：{}", error_text(&e)));
             }
             return;
         }
@@ -502,7 +364,8 @@ pub fn install(
         let wake = w.as_weak();
         let stage = stage.clone();
         g.set_busy(true);
-        g.set_status("".into());
+        status_ui::clear(&w);
+        let owner = Owner::of(w.window());
         if action == DataAction::Move {
             g.set_move_progress(0.0);
             g.set_move_step(tr!("正在准备…").into());
@@ -516,16 +379,17 @@ pub fn install(
                     Some(password.as_str())
                 };
                 match action {
-                    DataAction::ChooseBackup => {
-                        Ok(choose_file(false, "zip")?.map_or(Update::Canceled, Update::Path))
+                    DataAction::ChooseBackup => Ok(file_dialog::choose_file(owner, false, "zip")?
+                        .map_or(Update::Canceled, Update::Path)),
+                    DataAction::ChooseFolder => {
+                        Ok(file_dialog::choose_folder(owner, tr!("选择数据的新位置"))?
+                            .map_or(Update::Canceled, Update::Folder))
                     }
-                    DataAction::ChooseFolder => Ok(choose_folder(tr!("选择数据的新位置"))?
-                        .map_or(Update::Canceled, Update::Folder)),
                     DataAction::CreateBackup => {
-                        let Some(path) = choose_file(true, "zip")? else {
+                        let Some(path) = file_dialog::choose_file(owner, true, "zip")? else {
                             return Ok(Update::Canceled);
                         };
-                        crate::snapshot::run_heavy_task(|| {
+                        crate::heavy_task::run(|| {
                             let parent = {
                                 let mut s = lock_storage(&storage)?;
                                 s.backup().export(
@@ -543,7 +407,7 @@ pub fn install(
                                 .context(tr!("备份已写出，但回读校验没有通过"))?
                                 .info;
                             let bytes = fs::metadata(&path).map_or(0, |m| m.len());
-                            Ok(Update::Done(trn!(
+                            Ok(Update::BackedUp(trn!(
                                 info.files.len(),
                                 "备份已创建并通过校验 · {} 个文件 · {}，已导出到 {}",
                                 info.files.len(),
@@ -552,7 +416,7 @@ pub fn install(
                             )))
                         })
                     }
-                    DataAction::CheckBackup => crate::snapshot::run_heavy_task(|| {
+                    DataAction::CheckBackup => crate::heavy_task::run(|| {
                         let parent = stage_parent(&*lock_storage(&storage)?);
                         let prepared = Storage::prepare_restore(&path, password, &parent)?;
                         let created = chrono::Local
@@ -586,7 +450,7 @@ pub fn install(
                             .map_err(|_| anyhow!(tr!("恢复锁不可用")))?
                             .take()
                             .context(tr!("请先重新校验备份"))?;
-                        crate::snapshot::run_heavy_task(|| {
+                        crate::heavy_task::run(|| {
                             let directory =
                                 lock_storage(&storage)?.control_directory().to_path_buf();
                             let _collector = pause_collector(&directory)?;
@@ -597,10 +461,12 @@ pub fn install(
                     }
                     DataAction::ExportSnapshot => {
                         let id = slot.context(tr!("请先在快照面板选择一张可用图片"))?;
-                        let Some(path) = choose_named(true, "webp", slot_name.as_deref())? else {
+                        let Some(path) =
+                            file_dialog::choose_named(owner, true, "webp", slot_name.as_deref())?
+                        else {
                             return Ok(Update::Canceled);
                         };
-                        crate::snapshot::run_heavy_task(|| {
+                        crate::heavy_task::run(|| {
                             let bytes = lock_storage(&storage)?.snapshots().load_image(id)?.webp;
                             let mut file = fs::OpenOptions::new()
                                 .create_new(true)
@@ -608,7 +474,7 @@ pub fn install(
                                 .open(&path)?;
                             file.write_all(&bytes)?;
                             file.sync_all()?;
-                            Ok(Update::Done(tr!("快照已导出到 {}", path.display())))
+                            Ok(Update::Exported(tr!("快照已导出到 {}", path.display())))
                         })
                     }
                     DataAction::VerifyIntegrity => with_storage(&storage, |storage| {
@@ -622,7 +488,7 @@ pub fn install(
                         let moved = (|| {
                             let target =
                                 Storage::validate_data_destination(&move_target(&destination)?)?;
-                            crate::snapshot::run_heavy_task(|| {
+                            crate::heavy_task::run(|| {
                                 let control =
                                     lock_storage(&storage)?.control_directory().to_path_buf();
                                 remember_work_directory(&control, &target);
@@ -661,7 +527,7 @@ pub fn install(
                             Ok((message, location)) => Update::Moved(message, location),
                             Err(error) => Update::MoveFailed(tr!(
                                 "{}\n原来的数据没有改动，Timelens 会继续使用原位置。",
-                                format!("{error:#}")
+                                error_text(&error)
                             )),
                         })
                     }
@@ -670,7 +536,7 @@ pub fn install(
                     }
                 }
             })();
-            let update = result.unwrap_or_else(|e| Update::Failed(e.to_string()));
+            let update = result.unwrap_or_else(|e| Update::Failed(action, error_text(&e)));
             let _ = sender.send(update);
             updates_ready(&wake);
         });
@@ -680,70 +546,96 @@ pub fn install(
         let Some(w) = weak.upgrade() else {
             return;
         };
-        let g = w.global::<DataState>();
         while let Ok(update) = receiver.try_recv() {
-            if !matches!(update, Update::Progress(..)) {
-                g.set_busy(false);
-            }
-            match update {
-                Update::Progress(fraction, label) => {
-                    g.set_move_progress(fraction);
-                    g.set_move_step(label.into());
-                }
-                Update::Moved(message, location) => {
-                    g.set_move_progress(1.0);
-                    g.set_move_message(message.into());
-                    g.set_move_phase(MovePhase::Moved);
-                    g.set_destination("".into());
-                    g.set_current_directory(location.into());
-                }
-                Update::MoveFailed(message) => {
-                    g.set_move_message(message.into());
-                    g.set_move_phase(MovePhase::Failed);
-                }
-                Update::Folder(path) => {
-                    g.set_destination(path.to_string_lossy().into_owned().into());
-                }
-                Update::Path(path) => {
-                    g.set_archive(path.to_string_lossy().into_owned().into());
-                    g.set_restore_ready(false);
-                    g.set_restore_info("".into());
-                    // A chosen backup is checked straight away.
-                    g.invoke_action(DataAction::CheckBackup);
-                }
-                Update::Checked(message) => {
-                    g.set_integrity(message.into());
-                    g.set_status(tr!("完整性与外键检查通过").into());
-                }
-                Update::Ready(info) => {
-                    g.set_restore_info(info.into());
-                    g.set_restore_ready(true);
-                    g.set_replace_confirmed(false);
-                }
-                Update::Done(message) => {
-                    // A restore replaces the dataset where it is; the location stays.
-                    g.set_status(message.into());
-                    g.set_restore_ready(false);
-                    g.set_password("".into());
-                    g.set_password_again("".into());
-                    g.set_sensitive_confirmed(false);
-                }
-                Update::Failed(message) => {
-                    g.set_status(tr!("操作失败：{}", message).into());
-                    g.set_restore_ready(false);
-                }
-                Update::Canceled => {}
-            }
+            apply_update(&w, update);
         }
     });
+}
+
+/// Shows what a worker sent.
+fn apply_update(w: &AppWindow, update: Update) {
+    let g = w.global::<DataState>();
+    if !matches!(update, Update::Progress(..)) {
+        g.set_busy(false);
+    }
+    match update {
+        Update::Progress(fraction, label) => {
+            g.set_move_progress(fraction);
+            g.set_move_step(label.into());
+        }
+        Update::Moved(message, location) => {
+            g.set_move_progress(1.0);
+            g.set_move_message(message.into());
+            g.set_move_phase(MovePhase::Moved);
+            g.set_destination("".into());
+            g.set_current_directory(location.into());
+        }
+        Update::MoveFailed(message) => {
+            g.set_move_message(message.into());
+            g.set_move_phase(MovePhase::Failed);
+        }
+        Update::Folder(path) => {
+            g.set_destination(path.to_string_lossy().into_owned().into());
+        }
+        Update::Path(path) => {
+            g.set_archive(path.to_string_lossy().into_owned().into());
+            forget_checked_backup(&g);
+            // A chosen backup is checked straight away.
+            g.invoke_action(DataAction::CheckBackup);
+        }
+        Update::Checked(message) => {
+            g.set_integrity(message.into());
+            show_result(w, tr!("完整性与外键检查通过"));
+        }
+        Update::Ready(info) => {
+            g.set_restore_info(info.into());
+            g.set_restore_ready(true);
+            g.set_replace_confirmed(false);
+        }
+        Update::BackedUp(message) => {
+            show_result(w, message);
+            forget_backup_password(&g);
+            g.set_sensitive_confirmed(false);
+        }
+        Update::Restored(message) => {
+            show_result(w, message);
+            forget_checked_backup(&g);
+            g.set_restore_password("".into());
+        }
+        Update::Exported(message) => show_result(w, message),
+        Update::Failed(action, message) => {
+            show_failure(w, tr!("操作失败：{}", message));
+            match action {
+                // The password stays for another try: a wrong one is corrected
+                // there, and a restore that failed starts with checking again.
+                DataAction::CheckBackup | DataAction::Restore => forget_checked_backup(&g),
+                DataAction::CreateBackup => forget_backup_password(&g),
+                _ => {}
+            }
+        }
+        Update::Canceled => {}
+    }
+}
+
+/// Takes back what a checked backup allowed. What the check said goes with it,
+/// as it would now read as a failure.
+fn forget_checked_backup(g: &DataState) {
+    g.set_restore_ready(false);
+    g.set_restore_info("".into());
+}
+
+/// Passwords do not stay in their fields once the backup they were for ended.
+fn forget_backup_password(g: &DataState) {
+    g.set_password("".into());
+    g.set_password_again("".into());
 }
 
 /// What to say about a restore: one that is only waiting for a restart worked.
 fn restored(replaced: timelens_storage::Result<()>) -> Result<Update> {
     match replaced {
-        Ok(()) => Ok(Update::Done(tr!("数据集已恢复。").into())),
+        Ok(()) => Ok(Update::Restored(tr!("数据集已恢复。").into())),
         Err(error @ StorageError::Refused(Refusal::RestoredRulesPending)) => {
-            Ok(Update::Done(error.to_string()))
+            Ok(Update::Restored(error.to_string()))
         }
         Err(error) => Err(error.into()),
     }
@@ -763,9 +655,50 @@ mod tests {
         let refused = |refusal| Err(StorageError::Refused(refusal));
         assert!(matches!(
             restored(refused(Refusal::RestoredRulesPending)),
-            Ok(Update::Done(_))
+            Ok(Update::Restored(_))
         ));
         assert!(restored(refused(Refusal::Quarantined)).is_err());
+    }
+
+    #[test]
+    fn only_checking_or_restoring_changes_what_a_checked_backup_shows() {
+        let drawn = crate::window_tests::Drawn::new();
+        let w = &drawn.window;
+        let g = w.global::<DataState>();
+        let check = || {
+            g.set_restore_password("secret".into());
+            g.set_password("other".into());
+            g.set_password_again("other".into());
+            apply_update(w, Update::Ready("checked".into()));
+        };
+        let shown = || {
+            (
+                g.get_restore_ready(),
+                g.get_restore_info().to_string(),
+                g.get_restore_password().to_string(),
+                g.get_password().to_string(),
+            )
+        };
+        let state = |ready, info: &str, restore: &str, backup: &str| {
+            (ready, info.into(), restore.into(), backup.into())
+        };
+        check();
+        apply_update(w, Update::Exported("a.webp".into()));
+        apply_update(w, Update::Failed(DataAction::VerifyIntegrity, "x".into()));
+        apply_update(w, Update::Canceled);
+        assert_eq!(shown(), state(true, "checked", "secret", "other"));
+        apply_update(w, Update::BackedUp("a.zip".into()));
+        assert_eq!(shown(), state(true, "checked", "secret", ""));
+        // Restored, nothing that was checked is left to read as a failure.
+        check();
+        apply_update(w, Update::Restored("done".into()));
+        assert_eq!(shown(), state(false, "", "", "other"));
+        // A wrong password stays to be corrected.
+        check();
+        apply_update(w, Update::Failed(DataAction::CheckBackup, "wrong".into()));
+        assert_eq!(shown(), state(false, "", "secret", "other"));
+        apply_update(w, Update::Failed(DataAction::CreateBackup, "full".into()));
+        assert_eq!(shown().3, "");
     }
 
     #[test]

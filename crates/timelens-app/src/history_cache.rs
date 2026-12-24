@@ -307,7 +307,7 @@ fn publish(window: &AppWindow, state: &mut HistoryState) {
         .is_some_and(|offset| state.days.contains_key(&offset))
     {
         state.paging.jump = None;
-        show_status(window, tr!("这一天没有记录"));
+        crate::status_ui::show_result(window, tr!("这一天没有记录"));
     }
     state.paging.layout = layout;
     // Replaced only when changed, like the rows: see `same_item`.
@@ -566,6 +566,21 @@ pub(super) fn search(
     restart_search(&mut state, query);
     publish(window, &mut state);
     request(window, storage, &mut state);
+}
+
+/// Shows names and icons read since the rows were made. A search goes by names,
+/// so it starts over.
+pub(super) fn names_arrived(
+    window: &AppWindow,
+    storage: &Arc<Mutex<Storage>>,
+    state: &Rc<RefCell<HistoryState>>,
+) {
+    let query = state.borrow().query.clone();
+    if query.trim().is_empty() {
+        publish(window, &mut state.borrow_mut());
+    } else {
+        search(window, storage, state, &query);
+    }
 }
 
 /// The request in flight is kept: its worker cannot be stopped, so replacing it
