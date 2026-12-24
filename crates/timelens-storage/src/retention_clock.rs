@@ -12,11 +12,20 @@
 //! | has kept to a new time for a day | the clock, now trusted |
 //! | jumps again before that | as ahead or behind, with the day starting over |
 //! | goes back to the trusted time | the clock, as if nothing had happened |
+//! | jumped while the computer slept or was off for over a day | as ahead or behind |
 //!
 //! While the app runs, the time since the computer started tells whether the clock
-//! kept going or was set, sleep included. After a restart only what the clock said
-//! before is known: a day more at most passes for time off, and a doubted time that
-//! is a day old by then has held.
+//! kept going or was set. For time asleep it tells nothing: on waking, Windows takes
+//! the time from the hardware clock and moves the time since the start on by the same
+//! amount, so when that clock is wrong, both are. `QueryInterruptTime` is moved like
+//! this too, as may be `QueryPerformanceCounter` and with it `Instant`, depending on
+//! the computer; `QueryUnbiasedInterruptTime` is not, but leaves sleep out and cannot
+//! say how long it was.
+//!
+//! Awake, the app reads the clock at least every hour. So more than a day between two
+//! readings was sleep, and is taken like a restart, after which only what the clock
+//! said before is known: a day more at most passes for time off, and a doubted time
+//! that is a day old by then has held.
 
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -36,6 +45,8 @@ pub(crate) struct Readings {
 /// What is known only while the app runs, by the time since the computer started.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Watch {
+    /// When the clock was last read.
+    read_at: Option<i64>,
     /// When the trusted and the doubted time were read.
     trusted_at: Option<i64>,
     doubted_at: Option<i64>,
@@ -48,6 +59,10 @@ pub(crate) struct Watch {
 impl Watch {
     /// Takes a reading of the clock, and says by what time things expire.
     pub(crate) fn read(&mut self, readings: &mut Readings, now: i64, uptime: i64) -> i64 {
+        if self.read_at.is_some_and(|at| uptime - at > DAY_MS) {
+            *self = Self::default();
+        }
+        self.read_at = Some(uptime);
         let trusted = *readings.trusted.get_or_insert(now);
         if in_step(trusted, self.trusted_at, now, uptime) {
             return self.trust(readings, now, uptime);
@@ -155,10 +170,17 @@ mod tests {
     fn a_clock_in_step_is_gone_by() {
         check(
             "running",
-            &[(None, 0, 0, 0), (Some(1), 1, 1, 1), (Some(72), 73, 73, 73)],
+            &[
+                (None, 0, 0, 0),
+                (Some(1), 1, 1, 1),
+                (Some(24), 25, 25, 25),
+                (Some(24), 49, 49, 49),
+            ],
         );
-        // Asleep for two weeks: the time since the start went on as well.
-        check("asleep", &[(None, 0, 0, 0), (Some(336), 336, 336, 336)]);
+        check(
+            "asleep overnight",
+            &[(None, 0, 0, 0), (Some(12), 12, 12, 12)],
+        );
         check("off overnight", &[(None, 0, 0, 0), (None, 12, 12, 12)]);
     }
 
@@ -173,11 +195,22 @@ mod tests {
             ],
         );
         check(
-            "set right after days",
+            "set right within a day",
             &[
                 (None, 0, 0, 0),
                 (Some(1), -YEAR, -YEAR, 0),
-                (Some(70), 71, 71, 71),
+                (Some(22), 23, 23, 23),
+            ],
+        );
+        // By then it was believed, so the right time has to hold in its turn.
+        check(
+            "set right after more than a day",
+            &[
+                (None, 0, 0, 0),
+                (Some(1), -YEAR, -YEAR, 0),
+                (Some(24), DAY - YEAR, DAY - YEAR, DAY - YEAR),
+                (Some(1), 26, 2 * DAY - YEAR, DAY - YEAR),
+                (Some(24), 50, 50, 50),
             ],
         );
         check(
@@ -303,6 +336,77 @@ mod tests {
         );
     }
 
+    /// Hours asleep are those the clock moved by, right or wrong, as Windows moves
+    /// the time since the start by the same.
+    #[test]
+    fn a_clock_that_jumps_in_sleep_is_not_believed_for_the_sleep_it_makes_up() {
+        check(
+            "wakes a year ahead",
+            &[
+                (None, 0, 0, 0),
+                (Some(1), 1, 1, 1),
+                (Some(YEAR), YEAR + 1, 1 + DAY, 1),
+                (Some(1), YEAR + 2, 1 + 2 * DAY, 1),
+                (Some(22), YEAR + 24, 1 + 3 * DAY, 1),
+                (Some(1), YEAR + 25, YEAR + 25, YEAR + 25),
+            ],
+        );
+        check(
+            "wakes a year ahead and is set right",
+            &[
+                (None, 0, 0, 0),
+                (Some(YEAR), YEAR, DAY, 0),
+                (Some(1), 9, 9, 9),
+                (Some(1), 10, 10, 10),
+            ],
+        );
+        // Only the time doubted before it slept has held, as after a restart.
+        check(
+            "wakes a year further ahead",
+            &[
+                (None, 0, 0, 0),
+                (Some(1), 10 * DAY, DAY, 0),
+                (Some(YEAR), 10 * DAY + YEAR, 11 * DAY, 10 * DAY),
+                (Some(0), 10 * DAY + YEAR, 11 * DAY, 10 * DAY),
+            ],
+        );
+        // The time since the start cannot go back, so then it leaves the sleep out, and
+        // the right time is doubted for a day, to no effect.
+        check(
+            "wakes a year behind",
+            &[
+                (None, 0, 0, 0),
+                (Some(1), -YEAR, -YEAR, 0),
+                (Some(1), 9, 9, 0),
+                (Some(24), 33, 33, 33),
+            ],
+        );
+        check(
+            "wakes less than a day ahead",
+            &[(None, 0, 0, 0), (Some(23), 23, 23, 23)],
+        );
+        // It may as well have slept that long, and is caught up with within a day.
+        check(
+            "asleep for two weeks",
+            &[
+                (None, 0, 0, 0),
+                (Some(14 * DAY), 14 * DAY, DAY, 0),
+                (Some(1), 14 * DAY + 1, 2 * DAY, 0),
+                (Some(23), 15 * DAY, 15 * DAY, 15 * DAY),
+            ],
+        );
+        check(
+            "asleep every weekend",
+            &[
+                (None, 0, 0, 0),
+                (Some(60), 60, DAY, 0),
+                (Some(24), 84, 84, 84),
+                (Some(24), 108, 108, 108),
+                (Some(60), 168, 108 + DAY, 108),
+            ],
+        );
+    }
+
     #[test]
     fn a_computer_left_off_is_caught_up_with() {
         check(
@@ -323,7 +427,6 @@ mod tests {
                 (Some(1), 15 * DAY, 15 * DAY, 15 * DAY),
             ],
         );
-        // Never further behind than the time between two starts.
         check(
             "on every three days",
             &[
@@ -331,6 +434,19 @@ mod tests {
                 (None, 3 * DAY, DAY, 0),
                 (None, 6 * DAY, 4 * DAY, 3 * DAY),
                 (None, 9 * DAY, 7 * DAY, 6 * DAY),
+            ],
+        );
+        // On for less than an hour each day, it may be some days late, but no later as
+        // time goes on.
+        check(
+            "on for a moment about every day",
+            &[
+                (None, 0, 0, 0),
+                (None, 25, 24, 0),
+                (None, 48, 24, 0),
+                (None, 73, 49, 25),
+                (None, 96, 49, 25),
+                (None, 121, 97, 73),
             ],
         );
     }
@@ -344,15 +460,20 @@ mod tests {
                 .wrapping_add(1);
             i64::try_from(state >> 33).unwrap() % below
         };
-        for _ in 0..500 {
+        for round in 0..500 {
             let mut readings = Readings::default();
             let mut watch = Watch::default();
             watch.read(&mut readings, T, 0);
+            // Every other time it slept first, and woke to any time within two years.
+            let slept = (round % 2) * (1_441 + random(730 * 1_440)) * 60_000;
             for minute in 1..20 * 60 {
-                // The right time, or any within two years of it.
+                // The time it woke to or started with, or any within a year of it.
                 let wrong = random(4) * (random(730 * 1_440) - 365 * 1_440) * 60_000;
-                let expiry =
-                    watch.read(&mut readings, T + minute * 60_000 + wrong, minute * 60_000);
+                let expiry = watch.read(
+                    &mut readings,
+                    T + slept + minute * 60_000 + wrong,
+                    slept + minute * 60_000,
+                );
                 let most = T + minute * 60_000 + (1 + minute / 60) * DAY_MS;
                 assert!(expiry <= most, "{} hours", (expiry - T) / HOUR_MS);
             }

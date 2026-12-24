@@ -738,7 +738,8 @@ fn shortened(before: Option<u32>, after: Option<u32>) -> bool {
     after.is_some_and(|after| before.is_none_or(|before| after < before))
 }
 
-/// Milliseconds since the computer started, those it slept included.
+/// Milliseconds since the computer started, those it slept included as far as Windows
+/// can tell (see `retention_clock`).
 fn uptime_ms() -> i64 {
     // SAFETY: takes nothing and cannot fail.
     let uptime = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
