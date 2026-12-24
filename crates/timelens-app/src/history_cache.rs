@@ -34,6 +34,8 @@ pub(super) struct Paging {
     pending: Option<mpsc::Receiver<anyhow::Result<Loaded>>>,
     inflight: Vec<i32>,
     epoch: u64,
+    /// Names changed that the search under way may have gone by.
+    renamed: bool,
     date: Option<NaiveDate>,
     today_requested: Option<Instant>,
     jump: Option<i32>,
@@ -498,6 +500,7 @@ pub(super) fn refresh(
         state.paging.queued.clear();
         state.paging.inflight.clear();
     }
+    search_new_names(&mut state);
     if state.loaded < 0 {
         state.loaded = 1;
         state.horizon = state.horizon.max(1);
@@ -569,18 +572,31 @@ pub(super) fn search(
 }
 
 /// Shows names and icons read since the rows were made. A search goes by names,
-/// so it starts over once they are all in.
+/// so it is done again, but only once they are all in and it has got through:
+/// each few days it reads may bring up applications not met before.
 pub(super) fn names_arrived(
     window: &AppWindow,
     storage: &Arc<Mutex<Storage>>,
     state: &Rc<RefCell<HistoryState>>,
     renamed: bool,
 ) {
-    let query = state.borrow().query.clone();
-    if query.trim().is_empty() || !renamed {
-        publish(window, &mut state.borrow_mut());
-    } else {
-        search(window, storage, state, &query);
+    let mut state = state.borrow_mut();
+    state.paging.renamed |= renamed;
+    search_new_names(&mut state);
+    publish(window, &mut state);
+    request(window, storage, &mut state);
+}
+
+/// Searches again by names that changed, unless days are still being read.
+fn search_new_names(state: &mut HistoryState) {
+    if state.query.trim().is_empty() {
+        state.paging.renamed = false;
+    } else if state.paging.renamed
+        && state.paging.pending.is_none()
+        && state.paging.queue.is_empty()
+    {
+        let query = state.query.clone();
+        restart_search(state, &query);
     }
 }
 
@@ -589,6 +605,7 @@ pub(super) fn names_arrived(
 /// discards its result, and the next request starts once it ends.
 fn restart_search(state: &mut HistoryState, query: &str) {
     state.query = query.to_owned();
+    state.paging.renamed = false;
     state.paging.epoch = state.paging.epoch.wrapping_add(1);
     state.paging.inflight.clear();
     state.paging.queue.clear();
@@ -689,6 +706,35 @@ mod tests {
             &snapshot,
             None,
         ))
+    }
+
+    #[test]
+    fn new_names_are_searched_once_the_search_got_through() {
+        let mut state = HistoryState::new();
+        state.horizon = 40;
+        state.loaded = 1;
+        state.days.insert(0, day(0));
+        restart_search(&mut state, "fixture");
+        let epoch = state.paging.epoch;
+        for _ in 0..3 {
+            state.paging.renamed = true;
+            search_new_names(&mut state);
+        }
+        // Days are still to be read: what was found so far stays.
+        assert!(!state.paging.queue.is_empty());
+        assert_eq!(state.paging.epoch, epoch);
+        state.paging.queue.clear();
+        let (_sender, receiver) = mpsc::channel();
+        state.paging.pending = Some(receiver);
+        search_new_names(&mut state);
+        assert_eq!(state.paging.epoch, epoch);
+        state.paging.pending = None;
+        search_new_names(&mut state);
+        assert_eq!(state.paging.epoch, epoch + 1);
+        // Once is enough, as the names are known by now.
+        state.paging.queue.clear();
+        search_new_names(&mut state);
+        assert_eq!(state.paging.epoch, epoch + 1);
     }
 
     #[test]

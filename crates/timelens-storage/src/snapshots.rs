@@ -219,7 +219,10 @@ impl Storage {
         self.data_directory.join(SNAPSHOT_DIRECTORY)
     }
 
-    fn existing_slot_id(
+    /// The slot already recorded with an image, or with one since cleaned up. An
+    /// omission does not count: it was recorded while the clock was ahead, and
+    /// the image taken now that the slot's time has come takes its place.
+    fn stored_slot_id(
         &self,
         slot_started_utc_ms: i64,
         display_key: &str,
@@ -228,7 +231,8 @@ impl Storage {
         self.connection
             .query_row(
                 "SELECT slot_id FROM snapshot_slots
-                 WHERE slot_started_utc_ms = ?1 AND display_key = ?2 AND trigger = ?3",
+                 WHERE slot_started_utc_ms = ?1 AND display_key = ?2 AND trigger = ?3
+                   AND result != 'missing'",
                 params![slot_started_utc_ms, display_key, trigger.as_str()],
                 |row| row.get(0),
             )
@@ -454,6 +458,19 @@ impl Snapshots<'_> {
         Ok((inserted == 1).then(|| self.storage.connection.last_insert_rowid()))
     }
 
+    /// Forgets scheduled omissions put down to sleep that start after `after`, up
+    /// to and including `until`: the clock was ahead when they were recorded.
+    pub fn forget_sleep_omissions(&self, after: i64, until: i64) -> Result<()> {
+        self.storage.ensure_writable()?;
+        self.storage.connection.execute(
+            "DELETE FROM snapshot_slots
+             WHERE slot_started_utc_ms > ?1 AND slot_started_utc_ms <= ?2
+               AND trigger = 'scheduled' AND result = 'missing' AND missing_reason = 'sleep'",
+            params![after, until],
+        )?;
+        Ok(())
+    }
+
     /// Records an omission of every slot on every display, all of them or none.
     /// Returns how many were not recorded yet.
     pub fn record_missing_slots(
@@ -495,7 +512,7 @@ impl Snapshots<'_> {
                 "snapshot image request is invalid",
             ));
         }
-        if let Some(existing) = self.storage.existing_slot_id(
+        if let Some(existing) = self.storage.stored_slot_id(
             request.slot_started_utc_ms,
             &request.display.key,
             request.trigger,
@@ -661,6 +678,40 @@ mod tests {
         assert!(!policy.capture_all_displays);
         assert_eq!(policy.retention_days, Some(7));
         assert_eq!(policy.max_bytes, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn an_image_takes_the_place_of_an_omission_but_of_no_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let snapshots = storage.snapshots();
+        let slot = 1_700_000_100_000;
+        let request = |marker| SnapshotStoreRequest {
+            slot_started_utc_ms: slot,
+            captured_at_utc_ms: slot + 10,
+            display: display(),
+            pixel_width: 32,
+            pixel_height: 24,
+            trigger: SnapshotTrigger::Scheduled,
+            webp: test_webp(32, 24, marker),
+        };
+        // Recorded while the clock was ahead, before the slot's time came.
+        snapshots
+            .record_missing_slots(
+                &[slot, slot + 60_000],
+                &[display()],
+                SnapshotTrigger::Scheduled,
+                SnapshotMissingReason::Sleep,
+            )
+            .unwrap();
+        let stored = snapshots.store(&request(1)).unwrap();
+        let slots = snapshots.list_slots(slot, slot + 120_000, 10).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.iter().filter(|slot| slot.success).count(), 1);
+        let image = snapshots.load_image(stored).unwrap();
+        assert_eq!(snapshots.store(&request(2)).unwrap(), stored);
+        assert_eq!(snapshots.load_image(stored).unwrap().webp, image.webp);
+        assert_eq!(snapshots.count_slots(slot, slot + 120_000).unwrap(), (1, 1));
     }
 
     #[test]

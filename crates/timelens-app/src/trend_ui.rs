@@ -5,7 +5,8 @@ use crate::i18n::{tr, trn};
 use crate::timeline_view::{local_datetime_at, resolve_local_boundary};
 use crate::{
     AppWindow, AppsScope, Page, ShellState, StatsState, StatsTab, TrendBar, TrendCategory,
-    TrendPart, TrendState, UiState, status_ui::show_failure, storage_errors::error_text, ui_model,
+    TrendPart, TrendState, UiState, status_ui::show_read_failure, storage_errors::error_text,
+    ui_model,
 };
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Timelike};
 use slint::{Color, ComponentHandle, Model, ModelRc};
@@ -191,6 +192,7 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
         return;
     }
     let storage = Arc::clone(storage);
+    let read_from = Arc::clone(&storage);
     let weak = window.as_weak();
     std::thread::spawn(move || {
         let now = crate::unix_time_ms();
@@ -233,7 +235,11 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
                     window.global::<TrendState>().set_loading(false);
                     render(&window, View::failed());
                     if !told {
-                        show_failure(&window, tr!("读取趋势失败：{}", error_text(&error)));
+                        show_read_failure(
+                            &window,
+                            &read_from,
+                            tr!("读取趋势失败：{}", error_text(&error)),
+                        );
                     }
                 }
                 Err(_) => {}

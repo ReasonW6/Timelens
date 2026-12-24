@@ -35,6 +35,17 @@ pub(crate) struct SnapshotUiState {
     pub(crate) pending_select: Option<i64>,
 }
 
+impl SnapshotUiState {
+    /// Forgets what was listed, but not where the grid is scrolled: it stays
+    /// there and says so only once that changes.
+    pub(crate) fn forget_listed(&mut self) {
+        *self = Self {
+            visible: self.visible,
+            ..Self::default()
+        };
+    }
+}
+
 pub(crate) struct UiState {
     pub(crate) horizon_started_utc_ms: i64,
     pub(crate) horizon_ended_utc_ms: i64,

@@ -477,8 +477,8 @@ fn install_capture(
         };
         if restore_after.take() {
             let _ = window_chrome::show_and_activate(&window);
-        } else if !window.window().is_visible() {
-            // Taken from the tray: the hidden window cannot show the result.
+        } else if !status_ui::seen(&window) {
+            // Taken from the tray: the window out of sight cannot show the result.
             tray::show_message(
                 tr!("Timelens 快照"),
                 message.to_string(),

@@ -1,11 +1,12 @@
 //! The window's toast and links: how a status reads, the file it names, and
 //! pages opened in the browser.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Mutex};
 
 use slint::{ComponentHandle, SharedString};
+use timelens_storage::Storage;
 
-use crate::{AppWindow, SettingsState, ShellState, StatusKind};
+use crate::{AppWindow, DataState, SettingsState, ShellState, StatusKind};
 
 /// The toast's and the about page's callbacks.
 pub(crate) fn install(window: &AppWindow) {
@@ -56,6 +57,23 @@ pub(crate) fn show_failure_anywhere(window: &AppWindow, message: String) {
     show_failure(window, message);
 }
 
+/// Says that reading something to show failed, unless the dataset has stopped:
+/// until the restart or recovery the user was told to do reading may fail, and
+/// saying so every time would only cover that up.
+pub(crate) fn show_read_failure(
+    window: &AppWindow,
+    storage: &Mutex<Storage>,
+    message: impl Into<SharedString>,
+) {
+    let stopped = match storage.try_lock() {
+        Ok(storage) => storage.quarantine().is_some(),
+        Err(_) => window.global::<DataState>().get_recovery_needed(),
+    };
+    if !stopped {
+        show_failure(window, message);
+    }
+}
+
 /// Takes the toast away.
 pub(crate) fn clear(window: &AppWindow) {
     show(window, StatusKind::Result, "");
@@ -96,6 +114,27 @@ fn open_in_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_does_not_cover_what_a_stopped_dataset_asks_for() {
+        let drawn = crate::window_tests::Drawn::new();
+        let window = &drawn.window;
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Mutex::new(Storage::open(directory.path()).unwrap());
+        let said = || window.global::<ShellState>().get_action_status();
+        show_read_failure(window, &storage, "unread");
+        assert_eq!(said(), "unread");
+        show_failure(window, "recover");
+        // Told to recover, while a long task holds the storage.
+        window.global::<DataState>().set_recovery_needed(true);
+        let held = storage.lock().unwrap();
+        show_read_failure(window, &storage, "unread");
+        assert_eq!(said(), "recover");
+        drop(held);
+        // Recovered since: failures count again.
+        show_read_failure(window, &storage, "unread");
+        assert_eq!(said(), "unread");
+    }
 
     #[test]
     fn status_path_finds_the_exported_file_in_any_language() {

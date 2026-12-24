@@ -27,7 +27,11 @@ pub(crate) fn load_thumbnails(
     storage: &Arc<Mutex<Storage>>,
     state: &SnapshotUiState,
 ) {
-    let (first, last) = state.visible.unwrap_or(FIRST_SCREEN);
+    let (first, last) = state
+        .visible
+        // A list that got shorter leaves nothing to show there.
+        .filter(|(first, _)| *first < state.slots.len())
+        .unwrap_or(FIRST_SCREEN);
     let screen = last.saturating_sub(first) + 1;
     let kept = first.saturating_sub(screen)..=last.saturating_add(screen);
     let rows = window.global::<SnapshotState>().get_snapshots();

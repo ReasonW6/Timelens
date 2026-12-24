@@ -347,6 +347,15 @@ impl Storage {
                 hash,
             )?;
         }
+        // Only an omission can be there; see `stored_slot_id`.
+        tx.execute(
+            "DELETE FROM snapshot_slots WHERE slot_started_utc_ms=? AND display_key=? AND trigger=? AND result='missing'",
+            params![
+                request.slot_started_utc_ms,
+                request.display.key,
+                request.trigger.as_str()
+            ],
+        )?;
         tx.execute("INSERT INTO snapshot_slots (
             slot_started_utc_ms,captured_at_utc_ms,display_key,display_x,display_y,display_width,display_height,
             orientation_degrees,pixel_width,pixel_height,blob_id,trigger,capture_method,result,missing_reason,timeline_started_utc_ms,timeline_ended_utc_ms)

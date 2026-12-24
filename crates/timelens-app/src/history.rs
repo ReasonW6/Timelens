@@ -23,7 +23,7 @@ use crate::{
     AppWindow, DayAnchor, HistoryItem, ItemAction, Page, Participant, RangeOrigin, SegmentRow,
     ShareSlice, ShellState, StackApp, TimelineState, UiState, app_icon, format_duration,
     grouped_count, refresh_timeline,
-    status_ui::show_failure,
+    status_ui::{show_failure, show_read_failure},
     storage_errors::error_text,
     timeline_view::{self, ActivityEntry, ParticipantRole, Unrecorded},
     ui_model, unix_time_ms,
@@ -1154,7 +1154,11 @@ pub fn install(
             if let Some(window) = weak.upgrade()
                 && let Err(error) = paging::refresh(&window, &storage, &state)
             {
-                show_failure(&window, tr!("读取历史失败：{}", error_text(&error)));
+                show_read_failure(
+                    &window,
+                    &storage,
+                    tr!("读取历史失败：{}", error_text(&error)),
+                );
             }
         });
     }

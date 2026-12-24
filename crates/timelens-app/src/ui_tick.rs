@@ -192,10 +192,12 @@ impl UiTick {
     fn gather_statistics(&self, window: &AppWindow) {
         apps_ui::request_apps(window, &self.storage, &self.ui_state);
         trend_ui::request(window, &self.storage, &self.ui_state.borrow());
-        if let Err(error) = apps_ui::poll_apps(window, &self.ui_state)
-            && !self.stopped()
-        {
-            show_failure(window, tr!("读取应用统计失败：{}", error_text(&error)));
+        if let Err(error) = apps_ui::poll_apps(window, &self.ui_state) {
+            status_ui::show_read_failure(
+                window,
+                &self.storage,
+                tr!("读取应用统计失败：{}", error_text(&error)),
+            );
         }
         let state = self.ui_state.borrow();
         let scope = apps_ui::apps_scope(window, &state);
@@ -270,7 +272,7 @@ impl UiTick {
             return false;
         }
         self.data_generation = data_ui::data_generation();
-        *self.snapshot_state.borrow_mut() = SnapshotUiState::default();
+        self.snapshot_state.borrow_mut().forget_listed();
         snapshot_ui::clear_snapshot_preview(window);
         snapshots.set_selected_index(-1);
         snapshots.set_detail(tr!("数据已变更，请重新选择快照").into());
@@ -285,7 +287,7 @@ impl UiTick {
         if !self.relabel_pending.take() {
             return false;
         }
-        *self.snapshot_state.borrow_mut() = SnapshotUiState::default();
+        self.snapshot_state.borrow_mut().forget_listed();
         snapshots.set_selected_index(-1);
         snapshots.set_detail("".into());
         // The trend's words and preset names follow the language too.
@@ -348,15 +350,12 @@ impl UiTick {
             Ok(true) => self.ui_refresh.refreshed(Instant::now()),
             // Storage is busy with a long task; try again on a later tick.
             Ok(false) => {}
-            // Until the restart or recovery it was told to do, reading may fail;
-            // saying so every time would only cover that up.
-            Err(_) if self.stopped() => {}
-            Err(error) => show_failure(window, tr!("刷新失败：{}", error_text(&error))),
+            Err(error) => status_ui::show_read_failure(
+                window,
+                &self.storage,
+                tr!("刷新失败：{}", error_text(&error)),
+            ),
         }
-    }
-
-    fn stopped(&self) -> bool {
-        self.stopped_by(Quarantine::KeyUnconfirmed) || self.stopped_by(Quarantine::Damaged)
     }
 
     fn stopped_by(&self, reason: Quarantine) -> bool {

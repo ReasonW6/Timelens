@@ -126,6 +126,10 @@ component BarChart inherits VerticalLayout {
                         root.hovered = -1;
                     }
                 }
+                // Also within the bar, once the arrow keys went elsewhere.
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.move { root.hovered = index; }
+                }
             }
         }
     }
