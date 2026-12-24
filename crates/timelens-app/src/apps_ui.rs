@@ -160,7 +160,7 @@ pub(crate) fn request_apps(
         let now = unix_time_ms();
         let result = lock_storage(&storage).and_then(|storage| {
             let snapshot = match scope {
-                AppsScope::All => Arc::new(storage.timeline().between(1, now)?),
+                AppsScope::All => Arc::new(storage.timeline().all_until(now)?),
                 AppsScope::Range(start, end) => storage
                     .timeline()
                     .cached(start, end.min(now).max(start + 1))?,

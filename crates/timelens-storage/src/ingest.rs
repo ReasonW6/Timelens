@@ -200,58 +200,74 @@ fn close_stale_runs(
     // Open activity ends at its run's last event. A new run that begins earlier than
     // that means the clock went back; ending the old activity where the new run
     // begins keeps the repeated span from being counted twice.
-    transaction.execute(
-        "UPDATE window_state_intervals AS states SET
-            ended_utc_ms = MAX(states.started_utc_ms, MIN(?1, (
-                SELECT runs.last_observed_utc_ms
-                FROM window_instances AS instances
-                JOIN collector_runs AS runs ON runs.run_id = instances.run_id
-                WHERE instances.instance_id = states.window_instance_id
-            ))),
-            ended_monotonic_ms = MAX(states.started_monotonic_ms, (
-                SELECT runs.last_monotonic_ms - MAX(0, runs.last_observed_utc_ms - ?1)
-                FROM window_instances AS instances
-                JOIN collector_runs AS runs ON runs.run_id = instances.run_id
-                WHERE instances.instance_id = states.window_instance_id
-            ))
-         WHERE ended_utc_ms IS NULL",
-        params![resumed_at_utc_ms],
-    )?;
-    transaction.execute(
-        "UPDATE window_instances SET
-            closed_utc_ms = MAX(opened_utc_ms, MIN(?1, (
-                SELECT last_observed_utc_ms FROM collector_runs
-                WHERE collector_runs.run_id = window_instances.run_id
-            ))),
-            closed_monotonic_ms = MAX(opened_monotonic_ms, (
-                SELECT last_monotonic_ms - MAX(0, last_observed_utc_ms - ?1)
-                FROM collector_runs
-                WHERE collector_runs.run_id = window_instances.run_id
-            ))
-         WHERE closed_utc_ms IS NULL",
-        params![resumed_at_utc_ms],
-    )?;
-    transaction.execute(
-        "UPDATE tray_background_intervals AS tray SET
-            ended_utc_ms = MAX(tray.started_utc_ms, MIN(?1, (
-                SELECT last_observed_utc_ms FROM collector_runs
-                WHERE collector_runs.run_id = tray.start_run_id
-            ))),
-            ended_monotonic_ms = MAX(tray.started_monotonic_ms, (
-                SELECT last_monotonic_ms - MAX(0, last_observed_utc_ms - ?1)
-                FROM collector_runs
-                WHERE collector_runs.run_id = tray.start_run_id
-            ))
-         WHERE ended_utc_ms IS NULL",
-        params![resumed_at_utc_ms],
-    )?;
+    const LEFT_OPEN: [(&str, &str); 3] = [
+        (
+            "SELECT states.state_id, instances.application_identity,
+                    states.started_utc_ms, states.started_monotonic_ms,
+                    runs.last_observed_utc_ms, runs.last_monotonic_ms
+             FROM window_state_intervals AS states
+             JOIN window_instances AS instances
+               ON instances.instance_id = states.window_instance_id
+             JOIN collector_runs AS runs ON runs.run_id = instances.run_id
+             WHERE states.ended_utc_ms IS NULL",
+            "UPDATE window_state_intervals SET ended_utc_ms = ?2, ended_monotonic_ms = ?3
+             WHERE state_id = ?1",
+        ),
+        (
+            "SELECT instances.instance_id, instances.application_identity,
+                    instances.opened_utc_ms, instances.opened_monotonic_ms,
+                    runs.last_observed_utc_ms, runs.last_monotonic_ms
+             FROM window_instances AS instances
+             JOIN collector_runs AS runs ON runs.run_id = instances.run_id
+             WHERE instances.closed_utc_ms IS NULL",
+            "UPDATE window_instances SET closed_utc_ms = ?2, closed_monotonic_ms = ?3
+             WHERE instance_id = ?1",
+        ),
+        (
+            "SELECT tray.interval_id, tray.application_identity,
+                    tray.started_utc_ms, tray.started_monotonic_ms,
+                    runs.last_observed_utc_ms, runs.last_monotonic_ms
+             FROM tray_background_intervals AS tray
+             JOIN collector_runs AS runs ON runs.run_id = tray.start_run_id
+             WHERE tray.ended_utc_ms IS NULL",
+            "UPDATE tray_background_intervals SET ended_utc_ms = ?2, ended_monotonic_ms = ?3
+             WHERE interval_id = ?1",
+        ),
+    ];
+    for (left_open, end) in LEFT_OPEN {
+        let rows = transaction
+            .prepare(left_open)?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, identity, started, started_monotonic, observed, observed_monotonic) in rows {
+            let last =
+                end_before_deletions(transaction, &identity, observed.min(resumed_at_utc_ms))?;
+            let monotonic = observed_monotonic.saturating_sub(observed.saturating_sub(last));
+            transaction.execute(
+                end,
+                params![id, last.max(started), monotonic.max(started_monotonic)],
+            )?;
+        }
+    }
     if record_restart_gap && resumed_at_utc_ms > last_reliable {
-        transaction.execute(
-            "INSERT INTO data_availability (
-                data_class, status, started_utc_ms, ended_utc_ms, reason
-             ) VALUES ('activity', 'monitoring_gap', ?1, ?2, 'collector_restart')",
-            params![last_reliable, resumed_at_utc_ms],
-        )?;
+        // Neither windows nor input were watched meanwhile.
+        for data_class in ["activity", "input"] {
+            transaction.execute(
+                "INSERT INTO data_availability (
+                    data_class, status, started_utc_ms, ended_utc_ms, reason
+                 ) VALUES (?1, 'monitoring_gap', ?2, ?3, 'collector_restart')",
+                params![data_class, last_reliable, resumed_at_utc_ms],
+            )?;
+        }
     }
     Ok(())
 }
@@ -369,7 +385,7 @@ fn ingest_tray_transition(
     match (kind, open_interval) {
         (TrayTransitionKind::Started, None) => {
             let (started, monotonic) =
-                start_after_deletions(transaction, &transition.application_identity, event)?;
+                start_of_event(transaction, &transition.application_identity, event)?;
             transaction.execute(
                 "INSERT INTO tray_background_intervals (
                     application_identity, process_id, process_started_at_100ns,
@@ -387,11 +403,13 @@ fn ingest_tray_transition(
             )?;
         }
         (TrayTransitionKind::Ended, Some(interval_id)) => {
+            let (ended, monotonic) =
+                end_of_event(transaction, &transition.application_identity, event)?;
             // Ending before it starts, it lies wholly in deleted history.
             if transaction.execute(
                 "DELETE FROM tray_background_intervals
                  WHERE interval_id = ?1 AND started_utc_ms > ?2",
-                params![interval_id, event.observed_at_utc_ms],
+                params![interval_id, ended],
             )? == 1
             {
                 return Ok(());
@@ -403,8 +421,8 @@ fn ingest_tray_transition(
                  WHERE interval_id = ?1",
                 params![
                     interval_id,
-                    event.observed_at_utc_ms,
-                    to_i64(event.monotonic_ms, "monotonic timestamp")?,
+                    ended,
+                    monotonic,
                     run_id,
                     to_i64(sequence, "sequence")?
                 ],
@@ -474,16 +492,17 @@ fn ingest_input_minute(
     // which took the application with it: it must not reject the collector's
     // run. An application missing for any other reason still rejects the batch.
     let deleted = match &minute.focused_application_identity {
-        Some(identity) => transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deleted_application_stretches
-             WHERE application_identity = ?1 AND started_utc_ms <= ?2
-               AND ended_utc_ms >= ?2 + 60000)
-             OR (NOT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)
-                 AND EXISTS(SELECT 1 FROM deleted_application_stretches
-                     WHERE application_identity = ?1))",
-            params![identity, minute.minute_started_at_utc_ms],
-            |row| row.get::<_, bool>(0),
-        )?,
+        Some(identity) => {
+            let started = minute.minute_started_at_utc_ms;
+            start_after_deletions(transaction, identity, started)? >= started + 60_000
+                || transaction.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM applications WHERE identity = ?1)
+                     AND EXISTS(SELECT 1 FROM deleted_application_stretches
+                         WHERE application_identity = ?1)",
+                    params![identity],
+                    |row| row.get::<_, bool>(0),
+                )?
+        }
         None => false,
     };
     if !minute.anonymous_only {
@@ -762,8 +781,7 @@ fn open_window_instance(
             "window opened while the same sensor handle is already open".to_owned(),
         ));
     }
-    let (opened, monotonic) =
-        start_after_deletions(transaction, &window.application_identity, event)?;
+    let (opened, monotonic) = start_of_event(transaction, &window.application_identity, event)?;
     transaction.execute(
         "INSERT INTO window_instances (
             run_id, sensor_window_id, process_id, process_started_at_100ns,
@@ -823,7 +841,8 @@ fn update_window_instance(
         window.virtual_desktop_id.clone(),
     );
     if previous != current {
-        close_window_state(transaction, open.instance_id, event)?;
+        let (ended, monotonic) = end_of_event(transaction, &window.application_identity, event)?;
+        close_window_state(transaction, open.instance_id, ended, monotonic)?;
         insert_window_state(
             transaction,
             open.instance_id,
@@ -848,14 +867,15 @@ fn close_window_instance(
             StorageError::InvalidBatch("window close has no open instance".to_owned())
         })?;
     validate_open_window(window, &open)?;
-    close_window_state(transaction, open.instance_id, event)?;
+    let (closed, monotonic) = end_of_event(transaction, &window.application_identity, event)?;
+    close_window_state(transaction, open.instance_id, closed, monotonic)?;
     // Closing before it opens, it lies wholly in deleted history.
     if transaction.execute(
         "DELETE FROM window_instances
          WHERE instance_id = ?1 AND opened_utc_ms > ?2
            AND NOT EXISTS (SELECT 1 FROM window_state_intervals
                WHERE window_instance_id = window_instances.instance_id)",
-        params![open.instance_id, event.observed_at_utc_ms],
+        params![open.instance_id, closed],
     )? == 1
     {
         return Ok(());
@@ -868,8 +888,8 @@ fn close_window_instance(
          WHERE instance_id = ?1 AND closed_utc_ms IS NULL",
         params![
             open.instance_id,
-            event.observed_at_utc_ms,
-            to_i64(event.monotonic_ms, "monotonic timestamp")?,
+            closed,
+            monotonic,
             to_i64(sequence, "sequence")?
         ],
     )?;
@@ -889,8 +909,7 @@ fn insert_window_state(
     event: &CollectorEvent,
     window: &WindowObservation,
 ) -> Result<()> {
-    let (started, monotonic) =
-        start_after_deletions(transaction, &window.application_identity, event)?;
+    let (started, monotonic) = start_of_event(transaction, &window.application_identity, event)?;
     transaction.execute(
         "INSERT INTO window_state_intervals (
             window_instance_id, started_utc_ms, started_monotonic_ms,
@@ -915,25 +934,20 @@ fn insert_window_state(
 fn close_window_state(
     transaction: &Transaction<'_>,
     instance_id: i64,
-    event: &CollectorEvent,
+    ended_utc_ms: i64,
+    ended_monotonic_ms: i64,
 ) -> Result<()> {
     // Ending before it starts, it lies wholly in deleted history.
     let deleted = transaction.execute(
         "DELETE FROM window_state_intervals
          WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL AND started_utc_ms > ?2",
-        params![instance_id, event.observed_at_utc_ms],
+        params![instance_id, ended_utc_ms],
     )?;
     let changed = deleted
         + transaction.execute(
-            "UPDATE window_state_intervals SET
-            ended_utc_ms = ?2,
-            ended_monotonic_ms = ?3
-         WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL",
-            params![
-                instance_id,
-                event.observed_at_utc_ms,
-                to_i64(event.monotonic_ms, "monotonic timestamp")?
-            ],
+            "UPDATE window_state_intervals SET ended_utc_ms = ?2, ended_monotonic_ms = ?3
+             WHERE window_instance_id = ?1 AND ended_utc_ms IS NULL",
+            params![instance_id, ended_utc_ms, ended_monotonic_ms],
         )?;
     if changed != 1 {
         return Err(StorageError::InvalidBatch(
@@ -947,23 +961,61 @@ fn close_window_state(
 /// user has deleted that time of its history since. Then it starts where the
 /// deletion ends, its monotonic time moved by as much, and what ends before
 /// that is dropped as it ends.
-fn start_after_deletions(
+fn start_of_event(
     transaction: &Transaction<'_>,
     identity: &str,
     event: &CollectorEvent,
 ) -> Result<(i64, i64)> {
     let at = event.observed_at_utc_ms;
     let monotonic = to_i64(event.monotonic_ms, "monotonic timestamp")?;
-    let deleted_until = transaction.query_row(
+    let start = start_after_deletions(transaction, identity, at)?;
+    Ok((start, monotonic.saturating_add(start - at)))
+}
+
+/// Where what `event` saw end of `identity` ends: at the event, unless that time
+/// has been deleted since. Then it ends where the deletion starts, as what was
+/// recorded before the deletion was cut back to there.
+fn end_of_event(
+    transaction: &Transaction<'_>,
+    identity: &str,
+    event: &CollectorEvent,
+) -> Result<(i64, i64)> {
+    let at = event.observed_at_utc_ms;
+    let monotonic = to_i64(event.monotonic_ms, "monotonic timestamp")?;
+    let end = end_before_deletions(transaction, identity, at)?;
+    Ok((end, monotonic.saturating_sub(at - end).max(0)))
+}
+
+/// The first moment from `at` on that is not in history the user deleted of
+/// `identity`. Deletions one after another, or overlapping, count as one.
+fn start_after_deletions(transaction: &Transaction<'_>, identity: &str, at: i64) -> Result<i64> {
+    let mut statement = transaction.prepare(
         "SELECT MAX(ended_utc_ms) FROM deleted_application_stretches
          WHERE application_identity = ?1 AND started_utc_ms <= ?2 AND ended_utc_ms > ?2",
-        params![identity, at],
-        |row| row.get::<_, Option<i64>>(0),
     )?;
-    Ok(match deleted_until {
-        Some(end) => (end, monotonic.saturating_add(end - at)),
-        None => (at, monotonic),
-    })
+    let mut start = at;
+    while let Some(end) =
+        statement.query_row(params![identity, start], |row| row.get::<_, Option<i64>>(0))?
+    {
+        start = end;
+    }
+    Ok(start)
+}
+
+/// The latest moment up to `at` that what happened before it was not deleted, the
+/// counterpart of [`start_after_deletions`].
+fn end_before_deletions(transaction: &Transaction<'_>, identity: &str, at: i64) -> Result<i64> {
+    let mut statement = transaction.prepare(
+        "SELECT MIN(started_utc_ms) FROM deleted_application_stretches
+         WHERE application_identity = ?1 AND started_utc_ms < ?2 AND ended_utc_ms >= ?2",
+    )?;
+    let mut end = at;
+    while let Some(start) =
+        statement.query_row(params![identity, end], |row| row.get::<_, Option<i64>>(0))?
+    {
+        end = start;
+    }
+    Ok(end)
 }
 
 fn bool_i64(value: bool) -> i64 {
@@ -1237,15 +1289,29 @@ mod tests {
         let gaps = storage
             .connection
             .prepare(
-                "SELECT started_utc_ms, ended_utc_ms FROM data_availability
-                 WHERE reason = 'collector_restart' ORDER BY started_utc_ms",
+                "SELECT data_class, started_utc_ms, ended_utc_ms FROM data_availability
+                 WHERE reason = 'collector_restart' ORDER BY data_class",
             )
             .unwrap()
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
             .unwrap()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(gaps, vec![(1_700_000_060_000, 1_700_000_070_000)]);
+        // Neither activity nor input was watched in between.
+        assert_eq!(
+            gaps,
+            ["activity", "input"].map(|class| (
+                class.to_owned(),
+                1_700_000_060_000,
+                1_700_000_070_000
+            ))
+        );
     }
 
     #[test]
@@ -1665,5 +1731,195 @@ mod tests {
         assert_eq!(timeline.applications[0].opened_ms, 1_000);
         assert_eq!(timeline.applications[0].background_ms, 1_000);
         assert!(timeline.applications[0].segments[0].inferred_tray);
+    }
+
+    /// The window of [`window_event`]: its states and itself, as from and until when.
+    fn recorded(storage: &Storage) -> Vec<(i64, Option<i64>)> {
+        storage
+            .connection
+            .prepare(
+                "SELECT started_utc_ms, ended_utc_ms FROM (
+                    SELECT 0 AS kind, started_utc_ms, ended_utc_ms FROM window_state_intervals
+                    UNION ALL
+                    SELECT 1, opened_utc_ms, closed_utc_ms FROM window_instances
+                 ) ORDER BY kind, started_utc_ms",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn what_ends_late_inside_deleted_history_ends_where_the_deletion_starts() {
+        let app = "path:c:\\apps\\private-marker.exe";
+        let base = 1_700_000_000_000;
+        let event = |kind, offset: i64, focused| {
+            window_event(kind, base + offset, offset as u64 + 10, true, focused)
+        };
+        let open_until_deleted = || {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Storage::open(directory.path()).unwrap();
+            storage
+                .ingest()
+                .event_batch(&event_batch(
+                    1,
+                    1,
+                    vec![
+                        event(WindowTransitionKind::Opened, 0, true),
+                        event(WindowTransitionKind::Updated, 1_000, false),
+                    ],
+                ))
+                .unwrap();
+            // Two deletions one after the other, while the window is still open.
+            for (from, to) in [(5_000, 7_000), (7_000, 9_000)] {
+                storage
+                    .connection
+                    .execute(
+                        "INSERT INTO deleted_application_stretches VALUES (?1, ?2, ?3)",
+                        params![app, base + from, base + to],
+                    )
+                    .unwrap();
+            }
+            (directory, storage)
+        };
+
+        // It closed within the later one.
+        let (_directory, storage) = open_until_deleted();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                3,
+                vec![event(WindowTransitionKind::Closed, 8_000, false)],
+            ))
+            .unwrap();
+        assert_eq!(
+            recorded(&storage),
+            [
+                (base, Some(base + 1_000)),
+                (base + 1_000, Some(base + 5_000)),
+                (base, Some(base + 5_000)),
+            ]
+        );
+        let monotonic: i64 = storage
+            .connection
+            .query_row(
+                "SELECT closed_monotonic_ms FROM window_instances",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(monotonic, 5_010);
+
+        // It changed within the earlier one: what follows starts after both.
+        let (_directory, storage) = open_until_deleted();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                3,
+                vec![event(WindowTransitionKind::Updated, 6_000, true)],
+            ))
+            .unwrap();
+        assert_eq!(
+            recorded(&storage),
+            [
+                (base, Some(base + 1_000)),
+                (base + 1_000, Some(base + 5_000)),
+                (base + 9_000, None),
+                (base, None),
+            ]
+        );
+
+        // The collector stopped within them, and the next run ends what it left.
+        let (_directory, storage) = open_until_deleted();
+        storage
+            .connection
+            .execute(
+                "UPDATE collector_runs SET last_observed_utc_ms = ?1, last_monotonic_ms = 8010",
+                [base + 8_000],
+            )
+            .unwrap();
+        let mut next = event(WindowTransitionKind::Opened, 20_000, true);
+        let Some(collector_event::Body::WindowTransition(transition)) = next.body.as_mut() else {
+            unreachable!()
+        };
+        let other = transition.window.as_mut().unwrap();
+        other.application_identity = "path:c:\\apps\\other.exe".into();
+        storage
+            .ingest()
+            .event_batch(&event_batch(2, 1, vec![next]))
+            .unwrap();
+        assert_eq!(
+            recorded(&storage),
+            [
+                (base, Some(base + 1_000)),
+                (base + 1_000, Some(base + 5_000)),
+                (base + 20_000, None),
+                (base, Some(base + 5_000)),
+                (base + 20_000, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_minute_deleted_in_two_parts_stays_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let app = "path:c:\\apps\\private-marker.exe";
+        let minute = 1_699_999_980_000;
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![window_event(
+                    WindowTransitionKind::Opened,
+                    minute,
+                    10,
+                    true,
+                    true,
+                )],
+            ))
+            .unwrap();
+        for (from, to) in [(0, 30_000), (30_000, 60_000)] {
+            storage
+                .connection
+                .execute(
+                    "INSERT INTO deleted_application_stretches VALUES (?1, ?2, ?3)",
+                    params![app, minute + from, minute + to],
+                )
+                .unwrap();
+        }
+        let input = |started: i64| CollectorEvent {
+            observed_at_utc_ms: minute + 120_500,
+            monotonic_ms: 120_510,
+            body: Some(collector_event::Body::InputMinute(InputMinute {
+                minute_started_at_utc_ms: started,
+                local_date: "2023-11-14".into(),
+                focused_application_identity: Some(app.into()),
+                left_click_count: 1,
+                ..Default::default()
+            })),
+        };
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                2,
+                vec![input(minute), input(minute + 60_000)],
+            ))
+            .unwrap();
+        let kept: Vec<i64> = storage
+            .connection
+            .prepare("SELECT minute_started_utc_ms FROM input_minute_buckets")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kept, [minute + 60_000]);
     }
 }

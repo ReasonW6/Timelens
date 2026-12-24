@@ -264,6 +264,7 @@ impl Storage {
         let storage = Storage {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
+            retention_step: Default::default(),
             connection: open_encrypted(&database, &key, false)?.into(),
             data_directory: directory.path().into(),
             control_directory: directory.path().into(),

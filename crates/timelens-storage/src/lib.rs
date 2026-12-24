@@ -22,6 +22,7 @@ mod staging;
 mod timeline;
 mod timeline_cache;
 mod timeline_series;
+mod timeline_totals;
 mod views;
 pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
@@ -129,6 +130,8 @@ pub struct Storage {
     timeline_cache: std::cell::RefCell<timeline_cache::TimelineCache>,
     /// No image key or file is left over from a deletion; retention skips cleanup.
     snapshot_files_settled: std::cell::Cell<bool>,
+    /// When routine cleanups last moved on by the most they may at once.
+    retention_step: std::cell::Cell<Option<std::time::Instant>>,
     connection: GuardedConnection,
     data_directory: PathBuf,
     control_directory: PathBuf,
@@ -163,6 +166,7 @@ impl Storage {
         let storage = Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
+            retention_step: Default::default(),
             connection: connection.into(),
             data_directory: data_directory.to_owned(),
             control_directory: data_directory.to_owned(),
@@ -205,6 +209,7 @@ impl Storage {
         Ok(Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
+            retention_step: Default::default(),
             cipher_version: cipher_version(&connection)?,
             connection: connection.into(),
             data_directory: data_directory.to_owned(),

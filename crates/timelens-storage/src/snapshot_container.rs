@@ -1163,6 +1163,31 @@ pub(crate) mod tests {
         for name in storage.snapshot_container_files().unwrap() {
             fs::remove_file(storage.snapshot_directory().join(name)).unwrap();
         }
+        // Migration 18 replaced indexes, so take it back as a whole.
+        storage
+            .connection
+            .execute_batch(
+                "DROP INDEX window_instances_by_end;
+                 DROP INDEX window_instances_by_start;
+                 DROP INDEX window_states_by_end;
+                 DROP INDEX window_states_by_instance;
+                 DROP INDEX tray_intervals_by_end;
+                 DROP INDEX system_intervals_by_end;
+                 DROP INDEX data_availability_by_start;
+                 DROP INDEX data_availability_by_end;
+                 ALTER TABLE storage_checks DROP COLUMN retention_clock_utc_ms;
+                 CREATE INDEX window_instances_timeline
+                    ON window_instances(opened_utc_ms, closed_utc_ms, application_identity);
+                 CREATE INDEX window_states_timeline
+                    ON window_state_intervals(
+                        started_utc_ms, ended_utc_ms, window_instance_id
+                    );
+                 CREATE INDEX tray_intervals_timeline
+                    ON tray_background_intervals(
+                        started_utc_ms, ended_utc_ms, application_identity
+                    );",
+            )
+            .unwrap();
         storage.connection.execute_batch("DROP TABLE snapshot_slot_days; DROP TABLE snapshot_container_records; DROP TABLE snapshot_containers; DROP TABLE deleted_application_stretches; DROP TABLE application_category_assignments; DROP TABLE application_category_folders; DROP TABLE application_categories; PRAGMA user_version=12;").unwrap();
         // Schema 12 still held the AI tables and stored usage reports that later
         // migrations drop.
