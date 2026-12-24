@@ -17,6 +17,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -32,8 +33,8 @@ use timelens_ipc::{
     trust_peer_directory,
 };
 use timelens_observer::{
-    IdentitySource as ObserverIdentitySource, InputDrain, InputSampleKind, MouseButton,
-    TrayPresence, TrayTransition as ObserverTrayTransition,
+    IdentitySource as ObserverIdentitySource, InputDrain, InputSampleKind, MissedInput,
+    MouseButton, TrayPresence, TrayTransition as ObserverTrayTransition,
     TrayTransitionKind as ObserverTrayTransitionKind, WinEventMonitor, WindowObserver,
     WindowTransition as ObserverWindowTransition, WindowTransitionKind,
 };
@@ -41,10 +42,17 @@ use windows_sys::Win32::System::Time::{
     GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
 };
 
-use crate::{delivery::Wake, spool::PendingSpool};
+use crate::{
+    delivery::Wake,
+    spool::{PendingSpool, is_io_error},
+};
 
 const CORE_NAMES: &[&str] = &["timelens.exe", "Timelens.exe"];
 const MAX_WINDOW_EVENTS_PER_BATCH: usize = 16;
+/// How often, and how far apart, dropping the oldest run of a full spool is tried
+/// again when it fails for a reason that may pass.
+const MAKE_ROOM_RETRIES: u32 = 4;
+const MAKE_ROOM_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const RESET_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RESET_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -180,24 +188,10 @@ fn queue_events(
             .lock()
             .map_err(|_| anyhow::anyhow!("collector spool lock poisoned"))?;
         if !push_making_room(&mut pending, &batch)? {
-            // Not even older runs are left to drop, so this run starts over. With
-            // no telling since when batches were waiting, the core records the
-            // time since the last one it got as a collector restart.
-            let waiting_since = pending.oldest_observed_at_utc_ms().unwrap_or_else(|error| {
-                eprintln!("the full collector spool cannot be read: {error:#}");
-                None
-            });
-            pending.reset()?;
-            drop(pending);
+            // Not even older runs are left to drop, so this run starts over.
             let last = chunk.last().expect("chunks are never empty");
-            let gap = waiting_since.map(|started_at_utc_ms| CollectorEvent {
-                observed_at_utc_ms: last.observed_at_utc_ms,
-                monotonic_ms: last.monotonic_ms,
-                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
-                    started_at_utc_ms: started_at_utc_ms.min(last.observed_at_utc_ms),
-                    reason: MonitoringGapReason::BufferOverflow as i32,
-                })),
-            });
+            let gap = drop_everything(&mut pending, last.observed_at_utc_ms, last.monotonic_ms)?;
+            drop(pending);
             queue_restart_snapshot(
                 spool,
                 collector_run_id,
@@ -226,10 +220,19 @@ fn push_making_room(pending: &mut PendingSpool, batch: &EventBatch) -> Result<bo
         .events
         .first()
         .map_or(0, |event| event.observed_at_utc_ms);
+    let mut retries = MAKE_ROOM_RETRIES;
     while !pending.push(batch)? {
         match pending.evict_oldest_run(&batch.collector_run_id, now) {
             Ok(true) => eprintln!("collector spool is full; dropped its oldest run"),
             Ok(false) => return Ok(false),
+            // Such trouble may pass in a moment, and what waits is worth that.
+            Err(error) if is_io_error(&error) && retries > 0 => {
+                eprintln!(
+                    "the oldest run of the full collector spool cannot be dropped yet: {error:#}"
+                );
+                retries -= 1;
+                thread::sleep(MAKE_ROOM_RETRY_INTERVAL);
+            }
             Err(error) => {
                 eprintln!(
                     "the oldest run of the full collector spool cannot be dropped: {error:#}"
@@ -237,6 +240,54 @@ fn push_making_room(pending: &mut PendingSpool, batch: &EventBatch) -> Result<bo
                 return Ok(false);
             }
         }
+    }
+    Ok(true)
+}
+
+/// Drops all that waits in the spool. Returns the gap over its time, or nothing
+/// when there is no telling since when it waited: the core then records the time
+/// since the last batch it got as a collector restart.
+fn drop_everything(
+    pending: &mut PendingSpool,
+    observed_at_utc_ms: i64,
+    monotonic_ms: u64,
+) -> Result<Option<CollectorEvent>> {
+    let waiting_since = pending.oldest_observed_at_utc_ms().unwrap_or_else(|error| {
+        eprintln!("the full collector spool cannot be read: {error:#}");
+        None
+    });
+    pending.reset()?;
+    Ok(waiting_since.map(|started_at_utc_ms| {
+        input_gap(
+            started_at_utc_ms,
+            observed_at_utc_ms,
+            monotonic_ms,
+            MonitoringGapReason::BufferOverflow,
+        )
+    }))
+}
+
+/// Queues all events of a new run, or returns false when they do not fit.
+fn push_new_run(
+    pending: &mut PendingSpool,
+    collector_run_id: &[u8],
+    next_sequence: &mut u64,
+    events: &[CollectorEvent],
+) -> Result<bool> {
+    *next_sequence = 1;
+    for chunk in events.chunks(MAX_WINDOW_EVENTS_PER_BATCH) {
+        let batch = EventBatch {
+            collector_run_id: collector_run_id.to_vec(),
+            first_sequence: *next_sequence,
+            events: chunk.to_vec(),
+        };
+        let last_sequence = batch.last_sequence()?;
+        if !push_making_room(pending, &batch)? {
+            return Ok(false);
+        }
+        *next_sequence = last_sequence
+            .checked_add(1)
+            .context("collector event sequence overflow")?;
     }
     Ok(true)
 }
@@ -255,7 +306,6 @@ fn queue_restart_snapshot(
     current: CurrentSnapshot<'_>,
 ) -> Result<()> {
     *collector_run_id = new_collector_run_id().context("failed to rotate collector run ID")?;
-    *next_sequence = 1;
     let mut events = Vec::with_capacity(current.windows.len() + current.tray.len() + 1);
     events.extend(opening);
     events.extend(current.windows.iter().map(|window| CollectorEvent {
@@ -284,19 +334,13 @@ fn queue_restart_snapshot(
     let mut pending = spool
         .lock()
         .map_err(|_| anyhow::anyhow!("collector spool lock poisoned"))?;
-    for chunk in events.chunks(MAX_WINDOW_EVENTS_PER_BATCH) {
-        let batch = EventBatch {
-            collector_run_id: collector_run_id.clone(),
-            first_sequence: *next_sequence,
-            events: chunk.to_vec(),
-        };
-        let last_sequence = batch.last_sequence()?;
-        if !push_making_room(&mut pending, &batch)? {
+    if !push_new_run(&mut pending, collector_run_id, next_sequence, &events)? {
+        // The spool is locked, so nothing of the new run has left it yet.
+        let gap = drop_everything(&mut pending, observed_at_utc_ms, monotonic_ms)?;
+        events.splice(..0, gap);
+        if !push_new_run(&mut pending, collector_run_id, next_sequence, &events)? {
             bail!("collector spool cannot fit the restart gap and newest window snapshot");
         }
-        *next_sequence = last_sequence
-            .checked_add(1)
-            .context("collector event sequence overflow")?;
     }
     eprintln!(
         "collector started a new run; queued {} current windows and {} tray applications",
@@ -606,6 +650,11 @@ impl InputAggregator {
         }
     }
 
+    /// Whether all input counted so far has been handed over.
+    fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+
     fn take_new_overflow(&mut self) -> bool {
         if self.overflowed && !self.overflow_reported {
             self.overflow_reported = true;
@@ -735,6 +784,22 @@ fn input_gap(
         body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
             started_at_utc_ms: started_at_utc_ms.min(ended_at_utc_ms),
             reason: reason as i32,
+            ended_at_utc_ms: None,
+        })),
+    }
+}
+
+/// The span a lost input hook left uncounted, reported at `now`. The clock may
+/// have been set since it was measured.
+fn missed_input_gap(missed: MissedInput, now: i64, monotonic_ms: u64) -> CollectorEvent {
+    let ended_at_utc_ms = missed.ended_at_utc_ms.min(now);
+    CollectorEvent {
+        observed_at_utc_ms: now,
+        monotonic_ms,
+        body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+            started_at_utc_ms: missed.started_at_utc_ms.min(ended_at_utc_ms),
+            reason: MonitoringGapReason::InputInterrupted as i32,
+            ended_at_utc_ms: Some(ended_at_utc_ms),
         })),
     }
 }
@@ -1411,6 +1476,110 @@ mod tests {
             panic!("the lost time is not a gap");
         };
         assert_eq!(lost.started_at_utc_ms, 1_000);
+    }
+
+    /// A spool full of old runs, and the events of the last one.
+    fn full_spool(directory: &std::path::Path) -> Arc<Mutex<PendingSpool>> {
+        let mut spool = PendingSpool::open_sized(directory, 32 * 1024).unwrap();
+        for run in 1.. {
+            for sequence in 1..=8 {
+                let batch = EventBatch {
+                    collector_run_id: vec![run; 16],
+                    first_sequence: sequence,
+                    events: vec![system_event(i64::from(run) * 1_000 + sequence as i64)],
+                };
+                if !spool.push(&batch).unwrap() {
+                    return Arc::new(Mutex::new(spool));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_full_spool_that_cannot_be_read_for_a_moment_loses_one_run_and_not_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = full_spool(directory.path());
+        let waiting = spool.lock().unwrap().len();
+        spool.lock().unwrap().failing_reads = MAKE_ROOM_RETRIES;
+        let (wake, _woken) = mpsc::channel();
+        let nothing = CurrentSnapshot {
+            windows: &[],
+            tray: &[],
+        };
+        let (mut id, mut sequence) = (vec![99; 16], 1);
+        let event = system_event(900_000);
+        queue_events(&spool, &wake, &mut id, &mut sequence, &[event], nothing).unwrap();
+        assert_eq!((id, sequence), (vec![99; 16], 2));
+        // Eight batches went; one gap and the new batch came.
+        assert_eq!(spool.lock().unwrap().len(), waiting - 6);
+    }
+
+    #[test]
+    fn a_new_run_starts_even_when_a_full_spool_cannot_be_read_at_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let tray = (1..=40)
+            .map(|process_id| TrayPresence {
+                application_identity: format!("fixture-{process_id}"),
+                process_id,
+                process_started_at_100ns: 1,
+            })
+            .collect::<Vec<_>>();
+        let current = CurrentSnapshot {
+            windows: &[],
+            tray: &tray,
+        };
+        // Reads fail for good, or work again just as everything is dropped.
+        for (failing, gap) in [(u32::MAX, false), (MAKE_ROOM_RETRIES + 1, true)] {
+            let spool = full_spool(directory.path());
+            spool.lock().unwrap().failing_reads = failing;
+            let (mut id, mut sequence) = (vec![99; 16], 7);
+            queue_restart_snapshot(&spool, &mut id, &mut sequence, None, 900_000, 1, current)
+                .unwrap();
+            assert_ne!(id, [99; 16]);
+            assert_eq!(sequence, 41 + u64::from(gap));
+            let mut pending = spool.lock().unwrap();
+            pending.failing_reads = 0;
+            let mut next = 1;
+            while let Some((batch, front)) = pending.front().unwrap() {
+                assert_eq!((&batch.collector_run_id, batch.first_sequence), (&id, next));
+                if next == 1 {
+                    let first = &batch.events[0].body;
+                    assert_eq!(
+                        matches!(first, Some(collector_event::Body::MonitoringGap(lost))
+                        if lost.started_at_utc_ms == 1_001),
+                        gap
+                    );
+                }
+                next = batch.last_sequence().unwrap() + 1;
+                assert!(pending.pop(front).unwrap());
+            }
+            assert_eq!(next, sequence);
+            drop(pending);
+            // The next round starts from an empty file.
+            drop(spool);
+            std::fs::remove_file(directory.path().join(spool::SPOOL_FILE_NAME)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missed_span_never_reaches_past_its_report() {
+        let missed = MissedInput {
+            started_at_utc_ms: 5_000,
+            ended_at_utc_ms: 8_000,
+        };
+        for (now, span) in [
+            (9_000, (5_000, 8_000)),
+            (7_000, (5_000, 7_000)),
+            (4_000, (4_000, 4_000)),
+        ] {
+            let Some(collector_event::Body::MonitoringGap(gap)) =
+                missed_input_gap(missed, now, 1).body
+            else {
+                unreachable!()
+            };
+            assert_eq!((gap.started_at_utc_ms, gap.ended_at_utc_ms.unwrap()), span);
+        }
     }
 
     #[test]

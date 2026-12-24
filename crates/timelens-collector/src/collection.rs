@@ -209,6 +209,20 @@ impl Filter {
             self.activity_kind
         };
         let mut systems = vec![];
+        if (sleeping || discontinuity) && self.system_kind != "active" {
+            // The state so far ends with the last pass; nothing else says what the
+            // time since its last report was. Windows tell that of an active one.
+            let ended = self.last_utc.min(now);
+            let started = self.system_start.min(ended);
+            systems.push(system(
+                &self.system_kind,
+                started,
+                ended,
+                mono,
+                ended.saturating_sub(started) as u64,
+                offset,
+            ));
+        }
         if sleeping || discontinuity {
             systems.push(system(
                 if sleeping {
@@ -360,6 +374,7 @@ fn system(
         collector_event::Body::MonitoringGap(MonitoringGap {
             started_at_utc_ms: start,
             reason: MonitoringGapReason::SessionUnknown as i32,
+            ended_at_utc_ms: None,
         })
     } else {
         collector_event::Body::SystemInterval(SystemInterval {
@@ -706,6 +721,39 @@ mod tests {
         );
         assert_eq!(known.0[0].kind, WindowTransitionKind::Opened);
         assert!(!filter.blocked && filter.resumed);
+    }
+
+    #[test]
+    fn a_state_that_sleep_or_the_clock_cuts_short_is_reported_up_to_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let (raw, tray) = (Arc::new(vec![window()]), Arc::new(vec![]));
+        let gap = format!("gap {}", MonitoringGapReason::SessionUnknown as i32);
+        for (state, reported) in [(SESSION_UNKNOWN, gap.as_str()), ("locked", "locked")] {
+            // Sleep, and then a changed time zone.
+            for (awake, offset, cut) in [(21_000, 60, "sleep"), (61_000, 0, "clock_discontinuity")]
+            {
+                let mut filter = filter(directory.path());
+                filter.session = Some(state);
+                filter.reconcile_at(&raw, &tray, 1_000, 1_000, 60, 1_000, 1_000, false);
+                filter.reconcile_at(&raw, &tray, 21_000, 21_000, 60, 21_000, 21_000, false);
+                let result =
+                    filter.reconcile_at(&raw, &tray, 61_000, 61_000, offset, awake, 61_000, false);
+                assert_eq!(kinds(&result.2), [reported, cut]);
+                assert_eq!(result.2[0].observed_at_utc_ms, 21_000);
+                match &result.2[0].body {
+                    Some(collector_event::Body::MonitoringGap(gap)) => {
+                        assert_eq!(gap.started_at_utc_ms, 1_000);
+                    }
+                    Some(collector_event::Body::SystemInterval(interval)) => {
+                        assert_eq!(
+                            (interval.started_utc_ms, interval.duration_ms),
+                            (1_000, 20_000)
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 
     #[test]

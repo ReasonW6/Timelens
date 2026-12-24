@@ -204,6 +204,7 @@ fn main() -> FixtureResult<()> {
         body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
             started_at_utc_ms: gap_start,
             reason: MonitoringGapReason::BufferOverflow as i32,
+            ended_at_utc_ms: None,
         })),
         ..Default::default()
     });

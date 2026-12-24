@@ -49,9 +49,20 @@ const TRAY_STATE_MAGIC: &[u8; 8] = b"TLTRAY1\0";
 /// rather than the data's.
 pub const UNREADABLE_AFTER: u32 = 5;
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-/// A run takes up at most this share of the spool while it cannot be delivered.
-/// A full spool drops its oldest run, so this is how much is lost at a time.
+/// A run that cannot be delivered goes on as a new one once it takes up this share
+/// of the spool. A full spool drops its oldest run, so this is how much is lost at
+/// a time.
 const RUN_SHARE: u64 = 8;
+
+/// Whether a run should end and go on as a new one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunLength {
+    Short,
+    /// It should, at the next good moment.
+    Long,
+    /// It should at once.
+    Overlong,
+}
 
 pub struct PendingSpool {
     file: File,
@@ -69,6 +80,9 @@ pub struct PendingSpool {
     newest_run_bytes: u64,
     #[cfg(test)]
     stop_before_the_gap_counts: bool,
+    /// How many reads of the front fail from here on.
+    #[cfg(test)]
+    pub failing_reads: u32,
 }
 
 /// Which batch was at the front, to remove that one and no other.
@@ -218,6 +232,8 @@ impl PendingSpool {
                 newest_run_bytes: 0,
                 #[cfg(test)]
                 stop_before_the_gap_counts: false,
+                #[cfg(test)]
+                failing_reads: 0,
             });
         }
         if existing_length != file_bytes {
@@ -251,6 +267,8 @@ impl PendingSpool {
             newest_run_bytes: 0,
             #[cfg(test)]
             stop_before_the_gap_counts: false,
+            #[cfg(test)]
+            failing_reads: 0,
         };
         spool.validate_records()?;
         Ok(spool)
@@ -314,11 +332,17 @@ impl PendingSpool {
             .map(|(batch, total)| (batch, FrontId { id, total })))
     }
 
-    /// Whether `run_id` has piled up enough undelivered batches that it should end
-    /// here and go on as a new run.
-    pub fn run_is_long(&self, run_id: &[u8]) -> bool {
-        self.newest_run == run_id
-            && self.newest_run_bytes.min(self.header.used) >= self.data_capacity / RUN_SHARE
+    /// How much of `run_id` has piled up undelivered.
+    pub fn run_length(&self, run_id: &[u8]) -> RunLength {
+        let waiting = self.newest_run_bytes.min(self.header.used);
+        let share = self.data_capacity / RUN_SHARE;
+        if self.newest_run != run_id || waiting < share {
+            RunLength::Short
+        } else if waiting < 2 * share {
+            RunLength::Long
+        } else {
+            RunLength::Overlong
+        }
     }
 
     /// Makes room by dropping the oldest run, whose batches are of no use without
@@ -346,7 +370,10 @@ impl PendingSpool {
         // first. Should the gap not get there, the core still sees one run end and
         // the next begin, and records the time between as a collector restart.
         self.front_moved();
-        self.commit_header()?;
+        if let Err(error) = self.commit_header() {
+            self.header = before;
+            return Err(error);
+        }
         self.push_front(&EventBatch {
             collector_run_id: new_collector_run_id()?,
             first_sequence: 1,
@@ -356,6 +383,7 @@ impl PendingSpool {
                 body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
                     started_at_utc_ms,
                     reason: MonitoringGapReason::BufferOverflow as i32,
+                    ended_at_utc_ms: None,
                 })),
             }],
         })?;
@@ -527,6 +555,11 @@ impl PendingSpool {
     fn read_front(&mut self) -> Result<Option<(EventBatch, u64)>> {
         if self.header.count == 0 {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if self.failing_reads > 0 {
+            self.failing_reads -= 1;
+            return Err(DecryptionFailure(io::Error::other("injected")).into());
         }
         let (protected, total) = self.read_record(self.header.head, self.header.used)?;
         let plain = unprotect_data(&protected, &self.key)?;
@@ -1221,20 +1254,27 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut spool = small_spool(directory.path());
         let mut sequence = 0;
-        while !spool.run_is_long(&[1; 16]) {
+        while spool.run_length(&[1; 16]) == RunLength::Short {
             sequence += 1;
             assert!(sequence < 20);
             assert!(spool.push(&run_batch(1, sequence, 1)).unwrap());
         }
         assert!(sequence > 1);
-        assert!(!spool.run_is_long(&[2; 16]));
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Long);
+        assert_eq!(spool.run_length(&[2; 16]), RunLength::Short);
+        while spool.run_length(&[1; 16]) == RunLength::Long {
+            sequence += 1;
+            assert!(sequence < 40);
+            assert!(spool.push(&run_batch(1, sequence, 1)).unwrap());
+        }
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Overlong);
         // Delivery catching up makes it short again, and an empty spool starts over.
         for _ in 0..sequence {
             pop(&mut spool);
         }
-        assert!(!spool.run_is_long(&[1; 16]));
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Short);
         assert!(spool.push(&run_batch(1, sequence + 1, 1)).unwrap());
-        assert!(!spool.run_is_long(&[1; 16]));
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Short);
     }
 
     #[test]

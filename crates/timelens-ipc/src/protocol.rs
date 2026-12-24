@@ -230,6 +230,9 @@ pub struct MonitoringGap {
     pub started_at_utc_ms: i64,
     #[prost(enumeration = "MonitoringGapReason", tag = "2")]
     pub reason: i32,
+    /// When it ended, if that was before the event that reports it.
+    #[prost(int64, optional, tag = "3")]
+    pub ended_at_utc_ms: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -586,8 +589,12 @@ fn validate_window_transition(transition: &WindowTransition) -> Result<()> {
     validate_window(window)
 }
 
-fn validate_monitoring_gap(gap: &MonitoringGap, ended_at_utc_ms: i64) -> Result<()> {
-    if gap.started_at_utc_ms <= 0 || gap.started_at_utc_ms > ended_at_utc_ms {
+fn validate_monitoring_gap(gap: &MonitoringGap, observed_at_utc_ms: i64) -> Result<()> {
+    let ended_at_utc_ms = gap.ended_at_utc_ms.unwrap_or(observed_at_utc_ms);
+    if gap.started_at_utc_ms <= 0
+        || gap.started_at_utc_ms > ended_at_utc_ms
+        || ended_at_utc_ms > observed_at_utc_ms
+    {
         return Err(IpcError::InvalidMessage(
             "monitoring gap range is invalid".to_owned(),
         ));
@@ -934,6 +941,7 @@ mod tests {
         batch.events[0].body = Some(collector_event::Body::MonitoringGap(MonitoringGap {
             started_at_utc_ms: 1_699_999_999_000,
             reason: MonitoringGapReason::BufferOverflow as i32,
+            ended_at_utc_ms: None,
         }));
         let message = Envelope::new(envelope::Body::EventBatch(batch.clone()));
         let mut bytes = Vec::new();
@@ -943,13 +951,23 @@ mod tests {
         let Some(collector_event::Body::MonitoringGap(gap)) = batch.events[0].body.as_mut() else {
             unreachable!()
         };
-        gap.started_at_utc_ms = 1_800_000_000_000;
-        let error = write_frame(
-            &mut Vec::new(),
-            &Envelope::new(envelope::Body::EventBatch(batch)),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("gap range"));
+        let (started, observed) = (gap.started_at_utc_ms, 1_700_000_000_000);
+        for (started, ended, valid) in [
+            (observed + 1, None, false),
+            (started, Some(started), true),
+            (started, Some(observed), true),
+            (started, Some(observed + 1), false),
+            (started, Some(started - 1), false),
+        ] {
+            let mut gap = gap.clone();
+            gap.started_at_utc_ms = started;
+            gap.ended_at_utc_ms = ended;
+            assert_eq!(
+                validate_monitoring_gap(&gap, observed).is_ok(),
+                valid,
+                "{started} {ended:?}"
+            );
+        }
     }
 
     #[test]

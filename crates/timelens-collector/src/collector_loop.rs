@@ -26,9 +26,10 @@ use crate::{
     delivery::{
         DeliveryFaults, Wake, delivery_fault_pending, repair_delivery_fault, spawn_delivery_worker,
     },
-    event_wait, input_gap, input_identity, live, local_time_facts, observer_tray_seed,
-    protocol_window, publish_collection, queue_events, queue_restart_snapshot, save_tray_state,
-    spool::PendingSpool,
+    event_wait, input_gap, input_identity, live, local_time_facts, missed_input_gap,
+    observer_tray_seed, protocol_window, publish_collection, queue_events, queue_restart_snapshot,
+    save_tray_state,
+    spool::{PendingSpool, RunLength},
     suspend, unix_time_ms, window_identities,
 };
 
@@ -165,8 +166,8 @@ impl CollectorLoop {
             let now = self.follow_clock(observed_now, mono)?;
             self.last_now = now;
             self.publish(now, mono)?;
-            self.split_long_run(now, mono)?;
             self.count_input(now, mono)?;
+            self.split_long_run(now, mono)?;
         }
     }
 
@@ -202,7 +203,8 @@ impl CollectorLoop {
     /// undelivered. A full spool can only drop whole runs, so this decides how
     /// much of the oldest history it drops at a time.
     fn split_long_run(&mut self, now: i64, mono: u64) -> Result<()> {
-        if !lock(&self.spool)?.run_is_long(&self.collector_run_id) {
+        let length = lock(&self.spool)?.run_length(&self.collector_run_id);
+        if !should_split(length, self.input.is_empty()) {
             return Ok(());
         }
         let offset = local_time_facts(now)?.timezone_offset_minutes;
@@ -417,10 +419,12 @@ impl CollectorLoop {
         if self.filter.blocked {
             // Nothing is counted now, so there is nothing to miss.
             self.input_monitor.interrupted();
-        } else if let Some(started) = self.input_monitor.check_hooks(now) {
-            eprintln!("the input hooks had stopped working; they are installed again");
-            let gap = input_gap(started, now, mono, MonitoringGapReason::InputInterrupted);
-            self.queue(&[gap], Snapshot::Current)?;
+        } else {
+            for missed in self.input_monitor.check_hooks(now) {
+                eprintln!("an input hook had stopped working; a new one has taken over");
+                let gap = missed_input_gap(missed, now, mono);
+                self.queue(&[gap], Snapshot::Current)?;
+            }
         }
         let completed = self.input.take_completed(now, mono, local);
         if self.live.due() {
@@ -497,6 +501,18 @@ fn is_shutdown_request(contents: &[u8]) -> bool {
     contents.trim_ascii() == COLLECTOR_STOP_SHUTDOWN
 }
 
+/// Whether a run ends here. Input still being counted may be of an application
+/// whose window has closed, which the next run then knows nothing of: should this
+/// run be dropped, the core would reject the next one for it. A minute without
+/// such input comes soon; only a run that got none for very long goes on without.
+fn should_split(length: RunLength, input_counted: bool) -> bool {
+    match length {
+        RunLength::Short => false,
+        RunLength::Long => input_counted,
+        RunLength::Overlong => true,
+    }
+}
+
 /// A zero-length system interval of `kind` at `now`.
 fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
     Ok(CollectorEvent {
@@ -516,6 +532,14 @@ fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_run_ends_between_minutes_of_input_unless_there_are_none() {
+        assert!(!should_split(RunLength::Short, true));
+        assert!(!should_split(RunLength::Long, false));
+        assert!(should_split(RunLength::Long, true));
+        assert!(should_split(RunLength::Overlong, false));
+    }
 
     #[test]
     fn only_a_shutdown_request_is_a_system_end() {

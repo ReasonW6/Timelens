@@ -436,7 +436,11 @@ fn ingest_monitoring_gap(
     event: &CollectorEvent,
     gap: &MonitoringGap,
 ) -> Result<()> {
-    if gap.started_at_utc_ms <= 0 || gap.started_at_utc_ms > event.observed_at_utc_ms {
+    let ended_at_utc_ms = gap.ended_at_utc_ms.unwrap_or(event.observed_at_utc_ms);
+    if gap.started_at_utc_ms <= 0
+        || gap.started_at_utc_ms > ended_at_utc_ms
+        || ended_at_utc_ms > event.observed_at_utc_ms
+    {
         return Err(StorageError::InvalidBatch(
             "monitoring gap range is invalid".to_owned(),
         ));
@@ -458,16 +462,27 @@ fn ingest_monitoring_gap(
         }
     };
     for data_class in data_classes {
+        // The collector reports a gap that lasts piece by piece. What goes on where
+        // the last one of its kind ended, or overlaps it, is the same gap.
+        let joined = transaction.execute(
+            "UPDATE data_availability SET
+                started_utc_ms = MIN(started_utc_ms, ?2),
+                ended_utc_ms = MAX(ended_utc_ms, ?3)
+             WHERE availability_id = (
+                    SELECT MAX(availability_id) FROM data_availability
+                    WHERE data_class = ?1 AND status = 'monitoring_gap' AND reason = ?4
+                )
+               AND started_utc_ms <= ?3 AND ended_utc_ms >= ?2",
+            params![data_class, gap.started_at_utc_ms, ended_at_utc_ms, reason],
+        )?;
+        if joined > 0 {
+            continue;
+        }
         transaction.execute(
             "INSERT INTO data_availability (
                 data_class, status, started_utc_ms, ended_utc_ms, reason
              ) VALUES (?1, 'monitoring_gap', ?2, ?3, ?4)",
-            params![
-                data_class,
-                gap.started_at_utc_ms,
-                event.observed_at_utc_ms,
-                reason
-            ],
+            params![data_class, gap.started_at_utc_ms, ended_at_utc_ms, reason],
         )?;
     }
     Ok(())
@@ -1516,6 +1531,7 @@ mod tests {
                     body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
                         started_at_utc_ms: 1_700_000_004_500,
                         reason: MonitoringGapReason::BufferOverflow as i32,
+                        ended_at_utc_ms: None,
                     })),
                 }],
             ))
@@ -1687,6 +1703,7 @@ mod tests {
             body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
                 started_at_utc_ms: at - 10,
                 reason: reason as i32,
+                ended_at_utc_ms: None,
             })),
         };
         for (run, at, reason, restarts) in [
@@ -1711,6 +1728,64 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_reported_in_pieces_is_stored_as_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let base = 1_700_000_000_000;
+        let gap =
+            |start: i64, end: Option<i64>, at: i64, reason: MonitoringGapReason| CollectorEvent {
+                observed_at_utc_ms: base + at,
+                monotonic_ms: at as u64,
+                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                    started_at_utc_ms: base + start,
+                    reason: reason as i32,
+                    ended_at_utc_ms: end.map(|end| base + end),
+                })),
+            };
+        use MonitoringGapReason::{InputInterrupted, SessionUnknown};
+        let events = vec![
+            gap(0, None, 30_000, SessionUnknown),
+            gap(30_000, None, 60_000, SessionUnknown),
+            // The other hook was lost earlier, and found out later.
+            gap(50_000, Some(55_000), 70_000, InputInterrupted),
+            gap(60_000, None, 90_000, SessionUnknown),
+            gap(20_000, Some(52_000), 100_000, InputInterrupted),
+            gap(100_000, None, 110_000, SessionUnknown),
+        ];
+        storage
+            .ingest()
+            .event_batch(&event_batch(7, 1, events))
+            .unwrap();
+        let rows = storage
+            .connection
+            .prepare(
+                "SELECT data_class, reason, started_utc_ms - ?1, ended_utc_ms - ?1
+                 FROM data_availability ORDER BY data_class, reason, started_utc_ms",
+            )
+            .unwrap()
+            .query_map([base], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let expected = [
+            ("activity", "collector_restart", 0, 90_000),
+            ("activity", "collector_restart", 100_000, 110_000),
+            ("input", "collector_restart", 0, 90_000),
+            ("input", "collector_restart", 100_000, 110_000),
+            ("input", "input_overflow", 20_000, 55_000),
+        ]
+        .map(|(class, reason, start, end)| (class.to_owned(), reason.to_owned(), start, end));
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
     fn every_gap_reason_the_collector_sends_can_be_stored() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
@@ -1730,6 +1805,7 @@ mod tests {
                 body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
                     started_at_utc_ms: at - 500,
                     reason: reason as i32,
+                    ended_at_utc_ms: None,
                 })),
             };
             storage
