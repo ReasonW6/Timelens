@@ -66,7 +66,7 @@ fn install_retention_callback(window: &AppWindow, actions: &Actions) {
                 let mut policy = storage.maintenance().retention_policy()?;
                 policy.days = (days > 0).then_some(days as u32);
                 storage.maintenance().set_retention_policy(policy)?;
-                let report = storage.maintenance().apply_retention(unix_time_ms())?;
+                let report = storage.maintenance().apply_retention_now(unix_time_ms())?;
                 Ok(tr!(
                     "保留策略已更新；清理快照 {} 项、活动 {} 项、输入 {} 项",
                     report.snapshot_items,

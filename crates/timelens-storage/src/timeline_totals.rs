@@ -95,12 +95,17 @@ impl Timeline<'_> {
     /// to tell apart across the whole history are joined, so there are never more
     /// than a few thousand of an application.
     pub fn all_until(&self, end: i64) -> Result<TimelineSnapshot> {
-        if end <= FIRST_UTC_MS {
+        self.totals_between(FIRST_UTC_MS, end)
+    }
+
+    /// The same for the part of the records within a range.
+    pub(crate) fn totals_between(&self, start: i64, end: i64) -> Result<TimelineSnapshot> {
+        if start < FIRST_UTC_MS || end <= start {
             return Err(StorageError::InvalidRequest("timeline range is invalid"));
         }
         let storage = self.storage;
         let reach = Reach {
-            start: FIRST_UTC_MS,
+            start,
             end,
             observed: storage.observed_until()?,
         };
@@ -110,7 +115,7 @@ impl Timeline<'_> {
             by_identity: HashMap::new(),
             totals: Vec::new(),
         };
-        let everything = params![FIRST_UTC_MS, end, None::<&str>];
+        let everything = params![start, end, None::<&str>];
 
         let mut earliest = end;
         // Which application each window belongs to, and where it is in its list.
@@ -125,9 +130,10 @@ impl Timeline<'_> {
             ))
         })? {
             let (instance, identity, opened, closed) = row?;
-            let (Some((interval, _)), Some(group)) =
-                (reach.clip(opened, closed), groups.index(identity))
-            else {
+            let Some((interval, _)) = reach.clip(opened, closed) else {
+                continue;
+            };
+            let Some(group) = groups.index(identity) else {
                 continue;
             };
             earliest = earliest.min(interval.0);
@@ -156,9 +162,10 @@ impl Timeline<'_> {
             ))
         })? {
             let (identity, started, ended) = row?;
-            let (Some((interval, _)), Some(group)) =
-                (reach.clip(started, ended), groups.index(identity))
-            else {
+            let Some((interval, _)) = reach.clip(started, ended) else {
+                continue;
+            };
+            let Some(group) = groups.index(identity) else {
                 continue;
             };
             earliest = earliest.min(interval.0);
@@ -166,7 +173,7 @@ impl Timeline<'_> {
             totals.open_intervals.push(interval);
             totals.tray.push(interval);
         }
-        for (identity, input) in storage.application_input(FIRST_UTC_MS, end, None)? {
+        for (identity, input) in storage.application_input(start, end, None)? {
             if let Some(group) = groups.index(identity) {
                 for (sum, count) in groups.totals[group].1.input.iter_mut().zip(input) {
                     *sum = sum.saturating_add(count);
@@ -223,7 +230,7 @@ impl Timeline<'_> {
             .collect::<Vec<_>>();
         open.sort_unstable_by_key(|(_, interval, ..)| interval.1);
         let mut closed = storage.connection.prepare(CLOSED_STATES_QUERY)?;
-        for row in closed.query_map(params![FIRST_UTC_MS, end], |row| {
+        for row in closed.query_map(params![start, end], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -255,7 +262,7 @@ impl Timeline<'_> {
                 totals.finish(storage.application_display_name(&identity)?, identity)
             })
             .collect::<Result<Vec<_>>>()?;
-        storage.snapshot_of(FIRST_UTC_MS, end, applications)
+        storage.snapshot_of(start, end, applications)
     }
 }
 

@@ -59,6 +59,29 @@ pub struct ClearReport {
     pub collector_resumed: bool,
 }
 
+/// The times one cleanup goes by.
+#[derive(Clone, Copy)]
+struct RetentionClock {
+    /// What the clock says.
+    now: i64,
+    /// When what is kept for some days is that old. A routine cleanup may still
+    /// be catching up with the clock.
+    expiry: i64,
+    /// Past anything recorded so far. The space limit takes the oldest there is
+    /// whatever the clock says, but nothing after this.
+    latest: i64,
+}
+
+impl RetentionClock {
+    fn at(now: i64) -> Self {
+        Self {
+            now,
+            expiry: now,
+            latest: now,
+        }
+    }
+}
+
 /// What clearing all data empties, children before their parents.
 const CLEARED_TABLES: &[&str] = &[
     "system_intervals",
@@ -136,19 +159,26 @@ impl Maintenance<'_> {
     /// Time it has not seen pass is caught up with a day an hour, so a clock set
     /// far ahead does not have it delete everything at once.
     pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
-        self.retention(now_utc_ms, false)
+        let clock = self.storage.retention_clock(now_utc_ms)?;
+        self.retention(clock, false)
+    }
+
+    /// Apply the retention policies after the user changed how many days are kept.
+    /// They were told what goes by the clock as it is, so nothing waits to be caught
+    /// up with. A changed space limit needs no such thing: it never waits.
+    pub fn apply_retention_now(&self, now_utc_ms: i64) -> Result<RetentionReport> {
+        self.retention(RetentionClock::at(now_utc_ms), false)
     }
 
     /// Apply the retention policies and, when anything was removed, repack the
-    /// database to return the freed space, as when the user runs a cleanup. Asked
-    /// for, it takes the clock at its word.
+    /// database to return the freed space, as when the user runs a cleanup. It goes
+    /// by the clock as it is.
     pub fn apply_retention_and_compact(&self, now_utc_ms: i64) -> Result<RetentionReport> {
-        self.retention(now_utc_ms, true)
+        self.retention(RetentionClock::at(now_utc_ms), true)
     }
 
-    fn retention(&self, now_utc_ms: i64, asked: bool) -> Result<RetentionReport> {
+    fn retention(&self, clock: RetentionClock, repack: bool) -> Result<RetentionReport> {
         let before_changes = self.storage.connection.total_changes();
-        let now_utc_ms = self.storage.retention_clock(now_utc_ms, asked)?;
         let policy = self.retention_policy()?;
         // Fold the WAL back first so the released-bytes figure does not count log
         // pages that any checkpoint would reclaim anyway. This only sharpens that
@@ -158,10 +188,12 @@ impl Maintenance<'_> {
         let mut outcome = CleanupOutcome::default();
         let activity_cutoff = policy
             .days
-            .map(|days| now_utc_ms.saturating_sub(i64::from(days) * 86_400_000));
+            .map(|days| clock.expiry.saturating_sub(i64::from(days) * 86_400_000));
         // Every timeline record removed below ends before the latest cutoff used.
         let mut pruned_before = activity_cutoff;
-        let snapshots = self.storage.apply_snapshot_day_retention(now_utc_ms)?;
+        let snapshots = self
+            .storage
+            .apply_snapshot_day_retention(clock.expiry, clock.now)?;
         outcome.report.snapshot_items = snapshots.snapshot_items;
         outcome.report.released_bytes = snapshots.released_bytes;
         if let Some(cutoff) = activity_cutoff {
@@ -171,7 +203,7 @@ impl Maintenance<'_> {
         // within moments; a day later nothing more will.
         self.storage.connection.execute(
             "DELETE FROM deleted_application_stretches WHERE ended_utc_ms < ?1",
-            params![now_utc_ms.saturating_sub(86_400_000)],
+            params![clock.expiry.saturating_sub(86_400_000)],
         )?;
 
         let mut compacted = false;
@@ -184,7 +216,7 @@ impl Maintenance<'_> {
             let Some(oldest) = oldest_detail_timestamp(&self.storage.connection)? else {
                 break;
             };
-            let cutoff = oldest.saturating_add(86_400_000).min(now_utc_ms);
+            let cutoff = oldest.saturating_add(86_400_000).min(clock.latest);
             pruned_before = pruned_before.max(Some(cutoff));
             let removed = self.storage.cleanup_before(cutoff, "retention_space")?;
             if removed.report.activity_items == 0 && removed.report.input_items == 0 {
@@ -196,7 +228,7 @@ impl Maintenance<'_> {
 
         // Return the freed pages to the file system, unless the last step already did.
         if !compacted {
-            if asked {
+            if repack {
                 // Asked for, a cleanup also returns space freed earlier.
                 if outcome.has_database_cleanup()
                     || self.storage.database_pragma("freelist_count")? > 0
@@ -387,39 +419,67 @@ impl Maintenance<'_> {
 }
 
 impl Storage {
-    /// The time a cleanup goes by. A computer left off for weeks and a clock set
-    /// weeks ahead look the same, and only the first may delete what is past its
-    /// days. So a routine cleanup that finds the clock far ahead of the last one
-    /// moves on by a day at most, and by the next only an hour later: a wrong clock
-    /// is put right long before that adds up, while time off is caught up with.
-    fn retention_clock(&self, now_utc_ms: i64, asked: bool) -> Result<i64> {
-        let last = self.connection.query_row(
-            "SELECT retention_clock_utc_ms FROM storage_checks WHERE id = 1",
+    /// The time a routine cleanup goes by. A computer left off for weeks and a clock
+    /// set weeks ahead look the same, and only the first may delete what is past its
+    /// days. So a cleanup that finds the clock far ahead of the last one moves on by
+    /// a day at most, and by the next only an hour later. Once the clock has kept to
+    /// what it said for a day it is believed, so time off is caught up with by then.
+    ///
+    /// A clock behind the last cleanup is only used as it is: were it recorded, the
+    /// right time would look far ahead afterwards.
+    fn retention_clock(&self, now_utc_ms: i64) -> Result<RetentionClock> {
+        let stored = self.connection.query_row(
+            "SELECT retention_clock_utc_ms, retention_ahead_utc_ms
+             FROM storage_checks WHERE id = 1",
             [],
-            |row| row.get::<_, Option<i64>>(0),
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
         )?;
-        let clock = match last {
-            Some(last) if !asked && now_utc_ms > last.saturating_add(RETENTION_STEP_MS) => {
-                let stepped = self.retention_step.get();
-                if stepped.is_some_and(|at| at.elapsed() < RETENTION_STEP_EVERY) {
-                    return Ok(last);
-                }
-                self.retention_step.set(Some(Instant::now()));
+        let within = |last: i64, time: i64| time <= last.saturating_add(RETENTION_STEP_MS);
+        let mut last = stored.0.unwrap_or(now_utc_ms);
+        // What the clock first said when it was found ahead; not once it went back.
+        let mut ahead = stored.1.filter(|ahead| *ahead <= now_utc_ms);
+        if let Some(said) = ahead
+            && now_utc_ms >= said.saturating_add(RETENTION_STEP_MS)
+        {
+            last = last.max(said);
+            ahead = None;
+        }
+        let expiry;
+        if within(last, now_utc_ms) {
+            expiry = now_utc_ms;
+            last = last.max(now_utc_ms);
+            ahead = None;
+        } else {
+            if ahead.is_none() {
                 eprintln!(
                     "the clock is {} days ahead of the last cleanup; catching up a day at a time",
                     (now_utc_ms - last) / RETENTION_STEP_MS
                 );
-                last + RETENTION_STEP_MS
+                ahead = Some(now_utc_ms);
             }
-            _ => now_utc_ms,
-        };
-        if last != Some(clock) {
-            self.connection.execute(
-                "UPDATE storage_checks SET retention_clock_utc_ms = ?1 WHERE id = 1",
-                [clock],
-            )?;
+            let stepped = self.retention_step.get();
+            if stepped.is_none_or(|at| at.elapsed() >= RETENTION_STEP_EVERY) {
+                self.retention_step.set(Some(Instant::now()));
+                last += RETENTION_STEP_MS;
+            }
+            expiry = last;
         }
-        Ok(clock)
+        if stored != (Some(last), ahead) {
+            let before = self.connection.total_changes();
+            self.connection.execute(
+                "UPDATE storage_checks
+                 SET retention_clock_utc_ms = ?1, retention_ahead_utc_ms = ?2 WHERE id = 1",
+                params![last, ahead],
+            )?;
+            self.timeline_cache
+                .borrow_mut()
+                .unchanged_write(before, self.connection.total_changes());
+        }
+        Ok(RetentionClock {
+            now: now_utc_ms,
+            expiry,
+            latest: last.max(now_utc_ms),
+        })
     }
 
     /// The key file, with no earlier change of the key left unfinished: until that
@@ -1624,11 +1684,12 @@ mod tests {
         assert_eq!(started, 1_000);
     }
 
-    #[test]
-    fn a_clock_set_far_ahead_does_not_delete_everything_at_once() {
-        const DAY: i64 = 86_400_000;
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Storage::open(directory.path()).unwrap();
+    const DAY: i64 = 86_400_000;
+    const FIRST_DAY: i64 = 1_699_999_980_000;
+
+    /// A minute of input on each of thirty days, kept for thirty.
+    fn thirty_days(directory: &Path) -> Storage {
+        let storage = Storage::open(directory).unwrap();
         storage
             .maintenance()
             .set_retention_policy(RetentionPolicy {
@@ -1636,7 +1697,6 @@ mod tests {
                 ..RetentionPolicy::default()
             })
             .unwrap();
-        let start = 1_699_999_980_000_i64;
         for day in 0..30 {
             storage
                 .connection
@@ -1646,19 +1706,40 @@ mod tests {
                         focused_application_identity, keyboard_count, left_click_count,
                         middle_click_count, right_click_count
                      ) VALUES (?1, 0, '2023-11-14', NULL, 1, 0, 0, 0)",
-                    params![start + day * DAY],
+                    params![FIRST_DAY + day * DAY],
                 )
                 .unwrap();
         }
-        let now = start + 30 * DAY;
-        let days_left = || {
-            storage
-                .connection
-                .query_row("SELECT COUNT(*) FROM input_minute_buckets", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
-        };
+        storage
+    }
+
+    fn minutes_left(storage: &Storage) -> i64 {
+        storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM input_minute_buckets", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// The time routine cleanups last went by.
+    fn recorded_clock(storage: &Storage) -> Option<i64> {
+        storage
+            .connection
+            .query_row(
+                "SELECT retention_clock_utc_ms FROM storage_checks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_clock_set_far_ahead_does_not_delete_everything_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        let days_left = || minutes_left(&storage);
         storage.maintenance().apply_retention(now).unwrap();
         assert_eq!(days_left(), 30);
         // A year ahead, by mistake: a day goes, and no more until an hour passed.
@@ -1671,11 +1752,7 @@ mod tests {
         assert_eq!(days_left(), 29);
         // Set right again, cleanups go on as before.
         storage.maintenance().apply_retention(now + 60_000).unwrap();
-        assert_eq!(days_left(), 29);
-        storage
-            .maintenance()
-            .apply_retention(now + 2 * DAY / 2)
-            .unwrap();
+        storage.maintenance().apply_retention(now + DAY).unwrap();
         assert_eq!(days_left(), 29);
         // After time off, each hour catches up with a day until it is all done.
         let hour_later = || {
@@ -1702,6 +1779,111 @@ mod tests {
             .apply_retention_and_compact(now + 20 * DAY)
             .unwrap();
         assert_eq!(days_left(), 10);
+    }
+
+    #[test]
+    fn a_cleanup_while_the_clock_is_behind_changes_nothing_for_later_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        storage.maintenance().apply_retention(now).unwrap();
+        for behind in [now - 365 * DAY, now - DAY] {
+            storage.maintenance().apply_retention(behind).unwrap();
+            storage
+                .maintenance()
+                .apply_retention_and_compact(behind)
+                .unwrap();
+            assert_eq!(minutes_left(&storage), 30);
+            assert_eq!(recorded_clock(&storage), Some(now));
+        }
+        // Set right, it goes by the clock at once.
+        storage.maintenance().apply_retention(now + DAY).unwrap();
+        assert_eq!(minutes_left(&storage), 29);
+        assert_eq!(recorded_clock(&storage), Some(now + DAY));
+    }
+
+    #[test]
+    fn the_space_limit_holds_whatever_the_clock_says() {
+        // Years behind, and further ahead than a cleanup goes at once.
+        for wrong in [-3 * 365 * DAY, 3 * 365 * DAY] {
+            let directory = tempfile::tempdir().unwrap();
+            let (storage, kept) = fragmented_storage(directory.path());
+            let now = FRAGMENTED_START + 4 * DAY;
+            storage.maintenance().apply_retention(now).unwrap();
+            assert_eq!(minutes_left(&storage), kept);
+            let limit = 1024 * 1024;
+            storage
+                .maintenance()
+                .set_retention_policy(RetentionPolicy {
+                    days: None,
+                    max_bytes: limit,
+                })
+                .unwrap();
+            assert!(storage.live_database_bytes().unwrap() > limit);
+            storage.maintenance().apply_retention(now + wrong).unwrap();
+            assert!(database_files_bytes(storage.database_path()) <= limit);
+        }
+    }
+
+    #[test]
+    fn time_off_is_caught_up_with_once_the_clock_has_held_for_a_day() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        storage.maintenance().apply_retention(now).unwrap();
+        // Back after ten days, for less than an hour each day.
+        let back = now + 10 * DAY;
+        storage.maintenance().apply_retention(back).unwrap();
+        assert_eq!(minutes_left(&storage), 29);
+        storage
+            .maintenance()
+            .apply_retention(back + DAY - 1)
+            .unwrap();
+        assert_eq!(minutes_left(&storage), 29);
+        storage.maintenance().apply_retention(back + DAY).unwrap();
+        assert_eq!(minutes_left(&storage), 19);
+        assert_eq!(recorded_clock(&storage), Some(back + DAY));
+    }
+
+    #[test]
+    fn a_clock_ahead_that_was_set_right_does_not_count_as_having_held() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        storage.maintenance().apply_retention(now).unwrap();
+        storage
+            .maintenance()
+            .apply_retention(now + 10 * DAY)
+            .unwrap();
+        storage.maintenance().apply_retention(now + 60_000).unwrap();
+        storage
+            .maintenance()
+            .apply_retention(now + 11 * DAY)
+            .unwrap();
+        assert_eq!(minutes_left(&storage), 29);
+    }
+
+    #[test]
+    fn changed_retention_goes_by_the_date_the_user_was_shown() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        storage.maintenance().apply_retention(now).unwrap();
+        // Still catching up with ten days off when the user shortens it.
+        let back = now + 10 * DAY;
+        storage.maintenance().apply_retention(back).unwrap();
+        assert_eq!(minutes_left(&storage), 29);
+        storage
+            .maintenance()
+            .set_retention_policy(RetentionPolicy {
+                days: Some(20),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+        storage.maintenance().apply_retention_now(back).unwrap();
+        assert_eq!(minutes_left(&storage), 10);
+        // What the user asked for says nothing of whether the clock is right.
+        assert_eq!(recorded_clock(&storage), Some(now + DAY));
     }
 
     #[test]

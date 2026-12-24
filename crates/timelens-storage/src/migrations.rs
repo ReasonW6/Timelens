@@ -661,6 +661,7 @@ mod tests {
         database::DATABASE_FILE,
         faults::{fail_after, fail_at, failed},
         keys::{KEY_FILE, load_key, load_or_create_key},
+        unix_time_ms,
     };
     #[test]
     fn a_torn_migration_backup_does_not_block_an_intact_database() {
@@ -1029,6 +1030,33 @@ mod tests {
         drop(upgraded);
         // Opening it again upgrades nothing more.
         assert_upgraded_from_17(&Storage::open(directory.path()).unwrap());
+    }
+
+    #[test]
+    fn an_upgrade_does_not_take_a_batch_from_a_clock_ahead_for_the_last_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = dataset_17(directory.path());
+        let connection =
+            open_encrypted(&directory.path().join(DATABASE_FILE), &key, false).unwrap();
+        connection
+            .execute(
+                "UPDATE collector_batches SET persisted_utc_ms = 9000000000000
+                 WHERE first_sequence = 1 AND persisted_utc_ms = 7000000",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let upgraded = Storage::open(directory.path()).unwrap();
+        let clock: i64 = upgraded
+            .connection
+            .query_row(
+                "SELECT retention_clock_utc_ms FROM storage_checks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let now = unix_time_ms();
+        assert!((now - 60_000..=now).contains(&clock), "{clock}");
     }
 
     #[test]

@@ -634,7 +634,7 @@ impl Backup<'_> {
         destination: &Path,
         format: ExportFormat,
     ) -> Result<()> {
-        let timeline = self.storage.timeline().between(range.0, range.1)?;
+        let timeline = self.storage.timeline().totals_between(range.0, range.1)?;
         let (covered_ms, gaps) = self.storage.timeline().coverage(range.0, range.1)?;
         let apps=timeline.applications.iter().map(|app|{
             serde_json::json!({"name":app.display_name,"opened_ms":app.opened_ms,"displayed_ms":app.displayed_ms,"focused_ms":app.focused_ms,"background_ms":app.background_ms,"windows":app.window_count,"keyboard":app.keyboard_count,"left_clicks":app.left_click_count,"middle_clicks":app.middle_click_count,"right_clicks":app.right_click_count})

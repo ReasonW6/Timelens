@@ -200,7 +200,7 @@ fn close_stale_runs(
     // Open activity ends at its run's last event. A new run that begins earlier than
     // that means the clock went back; ending the old activity where the new run
     // begins keeps the repeated span from being counted twice.
-    const LEFT_OPEN: [(&str, &str); 3] = [
+    const LEFT_OPEN: [(&str, &str, &str); 3] = [
         (
             "SELECT states.state_id, instances.application_identity,
                     states.started_utc_ms, states.started_monotonic_ms,
@@ -212,6 +212,7 @@ fn close_stale_runs(
              WHERE states.ended_utc_ms IS NULL",
             "UPDATE window_state_intervals SET ended_utc_ms = ?2, ended_monotonic_ms = ?3
              WHERE state_id = ?1",
+            "DELETE FROM window_state_intervals WHERE state_id = ?1",
         ),
         (
             "SELECT instances.instance_id, instances.application_identity,
@@ -222,6 +223,9 @@ fn close_stale_runs(
              WHERE instances.closed_utc_ms IS NULL",
             "UPDATE window_instances SET closed_utc_ms = ?2, closed_monotonic_ms = ?3
              WHERE instance_id = ?1",
+            "DELETE FROM window_instances WHERE instance_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM window_state_intervals
+                   WHERE window_instance_id = window_instances.instance_id)",
         ),
         (
             "SELECT tray.interval_id, tray.application_identity,
@@ -232,9 +236,10 @@ fn close_stale_runs(
              WHERE tray.ended_utc_ms IS NULL",
             "UPDATE tray_background_intervals SET ended_utc_ms = ?2, ended_monotonic_ms = ?3
              WHERE interval_id = ?1",
+            "DELETE FROM tray_background_intervals WHERE interval_id = ?1",
         ),
     ];
-    for (left_open, end) in LEFT_OPEN {
+    for (left_open, end, remove) in LEFT_OPEN {
         let rows = transaction
             .prepare(left_open)?
             .query_map([], |row| {
@@ -249,8 +254,16 @@ fn close_stale_runs(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, identity, started, started_monotonic, observed, observed_monotonic) in rows {
-            let last =
-                end_before_deletions(transaction, &identity, observed.min(resumed_at_utc_ms))?;
+            let reached = observed.min(resumed_at_utc_ms);
+            let last = end_before_deletions(transaction, &identity, reached)?;
+            // A deletion moved its start past the last event, or takes all of it: as
+            // when such a window closes, nothing is left. One that a clock set back
+            // leaves without a length stays, as nothing of it was deleted.
+            if (started > observed || (last < reached && last < started))
+                && transaction.execute(remove, params![id])? == 1
+            {
+                continue;
+            }
             let monotonic = observed_monotonic.saturating_sub(observed.saturating_sub(last));
             transaction.execute(
                 end,
@@ -1249,6 +1262,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(last_state, (1_700_000_100_000, 1_700_000_100_000));
+    }
+
+    #[test]
+    fn a_restart_leaves_nothing_of_open_activity_that_was_deleted_whole() {
+        let id = "path:c:\\apps\\private-marker.exe";
+        // Deleted up to after the last event; the same, with the clock then back before
+        // the deleted time; and deleted up to a moment the clock went back behind.
+        for (last_event, deleted_until, resumed) in [
+            (5_000, 9_000, 10_000),
+            (5_000, 9_000, 300),
+            (8_000, 5_000, 3_000),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Storage::open(directory.path()).unwrap();
+            let event = |kind, at: i64| window_event(kind, at, at as u64, true, true);
+            storage
+                .ingest()
+                .event_batch(&event_batch(
+                    1,
+                    1,
+                    vec![
+                        event(WindowTransitionKind::Opened, 1_000),
+                        event(WindowTransitionKind::Updated, last_event),
+                    ],
+                ))
+                .unwrap();
+            storage
+                .connection
+                .execute(
+                    "INSERT INTO tray_background_intervals(
+                        application_identity, process_id, process_started_at_100ns,
+                        started_utc_ms, started_monotonic_ms, start_run_id, start_sequence)
+                     VALUES (?1, 1, 1, 1000, 1000, ?2, 90)",
+                    params![id, vec![1_u8; 16]],
+                )
+                .unwrap();
+            storage
+                .applications()
+                .delete_activity_between(id, 500, deleted_until)
+                .unwrap();
+            storage
+                .ingest()
+                .event_batch(&event_batch(
+                    2,
+                    1,
+                    vec![event(WindowTransitionKind::Opened, resumed)],
+                ))
+                .unwrap();
+            let left = |sql: &str| {
+                storage
+                    .connection
+                    .query_row(sql, params![vec![1_u8; 16]], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(
+                left("SELECT COUNT(*) FROM tray_background_intervals WHERE start_run_id = ?1"),
+                0,
+                "resumed at {resumed}"
+            );
+            assert_eq!(
+                left(
+                    "SELECT COUNT(*) FROM window_state_intervals AS states
+                     JOIN window_instances AS instances
+                       ON instances.instance_id = states.window_instance_id
+                     WHERE instances.run_id = ?1"
+                ),
+                0,
+                "resumed at {resumed}"
+            );
+            assert_eq!(
+                left("SELECT COUNT(*) FROM window_instances WHERE run_id = ?1"),
+                0,
+                "resumed at {resumed}"
+            );
+            storage.maintenance().verify_integrity().unwrap();
+        }
     }
 
     #[test]

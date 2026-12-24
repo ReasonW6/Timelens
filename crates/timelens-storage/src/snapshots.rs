@@ -717,7 +717,7 @@ mod tests {
             })
             .unwrap();
         let outcome = storage
-            .apply_snapshot_day_retention(1_700_172_800_000)
+            .apply_snapshot_day_retention(1_700_172_800_000, 1_700_172_800_000)
             .unwrap();
         assert_eq!(outcome.snapshot_items, 1);
         assert_eq!(
@@ -761,9 +761,8 @@ mod tests {
         assert!(storage.snapshot_live_bytes().unwrap() > policy.max_bytes);
 
         // Capacity cleanup never removes the current local day.
-        let outcome = storage
-            .apply_snapshot_day_retention(1_700_000_000_020 + 2 * 86_400_000)
-            .unwrap();
+        let now = 1_700_000_000_020 + 2 * 86_400_000;
+        let outcome = storage.apply_snapshot_day_retention(now, now).unwrap();
         assert_eq!(outcome.snapshot_items, 1);
         assert!(storage.snapshot_live_bytes().unwrap() <= policy.max_bytes);
         let slots = storage

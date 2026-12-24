@@ -1041,6 +1041,17 @@ mod tests {
                     app.segments = Vec::new().into();
                 }
                 assert_eq!(all, between, "seed {seed}");
+                let from = BASE + random(end + 1);
+                let mut totals = s.timeline().totals_between(from, BASE + end + 1).unwrap();
+                let mut between = s.timeline().between(from, BASE + end + 1).unwrap();
+                for app in totals
+                    .applications
+                    .iter_mut()
+                    .chain(&mut between.applications)
+                {
+                    app.segments = Vec::new().into();
+                }
+                assert_eq!(totals, between, "seed {seed}");
             }
         }
     }
