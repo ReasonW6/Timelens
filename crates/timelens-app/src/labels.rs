@@ -176,7 +176,7 @@ pub(crate) fn gap_reason_label(reason: &str) -> &str {
         "unobserved" => tr!("采集器没有运行记录"),
         "collector_restart" => tr!("采集器重启"),
         "buffer_overflow" => tr!("记录过多，部分丢失"),
-        "input_overflow" => tr!("输入计数溢出"),
+        "input_overflow" => tr!("部分输入没有计入"),
         "clock_discontinuity" => tr!("系统时间跳变"),
         "retention_time" => tr!("超过保留期，已清理"),
         "retention_space" => tr!("超过空间上限，已清理"),

@@ -24,6 +24,9 @@ pub const SYSTEM_KINDS: &[&str] = &[
     "clock_discontinuity",
     "system_end",
 ];
+/// A device can be asleep for months, and a clock without power can be years
+/// behind. The limit only has to keep the sums that use it from overflowing.
+pub const MAX_SYSTEM_INTERVAL_MS: u64 = 100 * 366 * 86_400_000;
 const ENTROPY: &[u8] = b"Timelens collection policy v1";
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

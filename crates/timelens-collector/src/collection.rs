@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use timelens_ipc::{
-    CollectorEvent, SystemInterval, collector_event,
-    privacy::{POLICY_FILE, Policy},
+    CollectorEvent, MonitoringGap, MonitoringGapReason, SystemInterval, collector_event,
+    privacy::{MAX_SYSTEM_INTERVAL_MS, POLICY_FILE, Policy},
 };
 use timelens_observer::{
     TrayPresence, TrayTransition, TrayTransitionKind, WindowObservation, WindowTransition,
@@ -20,12 +20,17 @@ pub struct Filter {
     pub policy: Policy,
     pub windows: Vec<WindowObservation>,
     pub tray: Vec<TrayPresence>,
-    /// Input is dropped: a global pause, or the session is locked, disconnected or on the secure desktop.
+    /// Input is dropped: a global pause, or the session is locked, disconnected or in an unknown state.
     pub blocked: bool,
-    /// Windows and tray icons are ended: a global pause or a disconnected session.
+    /// Observation has just gone on after sleep or after input was dropped.
+    pub resumed: bool,
+    /// Windows and tray icons are ended: a global pause, or a session that is
+    /// disconnected or in an unknown state.
     /// A locked session keeps its windows as background windows (CONTEXT: Background interval).
     cleared: bool,
     session: Option<&'static str>,
+    /// How many times in a row Windows did not say what state the session is in.
+    session_failures: u32,
     checked: timelens_observer::PollInterval,
     modified: Option<(SystemTime, u64)>,
     system_kind: String,
@@ -34,7 +39,8 @@ pub struct Filter {
     last_utc: i64,
     last_awake: u64,
     last_interrupt: u64,
-    last_offset: i32,
+    /// None until the first pass.
+    last_offset: Option<i32>,
     raw_windows: Weak<Vec<WindowObservation>>,
     raw_tray: Weak<Vec<TrayPresence>>,
     policy_changed: bool,
@@ -51,8 +57,10 @@ impl Filter {
             windows: vec![],
             tray: vec![],
             blocked: false,
+            resumed: false,
             cleared: false,
-            session: session_kind(),
+            session: query_session().unwrap_or(Some(SESSION_UNKNOWN)),
+            session_failures: 0,
             checked: timelens_observer::PollInterval::new(Duration::from_secs(1)),
             modified: None,
             system_kind: "active".into(),
@@ -61,7 +69,7 @@ impl Filter {
             last_utc: now,
             last_awake: awake_ms(),
             last_interrupt: interrupt_ms(),
-            last_offset: 0,
+            last_offset: None,
             raw_windows: Weak::new(),
             raw_tray: Weak::new(),
             policy_changed: true,
@@ -79,12 +87,35 @@ impl Filter {
             offset,
         )
     }
+    /// The same, for a run that goes on as a new one at `now`.
+    pub fn split_system_interval(&mut self, now: i64, mono: u64, offset: i32) -> CollectorEvent {
+        let ended = self.current_system_interval(now, mono, offset);
+        self.system_start = now;
+        self.system_mono = mono;
+        ended
+    }
+    /// Takes over what Windows says about the session. One failed query is no news
+    /// about it; only when they go on is its state unknown.
+    fn note_session(&mut self, answer: Option<Option<&'static str>>) {
+        match answer {
+            Some(session) => {
+                self.session = session;
+                self.session_failures = 0;
+            }
+            None => {
+                self.session_failures = self.session_failures.saturating_add(1);
+                if self.session_failures >= SESSION_UNKNOWN_AFTER {
+                    self.session = Some(SESSION_UNKNOWN);
+                }
+            }
+        }
+    }
     pub fn refresh(&mut self, directory: &Path) -> bool {
         if !self.checked.is_due(Instant::now()) {
             return false;
         }
         self.checked.mark(Instant::now());
-        self.session = session_kind();
+        self.note_session(query_session());
         let info = std::fs::metadata(directory.join(POLICY_FILE))
             .ok()
             .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
@@ -116,7 +147,9 @@ impl Filter {
     ) {
         let awake = awake_ms();
         let interrupt = interrupt_ms();
-        self.reconcile_at(raw, tray, now, mono, offset, awake, interrupt)
+        let suspended =
+            crate::suspend::passed(interrupt.saturating_sub(self.last_interrupt) > SLEEP_MS);
+        self.reconcile_at(raw, tray, now, mono, offset, awake, interrupt, suspended)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -129,24 +162,28 @@ impl Filter {
         offset: i32,
         awake: u64,
         interrupt: u64,
+        suspended: bool,
     ) -> (
         Vec<WindowTransition>,
         Vec<TrayTransition>,
         Vec<CollectorEvent>,
         bool,
     ) {
-        let (sleeping, clock_changed) = clock_gap(
+        let (slept, clock_changed) = clock_gap(
             now.saturating_sub(self.last_utc),
             interrupt.saturating_sub(self.last_interrupt),
             awake.saturating_sub(self.last_awake),
         );
-        let discontinuity = clock_changed || self.last_offset != offset && self.last_offset != 0;
+        let sleeping = slept || suspended;
+        let discontinuity = clock_changed || self.last_offset.is_some_and(|last| last != offset);
         let session = self.session;
         let previously_blocked = self.blocked;
         let previously_cleared = self.cleared;
         self.blocked = self.policy.paused || session.is_some();
-        self.cleared = self.policy.paused || session == Some(SESSION_DISCONNECTED);
-        // Locked or on the secure desktop: windows stay open but nothing is shown or focused.
+        self.cleared =
+            self.policy.paused || matches!(session, Some(SESSION_DISCONNECTED | SESSION_UNKNOWN));
+        self.resumed |= sleeping || previously_blocked && !self.blocked;
+        // Locked: windows stay open but nothing is shown or focused.
         let hidden = self.blocked && !self.cleared;
         let raw_windows = Arc::downgrade(raw);
         let raw_tray = Arc::downgrade(tray);
@@ -301,7 +338,7 @@ impl Filter {
         self.last_utc = now;
         self.last_awake = awake;
         self.last_interrupt = interrupt;
-        self.last_offset = offset;
+        self.last_offset = Some(offset);
         (transitions, tray_transitions, systems, tray_state_changed)
     }
 }
@@ -319,15 +356,23 @@ fn system(
     duration: u64,
     offset: i32,
 ) -> CollectorEvent {
+    let body = if kind == SESSION_UNKNOWN {
+        collector_event::Body::MonitoringGap(MonitoringGap {
+            started_at_utc_ms: start,
+            reason: MonitoringGapReason::SessionUnknown as i32,
+        })
+    } else {
+        collector_event::Body::SystemInterval(SystemInterval {
+            kind: kind.into(),
+            started_utc_ms: start,
+            duration_ms: duration.min(MAX_SYSTEM_INTERVAL_MS),
+            timezone_offset_minutes: offset,
+        })
+    };
     CollectorEvent {
         observed_at_utc_ms: end,
         monotonic_ms: mono,
-        body: Some(collector_event::Body::SystemInterval(SystemInterval {
-            kind: kind.into(),
-            started_utc_ms: start,
-            duration_ms: duration,
-            timezone_offset_minutes: offset,
-        })),
+        body: Some(body),
     }
 }
 fn awake_ms() -> u64 {
@@ -344,16 +389,24 @@ fn interrupt_ms() -> u64 {
 }
 fn clock_gap(utc_elapsed: i64, interrupt_elapsed: u64, awake_elapsed: u64) -> (bool, bool) {
     (
-        interrupt_elapsed.saturating_sub(awake_elapsed) > 5000,
+        interrupt_elapsed.saturating_sub(awake_elapsed) > SLEEP_MS,
         utc_elapsed
             .saturating_sub(interrupt_elapsed.min(i64::MAX as u64) as i64)
             .unsigned_abs()
             > 2000,
     )
 }
+/// A shorter standstill is not told apart from a busy device.
+const SLEEP_MS: u64 = 5000;
 const SESSION_DISCONNECTED: &str = "session_disconnected";
+/// Not a system interval but a monitoring gap: nothing is known about that time.
+const SESSION_UNKNOWN: &str = "session_unknown";
+/// Failed queries, a second apart, until the session's state counts as unknown.
+const SESSION_UNKNOWN_AFTER: u32 = 3;
 
-fn session_kind() -> Option<&'static str> {
+/// Why the session is not observed, `Some(None)` for a session in use, or `None`
+/// when Windows does not say.
+fn query_session() -> Option<Option<&'static str>> {
     // SAFETY: The query uses the current server and session; `data` is only read when it holds at least one `WTSINFOEXW` (read unaligned, since WTS does not promise alignment) and is released with WTSFreeMemory.
     unsafe {
         let mut data = std::ptr::null_mut();
@@ -366,24 +419,24 @@ fn session_kind() -> Option<&'static str> {
             &mut len,
         ) == 0
         {
-            return Some("secure_desktop");
+            return None;
         }
         let result = if len as usize >= std::mem::size_of::<WTSINFOEXW>() {
             let info = std::ptr::read_unaligned(data.cast::<WTSINFOEXW>());
             if info.Level == 1 {
                 let s = info.Data.WTSInfoExLevel1;
                 if s.SessionState != WTSActive {
-                    Some(SESSION_DISCONNECTED)
+                    Some(Some(SESSION_DISCONNECTED))
                 } else if s.SessionFlags == WTS_SESSIONSTATE_LOCK as i32 {
-                    Some("locked")
+                    Some(Some("locked"))
                 } else {
-                    None
+                    Some(None)
                 }
             } else {
-                Some("secure_desktop")
+                None
             }
         } else {
-            Some("secure_desktop")
+            None
         };
         WTSFreeMemory(data.cast());
         result
@@ -429,14 +482,15 @@ mod tests {
             process_id: 21,
             process_started_at_100ns: 31,
         }]);
-        let first = filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0);
+        let first = filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0, false);
         assert_eq!((first.0.len(), first.1.len(), first.3), (1, 1, true));
         let window_buffer = filter.windows.as_ptr();
         let identity_buffer = filter.windows[0].application_identity.as_ptr();
         let tray_buffer = filter.tray.as_ptr();
         for now in [1_000, 29_999, 30_000, 31_000] {
-            let (windows, tray_events, systems, changed) =
-                filter.reconcile_at(&raw, &tray, now, now as u64, 60, now as u64, now as u64);
+            let (windows, tray_events, systems, changed) = filter.reconcile_at(
+                &raw, &tray, now, now as u64, 60, now as u64, now as u64, false,
+            );
             assert!(windows.is_empty() && tray_events.is_empty() && !changed);
             assert_eq!(systems.len(), usize::from(now == 30_000));
             assert_eq!(filter.windows.as_ptr(), window_buffer);
@@ -456,7 +510,7 @@ mod tests {
         let mut filter = filter(directory.path());
         let raw = Arc::new(vec![window()]);
         let tray = Arc::new(vec![]);
-        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0);
+        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0, false);
         let mut policy = Policy::default();
         policy.activity.insert("fixture-app".into());
         policy.save(directory.path()).unwrap();
@@ -465,7 +519,7 @@ mod tests {
         filter.session = None;
         assert_eq!(
             filter
-                .reconcile_at(&raw, &tray, 1_000, 1_000, 60, 1_000, 1_000)
+                .reconcile_at(&raw, &tray, 1_000, 1_000, 60, 1_000, 1_000, false)
                 .0[0]
                 .kind,
             WindowTransitionKind::Closed
@@ -473,7 +527,7 @@ mod tests {
         std::fs::write(directory.path().join(POLICY_FILE), b"unreadable").unwrap();
         filter.checked.reset();
         assert!(filter.refresh(directory.path()));
-        filter.reconcile_at(&raw, &tray, 2_000, 2_000, 60, 2_000, 2_000);
+        filter.reconcile_at(&raw, &tray, 2_000, 2_000, 60, 2_000, 2_000, false);
         assert!(filter.policy.paused && filter.blocked);
         assert!(filter.windows.is_empty());
         assert_eq!(filter.system_kind, "global_pause");
@@ -485,10 +539,10 @@ mod tests {
         let mut filter = filter(directory.path());
         let raw = Arc::new(vec![window()]);
         let tray = Arc::new(vec![]);
-        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0);
+        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0, false);
         filter.policy.activity.insert("fixture-app".into());
         filter.policy_changed = true;
-        let result = filter.reconcile_at(&raw, &tray, 1_000, 1_000, 60, 1_000, 1_000);
+        let result = filter.reconcile_at(&raw, &tray, 1_000, 1_000, 60, 1_000, 1_000, false);
         assert_eq!(result.0[0].kind, WindowTransitionKind::Closed);
         assert_eq!(filter.system_kind, "privacy_exclusion");
         assert!(filter.windows.is_empty());
@@ -496,21 +550,21 @@ mod tests {
         filter.policy_changed = true;
         assert_eq!(
             filter
-                .reconcile_at(&raw, &tray, 2_000, 2_000, 60, 2_000, 2_000)
+                .reconcile_at(&raw, &tray, 2_000, 2_000, 60, 2_000, 2_000, false)
                 .0[0]
                 .kind,
             WindowTransitionKind::Opened
         );
         // A locked session keeps the window as a background window.
         filter.session = Some("locked");
-        let locked = filter.reconcile_at(&raw, &tray, 3_000, 3_000, 60, 3_000, 3_000);
+        let locked = filter.reconcile_at(&raw, &tray, 3_000, 3_000, 60, 3_000, 3_000, false);
         assert_eq!(locked.0.len(), 1);
         assert_eq!(locked.0[0].kind, WindowTransitionKind::Updated);
         assert!(!locked.0[0].window.displayed && !locked.0[0].window.focused);
         assert!(filter.blocked && !filter.cleared);
         assert_eq!(filter.windows.len(), 1);
         filter.session = None;
-        let unlocked = filter.reconcile_at(&raw, &tray, 4_000, 4_000, 60, 4_000, 4_000);
+        let unlocked = filter.reconcile_at(&raw, &tray, 4_000, 4_000, 60, 4_000, 4_000, false);
         assert_eq!(unlocked.0.len(), 1);
         assert_eq!(unlocked.0[0].kind, WindowTransitionKind::Updated);
         assert!(unlocked.0[0].window.displayed && unlocked.0[0].window.focused);
@@ -519,7 +573,7 @@ mod tests {
         filter.session = Some(SESSION_DISCONNECTED);
         assert_eq!(
             filter
-                .reconcile_at(&raw, &tray, 5_000, 5_000, 60, 5_000, 5_000)
+                .reconcile_at(&raw, &tray, 5_000, 5_000, 60, 5_000, 5_000, false)
                 .0[0]
                 .kind,
             WindowTransitionKind::Closed
@@ -528,7 +582,7 @@ mod tests {
         filter.session = None;
         assert_eq!(
             filter
-                .reconcile_at(&raw, &tray, 6_000, 6_000, 60, 6_000, 6_000)
+                .reconcile_at(&raw, &tray, 6_000, 6_000, 60, 6_000, 6_000, false)
                 .0[0]
                 .kind,
             WindowTransitionKind::Opened
@@ -541,29 +595,162 @@ mod tests {
         let mut filter = filter(directory.path());
         let raw = Arc::new(vec![window()]);
         let tray = Arc::new(vec![]);
-        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0);
+        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0, false);
         let updated = Arc::new(vec![WindowObservation {
             focused: false,
             ..window()
         }]);
         assert_eq!(
             filter
-                .reconcile_at(&updated, &tray, 1_000, 1_000, 60, 1_000, 1_000)
+                .reconcile_at(&updated, &tray, 1_000, 1_000, 60, 1_000, 1_000, false)
                 .0[0]
                 .kind,
             WindowTransitionKind::Updated
         );
-        let result = filter.reconcile_at(&updated, &tray, 21_000, 21_000, 60, 2_000, 21_000);
+        let result = filter.reconcile_at(&updated, &tray, 21_000, 21_000, 60, 2_000, 21_000, false);
         assert_eq!(result.0.len(), 2);
         assert_eq!(result.0[0].kind, WindowTransitionKind::Closed);
         assert_eq!(result.0[0].observed_at_utc_ms, 1_000);
         assert_eq!(result.0[1].kind, WindowTransitionKind::Opened);
         assert!(matches!(&result.2[0].body,
             Some(collector_event::Body::SystemInterval(interval)) if interval.kind == "sleep"));
-        let result = filter.reconcile_at(&updated, &tray, 22_000, 22_000, 120, 3_000, 22_000);
+        let result =
+            filter.reconcile_at(&updated, &tray, 22_000, 22_000, 120, 3_000, 22_000, false);
         assert_eq!(result.0.len(), 2);
         assert!(matches!(&result.2[0].body,
             Some(collector_event::Body::SystemInterval(interval)) if interval.kind == "clock_discontinuity"));
+    }
+
+    fn kinds(systems: &[CollectorEvent]) -> Vec<String> {
+        systems
+            .iter()
+            .map(|event| match &event.body {
+                Some(collector_event::Body::SystemInterval(interval)) => interval.kind.clone(),
+                Some(collector_event::Body::MonitoringGap(gap)) => format!("gap {}", gap.reason),
+                _ => panic!("unexpected event"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_time_zone_change_to_or_from_utc_is_a_discontinuity() {
+        for (before, after) in [(0, 60), (60, 0)] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut filter = filter(directory.path());
+            let (raw, tray) = (Arc::new(vec![window()]), Arc::new(vec![]));
+            // The first pass has nothing to compare with.
+            let first = filter.reconcile_at(&raw, &tray, 0, 0, before, 0, 0, false);
+            assert!(first.2.is_empty());
+            let changed =
+                filter.reconcile_at(&raw, &tray, 1_000, 1_000, after, 1_000, 1_000, false);
+            assert_eq!(kinds(&changed.2), ["clock_discontinuity"]);
+        }
+    }
+
+    #[test]
+    fn an_announced_suspension_is_sleep_even_if_no_clock_stood_still() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut filter = filter(directory.path());
+        let (raw, tray) = (Arc::new(vec![window()]), Arc::new(vec![]));
+        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0, false);
+        assert!(!filter.resumed);
+        let hour = 3_600_000;
+        let result = filter.reconcile_at(
+            &raw,
+            &tray,
+            hour,
+            hour as u64,
+            60,
+            hour as u64,
+            hour as u64,
+            true,
+        );
+        assert_eq!(kinds(&result.2), ["sleep"]);
+        assert_eq!(result.0.len(), 2);
+        assert_eq!(result.0[0].kind, WindowTransitionKind::Closed);
+        assert_eq!(result.0[0].observed_at_utc_ms, 0);
+        assert!(filter.resumed);
+    }
+
+    #[test]
+    fn a_session_windows_says_nothing_about_becomes_a_gap_not_a_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut filter = filter(directory.path());
+        let (raw, tray) = (Arc::new(vec![window()]), Arc::new(vec![]));
+        filter.reconcile_at(&raw, &tray, 1_000, 0, 60, 0, 0, false);
+        // A query or two that fail change nothing.
+        filter.note_session(None);
+        filter.note_session(None);
+        assert_eq!(filter.session, None);
+        filter.note_session(Some(None));
+        filter.note_session(None);
+        filter.note_session(None);
+        assert_eq!(filter.session, None);
+
+        filter.note_session(None);
+        let unknown = filter.reconcile_at(&raw, &tray, 2_000, 1_000, 60, 1_000, 1_000, false);
+        assert_eq!(kinds(&unknown.2), ["active"]);
+        assert_eq!(unknown.0[0].kind, WindowTransitionKind::Closed);
+        assert!(filter.blocked && filter.windows.is_empty() && !filter.resumed);
+
+        filter.note_session(Some(None));
+        let known = filter.reconcile_at(&raw, &tray, 5_000, 4_000, 60, 4_000, 4_000, false);
+        let reason = MonitoringGapReason::SessionUnknown as i32;
+        assert_eq!(kinds(&known.2), [format!("gap {reason}")]);
+        let Some(collector_event::Body::MonitoringGap(gap)) = &known.2[0].body else {
+            unreachable!()
+        };
+        assert_eq!(
+            (gap.started_at_utc_ms, known.2[0].observed_at_utc_ms),
+            (2_000, 5_000)
+        );
+        assert_eq!(known.0[0].kind, WindowTransitionKind::Opened);
+        assert!(!filter.blocked && filter.resumed);
+    }
+
+    #[test]
+    fn months_of_sleep_still_make_a_batch_the_core_takes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut filter = filter(directory.path());
+        let (raw, tray) = (Arc::new(vec![window()]), Arc::new(vec![]));
+        let start = 1_700_000_000_000;
+        filter.last_utc = start;
+        filter.reconcile_at(&raw, &tray, start, 0, 60, 0, 0, false);
+        let slept = 90 * 86_400_000_i64;
+        let result = filter.reconcile_at(
+            &raw,
+            &tray,
+            start + slept,
+            1_000,
+            60,
+            1_000,
+            slept as u64,
+            false,
+        );
+        assert_eq!(kinds(&result.2), ["sleep"]);
+        let Some(collector_event::Body::SystemInterval(interval)) = &result.2[0].body else {
+            unreachable!()
+        };
+        assert_eq!(interval.duration_ms, slept as u64);
+        assert!(interval.duration_ms < MAX_SYSTEM_INTERVAL_MS);
+    }
+
+    #[test]
+    fn a_split_run_goes_on_from_where_it_ended() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut filter = Filter::new(directory.path(), 1_000, 5);
+        filter.system_kind = "locked".into();
+        let ended = filter.split_system_interval(9_000, 8_005, 60);
+        assert_eq!(kinds(std::slice::from_ref(&ended)), ["locked"]);
+        assert_eq!(ended.observed_at_utc_ms, 9_000);
+        let next = filter.current_system_interval(12_000, 11_005, 60);
+        let Some(collector_event::Body::SystemInterval(interval)) = next.body else {
+            unreachable!()
+        };
+        assert_eq!(
+            (interval.started_utc_ms, interval.duration_ms),
+            (9_000, 3_000)
+        );
     }
 
     #[test]
@@ -572,7 +759,7 @@ mod tests {
         let mut filter = filter(directory.path());
         let raw = Arc::new(vec![window()]);
         let tray = Arc::new(vec![]);
-        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0);
+        filter.reconcile_at(&raw, &tray, 0, 0, 60, 0, 0, false);
         let retired = Arc::downgrade(&raw);
         drop(raw);
         assert!(retired.upgrade().is_none());
@@ -580,7 +767,7 @@ mod tests {
             process_started_at_100ns: 40,
             ..window()
         }]);
-        let result = filter.reconcile_at(&reused, &tray, 1_000, 1_000, 60, 1_000, 1_000);
+        let result = filter.reconcile_at(&reused, &tray, 1_000, 1_000, 60, 1_000, 1_000, false);
         assert_eq!(result.0.len(), 2);
         assert_eq!(filter.windows[0].process_started_at_100ns, 40);
     }

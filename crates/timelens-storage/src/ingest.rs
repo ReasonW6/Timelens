@@ -2,8 +2,9 @@
 use prost::Message;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use timelens_ipc::{
-    CollectorEvent, EventBatch, IdentitySource, InputMinute, MonitoringGap, MonitoringGapReason,
-    TrayTransition, TrayTransitionKind, WindowObservation, WindowTransitionKind, collector_event,
+    CollectorEvent, DailyKeyCounts, EventBatch, IdentitySource, InputMinute, MonitoringGap,
+    MonitoringGapReason, PhysicalKeyCount, TrayTransition, TrayTransitionKind, WindowObservation,
+    WindowTransitionKind, collector_event,
 };
 
 use super::{Ingest, Result, StorageError, collection, unix_time_ms};
@@ -90,9 +91,11 @@ impl Ingest<'_> {
                         "a new collector run must begin at sequence 1".to_owned(),
                     ));
                 }
+                // Only the gap an overflow leaves covers the time since the run before.
                 let has_explicit_gap = matches!(
-                    first_event.body,
-                    Some(collector_event::Body::MonitoringGap(_))
+                    &first_event.body,
+                    Some(collector_event::Body::MonitoringGap(gap))
+                        if gap.reason == MonitoringGapReason::BufferOverflow as i32
                 );
                 close_stale_runs(
                     &transaction,
@@ -273,6 +276,9 @@ fn ingest_collector_event(
         Some(collector_event::Body::InputMinute(minute)) => {
             return ingest_input_minute(transaction, event, minute);
         }
+        Some(collector_event::Body::DailyKeyCounts(keys)) => {
+            return ingest_daily_key_counts(transaction, keys);
+        }
         Some(collector_event::Body::TrayTransition(transition)) => {
             return ingest_tray_transition(transaction, run_id, sequence, event, transition);
         }
@@ -439,7 +445,12 @@ fn ingest_monitoring_gap(
         .map_err(|_| StorageError::InvalidBatch("monitoring gap reason is invalid".to_owned()))?
     {
         MonitoringGapReason::BufferOverflow => ("buffer_overflow", &["activity", "input"]),
-        MonitoringGapReason::InputOverflow => ("input_overflow", &["input"]),
+        // The schema has no reason of its own for the last two, so each is stored
+        // as the known one closest to it.
+        MonitoringGapReason::InputOverflow | MonitoringGapReason::InputInterrupted => {
+            ("input_overflow", &["input"])
+        }
+        MonitoringGapReason::SessionUnknown => ("collector_restart", &["activity", "input"]),
         MonitoringGapReason::Unspecified => {
             return Err(StorageError::InvalidBatch(
                 "monitoring gap reason is unspecified".to_owned(),
@@ -539,24 +550,12 @@ fn ingest_input_minute(
             }
         }
 
-        for key in &minute.key_counts {
-            transaction.execute(
-                "INSERT INTO daily_physical_key_frequency (
-                local_date, timezone_offset_minutes, scan_code,
-                keyboard_layout, key_count
-             ) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (
-                local_date, timezone_offset_minutes, scan_code, keyboard_layout
-             ) DO UPDATE SET key_count = key_count + excluded.key_count",
-                params![
-                    &minute.local_date,
-                    minute.timezone_offset_minutes,
-                    i64::from(key.scan_code),
-                    to_i64(key.keyboard_layout, "keyboard layout")?,
-                    i64::from(key.count)
-                ],
-            )?;
-        }
+        add_key_counts(
+            transaction,
+            &minute.local_date,
+            minute.timezone_offset_minutes,
+            &minute.key_counts,
+        )?;
     }
     transaction.execute(
         "INSERT INTO anonymous_daily_input_ledger (
@@ -580,6 +579,82 @@ fn ingest_input_minute(
     Ok(())
 }
 
+fn ingest_daily_key_counts(transaction: &Transaction<'_>, keys: &DailyKeyCounts) -> Result<()> {
+    if keys.key_counts.is_empty()
+        || !(-1_440..=1_440).contains(&keys.timezone_offset_minutes)
+        || !valid_local_date(&keys.local_date)
+    {
+        return Err(StorageError::InvalidBatch(
+            "daily key counts are incomplete".to_owned(),
+        ));
+    }
+    validate_key_counts(&keys.key_counts)?;
+    add_key_counts(
+        transaction,
+        &keys.local_date,
+        keys.timezone_offset_minutes,
+        &keys.key_counts,
+    )
+}
+
+fn add_key_counts(
+    transaction: &Transaction<'_>,
+    local_date: &str,
+    timezone_offset_minutes: i32,
+    keys: &[PhysicalKeyCount],
+) -> Result<()> {
+    for key in keys {
+        transaction.execute(
+            "INSERT INTO daily_physical_key_frequency (
+                local_date, timezone_offset_minutes, scan_code,
+                keyboard_layout, key_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (
+                local_date, timezone_offset_minutes, scan_code, keyboard_layout
+             ) DO UPDATE SET key_count = key_count + excluded.key_count",
+            params![
+                local_date,
+                timezone_offset_minutes,
+                i64::from(key.scan_code),
+                to_i64(key.keyboard_layout, "keyboard layout")?,
+                i64::from(key.count)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn valid_local_date(date: &str) -> bool {
+    let date = date.as_bytes();
+    date.len() == 10
+        && date[4] == b'-'
+        && date[7] == b'-'
+        && date
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+}
+
+/// Checks that every key is counted once, and returns the key presses in all.
+fn validate_key_counts(keys: &[PhysicalKeyCount]) -> Result<u64> {
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    let mut total = 0_u64;
+    for key in keys {
+        if key.scan_code > 0x1ff
+            || key.count == 0
+            || !seen.insert((key.scan_code, key.keyboard_layout))
+        {
+            return Err(StorageError::InvalidBatch(
+                "input key counts are invalid".to_owned(),
+            ));
+        }
+        total = total
+            .checked_add(u64::from(key.count))
+            .ok_or_else(|| StorageError::InvalidBatch("input count overflow".to_owned()))?;
+    }
+    Ok(total)
+}
+
 fn validate_input_minute(event: &CollectorEvent, minute: &InputMinute) -> Result<()> {
     if minute.anonymous_only
         && (minute.focused_application_identity.is_some() || !minute.key_counts.is_empty())
@@ -588,40 +663,19 @@ fn validate_input_minute(event: &CollectorEvent, minute: &InputMinute) -> Result
             "anonymous input contains detail".into(),
         ));
     }
-    let date = minute.local_date.as_bytes();
-    let valid_date = date.len() == 10
-        && date[4] == b'-'
-        && date[7] == b'-'
-        && date
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
     if (!minute.anonymous_only && minute.minute_started_at_utc_ms <= 0)
         || minute.minute_started_at_utc_ms % 60_000 != 0
         || minute.minute_started_at_utc_ms >= event.observed_at_utc_ms
         || !(-1_440..=1_440).contains(&minute.timezone_offset_minutes)
-        || !valid_date
+        || !valid_local_date(&minute.local_date)
     {
         return Err(StorageError::InvalidBatch(
             "input minute boundaries are invalid".to_owned(),
         ));
     }
-    let mut keys = std::collections::HashSet::with_capacity(minute.key_counts.len());
-    let mut keyboard_total = 0_u64;
-    for key in &minute.key_counts {
-        if key.scan_code > 0x1ff
-            || key.count == 0
-            || !keys.insert((key.scan_code, key.keyboard_layout))
-        {
-            return Err(StorageError::InvalidBatch(
-                "input minute key counts are invalid".to_owned(),
-            ));
-        }
-        keyboard_total = keyboard_total
-            .checked_add(u64::from(key.count))
-            .ok_or_else(|| StorageError::InvalidBatch("input count overflow".to_owned()))?;
-    }
-    if (!minute.anonymous_only && keyboard_total != u64::from(minute.keyboard_count))
+    // Only collectors before protocol 7 say which keys a minute counted.
+    let keyboard_total = validate_key_counts(&minute.key_counts)?;
+    if (!minute.key_counts.is_empty() && keyboard_total != u64::from(minute.keyboard_count))
         || minute
             .keyboard_count
             .saturating_add(minute.left_click_count)
@@ -1562,6 +1616,136 @@ mod tests {
             .unwrap();
         assert_eq!(key_total, 3);
         assert_eq!(ledger, bucket);
+    }
+
+    #[test]
+    fn keys_sent_apart_from_their_minutes_add_up_by_date() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let keys = |observed_at_utc_ms, count| CollectorEvent {
+            observed_at_utc_ms,
+            monotonic_ms: 60_010,
+            body: Some(collector_event::Body::DailyKeyCounts(DailyKeyCounts {
+                local_date: "2023-11-15".to_owned(),
+                timezone_offset_minutes: 480,
+                key_counts: vec![PhysicalKeyCount {
+                    scan_code: 0x1e,
+                    keyboard_layout: 0x0804_0804,
+                    count,
+                }],
+            })),
+        };
+        let minute = CollectorEvent {
+            observed_at_utc_ms: 1_700_000_040_000,
+            monotonic_ms: 60_010,
+            body: Some(collector_event::Body::InputMinute(InputMinute {
+                minute_started_at_utc_ms: 1_699_999_980_000,
+                timezone_offset_minutes: 480,
+                local_date: "2023-11-15".to_owned(),
+                keyboard_count: 3,
+                ..Default::default()
+            })),
+        };
+        let batch = event_batch(7, 1, vec![keys(1_700_000_040_000, 3), minute]);
+        storage.ingest().event_batch(&batch).unwrap();
+        // A batch sent again counts once.
+        storage.ingest().event_batch(&batch).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(7, 3, vec![keys(1_700_000_100_000, 2)]))
+            .unwrap();
+
+        let count = |sql: &str| -> i64 {
+            storage
+                .connection
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count("SELECT SUM(key_count) FROM daily_physical_key_frequency"),
+            5
+        );
+        // The keys add nothing to the totals the minutes already carry.
+        assert_eq!(
+            count("SELECT SUM(keyboard_count) FROM input_minute_buckets"),
+            3
+        );
+        assert_eq!(
+            count("SELECT SUM(keyboard_count) FROM anonymous_daily_input_ledger"),
+            3
+        );
+    }
+
+    #[test]
+    fn a_run_that_opens_with_a_gap_of_its_own_still_follows_a_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let start = 1_700_000_000_000;
+        let gap = |at, reason: MonitoringGapReason| CollectorEvent {
+            observed_at_utc_ms: at,
+            monotonic_ms: 0,
+            body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                started_at_utc_ms: at - 10,
+                reason: reason as i32,
+            })),
+        };
+        for (run, at, reason, restarts) in [
+            (1, start, MonitoringGapReason::InputOverflow, 0),
+            (2, start + 60_000, MonitoringGapReason::InputInterrupted, 1),
+            (3, start + 120_000, MonitoringGapReason::BufferOverflow, 1),
+        ] {
+            storage
+                .ingest()
+                .event_batch(&event_batch(run, 1, vec![gap(at, reason)]))
+                .unwrap();
+            let found: i64 = storage
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM data_availability WHERE reason = 'collector_restart'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, restarts, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn every_gap_reason_the_collector_sends_can_be_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        for (sequence, (reason, stored)) in [
+            (MonitoringGapReason::BufferOverflow, 2),
+            (MonitoringGapReason::InputOverflow, 1),
+            (MonitoringGapReason::InputInterrupted, 1),
+            (MonitoringGapReason::SessionUnknown, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 1_700_000_000_000 + sequence as i64 * 1_000;
+            let gap = CollectorEvent {
+                observed_at_utc_ms: at,
+                monotonic_ms: sequence as u64,
+                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                    started_at_utc_ms: at - 500,
+                    reason: reason as i32,
+                })),
+            };
+            storage
+                .ingest()
+                .event_batch(&event_batch(7, sequence as u64 + 1, vec![gap]))
+                .unwrap();
+            let rows: i64 = storage
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM data_availability WHERE ended_utc_ms = ?1",
+                    [at],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, stored, "{reason:?}");
+        }
     }
 
     #[test]

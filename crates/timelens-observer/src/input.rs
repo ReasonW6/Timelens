@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -12,16 +12,22 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM},
-        System::Threading::GetCurrentThreadId,
+        System::{
+            SystemInformation::GetTickCount,
+            Threading::{
+                GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+                THREAD_PRIORITY_TIME_CRITICAL,
+            },
+        },
         UI::{
-            Input::KeyboardAndMouse::GetKeyboardLayout,
+            Input::KeyboardAndMouse::{GetKeyboardLayout, GetLastInputInfo, LASTINPUTINFO},
             WindowsAndMessaging::{
                 CallNextHookEx, GW_OWNER, GetForegroundWindow, GetMessageW, GetWindow,
                 GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
                 LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-                SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-                WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-                WM_SYSKEYUP,
+                SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+                WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+                WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     },
@@ -30,6 +36,8 @@ use windows::{
 
 const MAX_DISTINCT_INPUT_SAMPLES: usize = 4096;
 const OTHER_SCAN_CODE: u16 = 0;
+/// Asks the hook thread to install both hooks again.
+const REINSTALL_HOOKS: u32 = WM_APP;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MouseButton {
@@ -71,9 +79,14 @@ pub struct InputDrain {
 /// event system-wide waits for them. The hooks therefore live on a dedicated thread
 /// that does nothing but pump messages, so slow work elsewhere in the collector can
 /// never delay input or make Windows remove the hooks after repeated timeouts.
+///
+/// Windows may still remove them, without a word, most often as the device wakes.
+/// They are therefore installed again after a break in observation, and a
+/// [`HookWatch`] compares what they see with what Windows says it got.
 pub struct InputMonitor {
     hook_thread_id: u32,
     hook_thread: Option<JoinHandle<()>>,
+    watch: HookWatch,
 }
 
 impl InputMonitor {
@@ -90,6 +103,7 @@ impl InputMonitor {
             Ok(Ok(hook_thread_id)) => Ok(Self {
                 hook_thread_id,
                 hook_thread: Some(hook_thread),
+                watch: HookWatch::default(),
             }),
             Ok(Err(error)) => {
                 let _ = hook_thread.join();
@@ -115,6 +129,162 @@ impl InputMonitor {
                 overflowed: true,
             })
     }
+
+    /// Observation of input begins again, after sleep or a locked session. The
+    /// hooks may not have come through it, and keys let go meanwhile were not seen.
+    pub fn resume(&mut self) {
+        self.install_hooks_again();
+        self.interrupted();
+    }
+
+    /// Input went elsewhere for a while, to the secure desktop for example, where
+    /// the hooks see nothing and need not: neither a held key that was let go
+    /// there nor input that reached Windows there says anything about them.
+    pub fn interrupted(&mut self) {
+        if let Ok(mut state) = hook_state().lock() {
+            state.pressed_scan_codes.clear();
+        }
+        self.watch = HookWatch::default();
+    }
+
+    /// Checks that the hooks still see the input Windows gets, and installs them
+    /// again when they seem not to. Returns since when input was missed, once the
+    /// new hooks prove that the old ones were gone.
+    pub fn check_hooks(&mut self, now_utc_ms: i64) -> Option<i64> {
+        let system_tick = last_system_input()?;
+        let seen = SEEN_EVENTS.load(Ordering::Acquire);
+        let seen_tick = LAST_SEEN_TICK.load(Ordering::Acquire);
+        match self.watch.check(now_utc_ms, system_tick, seen, seen_tick) {
+            HookVerdict::Working => None,
+            HookVerdict::InstallAgain => {
+                self.install_hooks_again();
+                None
+            }
+            HookVerdict::MissedSince(started_at_utc_ms) => Some(started_at_utc_ms),
+        }
+    }
+
+    fn install_hooks_again(&self) {
+        // SAFETY: Posting to a thread id takes no pointers; if the hook thread has exited the call just fails.
+        let posted = unsafe {
+            PostThreadMessageW(self.hook_thread_id, REINSTALL_HOOKS, WPARAM(0), LPARAM(0))
+        };
+        if let Err(error) = posted {
+            eprintln!("the input hooks could not be installed again: {error}");
+        }
+    }
+}
+
+/// Events the hooks saw, and when the last one was, in system ticks. Every
+/// keyboard and mouse event counts, whether or not it is one Timelens counts.
+static SEEN_EVENTS: AtomicU32 = AtomicU32::new(0);
+static LAST_SEEN_TICK: AtomicU32 = AtomicU32::new(0);
+
+fn mark_seen() {
+    // SAFETY: Takes no arguments and only reads the system tick count.
+    LAST_SEEN_TICK.store(unsafe { GetTickCount() }, Ordering::Release);
+    SEEN_EVENTS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// When Windows last got input in this session, in system ticks.
+fn last_system_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a live out value whose size field is set.
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HookVerdict {
+    Working,
+    InstallAgain,
+    MissedSince(i64),
+}
+
+/// Input that Windows got and the hooks did not see counts as missed at most this
+/// often, and this many times in a row before anything comes of it. An event on
+/// its way to the hooks never looks like that.
+const MISSED_INTERVAL_TICKS: u32 = 1_000;
+const MISSED_BEFORE_ACTING: u32 = 3;
+/// New hooks that see no more than the old ones mean input that never passes
+/// through hooks, such as touch, or input to a window out of their reach. Then
+/// they are left alone for longer each time.
+const FIRST_REST_TICKS: u32 = 60_000;
+const LAST_REST_TICKS: u32 = 60 * 60_000;
+
+/// Decides from what Windows and the hooks last saw whether the hooks are gone.
+#[derive(Default)]
+struct HookWatch {
+    /// When the hooks last had seen everything Windows had.
+    complete_at_utc_ms: Option<i64>,
+    missed: u32,
+    missed_tick: Option<u32>,
+    /// New hooks are being tried: how many events were seen before them, and
+    /// since when input was missed.
+    trial: Option<(u32, i64)>,
+    /// No new trial until this long after that tick.
+    rest: Option<(u32, u32)>,
+}
+
+impl HookWatch {
+    fn check(&mut self, now: i64, system_tick: u32, seen: u32, seen_tick: u32) -> HookVerdict {
+        if let Some((before, started)) = self.trial
+            && seen != before
+        {
+            *self = Self {
+                complete_at_utc_ms: Some(now),
+                ..Self::default()
+            };
+            return HookVerdict::MissedSince(started);
+        }
+        // Ticks wrap around every 49.7 days.
+        let missing = system_tick.wrapping_sub(seen_tick) as i32 > 0;
+        if !missing && self.trial.is_none() {
+            self.complete_at_utc_ms = Some(now);
+            self.missed = 0;
+            self.missed_tick = None;
+            return HookVerdict::Working;
+        }
+        let complete_at = *self.complete_at_utc_ms.get_or_insert(now);
+        match self.missed_tick {
+            // Input from before the first check says nothing about the hooks.
+            None => {
+                self.missed_tick = Some(system_tick);
+                return HookVerdict::Working;
+            }
+            Some(last) if system_tick.wrapping_sub(last) < MISSED_INTERVAL_TICKS => {
+                return HookVerdict::Working;
+            }
+            Some(_) => {
+                self.missed_tick = Some(system_tick);
+                self.missed += 1;
+            }
+        }
+        if self.missed < MISSED_BEFORE_ACTING {
+            return HookVerdict::Working;
+        }
+        self.missed = 0;
+        if self.trial.take().is_some() {
+            let rest = self.rest.map_or(FIRST_REST_TICKS, |(_, rest)| {
+                rest.saturating_mul(2).min(LAST_REST_TICKS)
+            });
+            self.rest = Some((system_tick, rest));
+            self.complete_at_utc_ms = Some(now);
+            return HookVerdict::Working;
+        }
+        if self
+            .rest
+            .is_some_and(|(since, rest)| system_tick.wrapping_sub(since) < rest)
+        {
+            return HookVerdict::Working;
+        }
+        self.trial = Some((seen, complete_at));
+        HookVerdict::InstallAgain
+    }
 }
 
 impl Drop for InputMonitor {
@@ -135,34 +305,67 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) {
     // Create this thread's message queue before anyone can post WM_QUIT to it.
     // SAFETY: `message` is a live out value; the peek only creates this thread's message queue.
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
-    let keyboard_hook =
-        // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program, and module 0 with thread 0 is what low-level hooks require.
-        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_callback), None, 0) } {
-            Ok(hook) => hook,
-            Err(error) => {
-                let _ = ready.send(Err(error));
-                return;
-            }
-        };
-    let mouse_hook =
-        // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program, and module 0 with thread 0 is what low-level hooks require.
-        match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_callback), None, 0) } {
-            Ok(hook) => hook,
-            Err(error) => {
-                unhook(keyboard_hook);
-                let _ = ready.send(Err(error));
-                return;
-            }
-        };
+    // The callbacks do next to nothing, but every input event waits for them, and
+    // Windows removes hooks that keep it waiting. A busy device must not cause that.
+    let raised =
+        // SAFETY: The pseudo handle of the calling thread is always valid and needs no closing.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    if let Err(error) = raised {
+        eprintln!("the input hook thread keeps its normal priority: {error}");
+    }
+    let mut hooks = match install_hooks() {
+        Ok(hooks) => Some(hooks),
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
     // SAFETY: Returns the calling thread's id; no pointers are involved.
     if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
         // Hook callbacks are delivered while this thread waits here. Low-level hooks
         // post no window messages, so there is nothing to dispatch.
         // SAFETY: `message` is a live out value for each call.
-        while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
+        while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+            if message.message == REINSTALL_HOOKS && message.hwnd.is_invalid() {
+                // The old ones go first: with both in place, a click would count twice.
+                drop(hooks.take());
+                match install_hooks() {
+                    Ok(installed) => hooks = Some(installed),
+                    // The watch finds input missing again and asks for another try.
+                    Err(error) => {
+                        eprintln!("the input hooks could not be installed again: {error}")
+                    }
+                }
+            }
+        }
     }
-    unhook(mouse_hook);
-    unhook(keyboard_hook);
+}
+
+/// Both hooks, removed together. Only the thread that pumps for them holds them.
+struct Hooks {
+    keyboard: HHOOK,
+    mouse: HHOOK,
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        unhook(self.mouse);
+        unhook(self.keyboard);
+    }
+}
+
+fn install_hooks() -> Result<Hooks, Error> {
+    let keyboard =
+        // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program, and module 0 with thread 0 is what low-level hooks require.
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_callback), None, 0) }?;
+    // SAFETY: The callback is a plain `extern "system"` function that lives for the whole program, and module 0 with thread 0 is what low-level hooks require.
+    match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_callback), None, 0) } {
+        Ok(mouse) => Ok(Hooks { keyboard, mouse }),
+        Err(error) => {
+            unhook(keyboard);
+            Err(error)
+        }
+    }
 }
 
 fn unhook(hook: HHOOK) {
@@ -318,6 +521,7 @@ unsafe extern "system" fn keyboard_hook_callback(
     lparam: LPARAM,
 ) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
+        mark_seen();
         let message = wparam.0 as u32;
         let key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
@@ -359,6 +563,7 @@ unsafe extern "system" fn mouse_hook_callback(
     lparam: LPARAM,
 ) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
+        mark_seen();
         let button = match wparam.0 as u32 {
             WM_LBUTTONDOWN => Some(MouseButton::Left),
             WM_MBUTTONDOWN => Some(MouseButton::Middle),
@@ -496,5 +701,111 @@ mod tests {
 
         state.record_keyboard(0x1e, false, false, true, 20, second_minute);
         assert_eq!(state.drain(false).samples.len(), 1);
+    }
+
+    /// One check a second, of input that Windows got at `system` seconds and the
+    /// hooks saw last at `seen`.
+    struct Watched {
+        watch: HookWatch,
+        second: i64,
+        events: u32,
+        seen: u32,
+    }
+
+    impl Watched {
+        fn new() -> Self {
+            Self {
+                watch: HookWatch::default(),
+                second: 100,
+                events: 1,
+                seen: 100,
+            }
+        }
+
+        fn next(&mut self, system: bool, hooks: bool) -> HookVerdict {
+            self.second += 1;
+            if hooks {
+                self.events += 1;
+                self.seen = self.second as u32;
+            }
+            let system = if system {
+                self.second as u32
+            } else {
+                self.seen
+            };
+            self.watch.check(
+                self.second * 1_000,
+                system * 1_000,
+                self.events,
+                self.seen * 1_000,
+            )
+        }
+
+        /// Seconds of input the hooks miss until the watch wants new ones.
+        fn until_installed_again(&mut self) -> Option<u32> {
+            (1..=20_000).find(|_| self.next(true, false) == HookVerdict::InstallAgain)
+        }
+    }
+
+    #[test]
+    fn hooks_that_see_all_input_or_none_when_there_is_none_are_left_alone() {
+        let mut watched = Watched::new();
+        for second in 0..600 {
+            let input = second % 7 == 0;
+            assert_eq!(watched.next(input, input), HookVerdict::Working);
+        }
+        // A check that falls between Windows getting an event and the hooks seeing it.
+        for _ in 0..50 {
+            assert_eq!(watched.next(true, false), HookVerdict::Working);
+            assert_eq!(watched.next(true, true), HookVerdict::Working);
+        }
+    }
+
+    #[test]
+    fn hooks_that_are_gone_are_installed_again_and_the_missed_time_is_known() {
+        let mut watched = Watched::new();
+        watched.next(true, true);
+        let complete = watched.second * 1_000;
+        assert_eq!(watched.until_installed_again(), Some(4));
+        // The first event the new hooks see shows what the old ones missed.
+        assert_eq!(watched.next(false, false), HookVerdict::Working);
+        assert_eq!(watched.next(true, true), HookVerdict::MissedSince(complete));
+        assert_eq!(watched.next(true, true), HookVerdict::Working);
+    }
+
+    #[test]
+    fn input_that_no_hook_sees_is_no_gap_and_not_retried_at_once() {
+        let mut watched = Watched::new();
+        watched.next(true, true);
+        let first = watched.until_installed_again().unwrap();
+        let second = watched.until_installed_again().unwrap();
+        let third = watched.until_installed_again().unwrap();
+        assert!(
+            first < 10 && second >= 60 && third >= 120,
+            "{second} {third}"
+        );
+    }
+
+    #[test]
+    fn a_watch_that_starts_over_blames_nothing_on_input_from_before() {
+        // The system tick is ahead of the hooks', from a click on the secure desktop.
+        let mut watch = HookWatch::default();
+        for second in 0..100 {
+            assert_eq!(watch.check(second, 50_000, 7, 40_000), HookVerdict::Working);
+        }
+        // Ticks wrap around without that looking like missed input.
+        let mut watch = HookWatch::default();
+        assert_eq!(watch.check(1, u32::MAX, 7, 5), HookVerdict::Working);
+        assert_eq!(watch.missed_tick, None);
+    }
+
+    #[test]
+    fn installed_hooks_can_be_installed_again_and_keys_let_go() {
+        let mut monitor = InputMonitor::new().unwrap();
+        hook_state().lock().unwrap().pressed_scan_codes.insert(0x5b);
+        monitor.resume();
+        assert!(hook_state().lock().unwrap().pressed_scan_codes.is_empty());
+        assert_eq!(monitor.check_hooks(1), None);
+        drop(monitor);
     }
 }
