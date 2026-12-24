@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
-use timelens_storage::Storage;
+use timelens_storage::{Refusal, Storage, StorageError};
 
 use crate::RecoveryWindow;
 
@@ -126,16 +126,28 @@ pub fn open(data: Result<PathBuf>, control: &Path, force: bool) -> Result<Storag
                 let parent=destination.parent().context(tr!("新目录无效"))?;std::fs::create_dir_all(parent)?;
                 match action {
                     1=>{
-                        crate::data_ui::remember_stage_parent(&control,parent);
+                        crate::data_ui::remember_work_directory(&control,parent);
                         let prepared=Storage::prepare_restore(&archive,if password.is_empty(){None}else{Some(password.as_str())},parent)?;
                         let mut storage=Storage::open(&destination)?;
-                        storage.backup().replace(prepared,true)?;storage.maintenance().verify_integrity()?;
+                        match storage.backup().replace(prepared,true) {
+                            // The rules are written where the collector looks once this
+                            // dataset is chosen, so here nothing waits for a restart.
+                            Err(StorageError::Refused(Refusal::RestoredRulesPending))=>{}
+                            replaced=>replaced?,
+                        }
+                        storage.maintenance().verify_integrity()?;
                         Ok(Update::Ready(storage,tr!("备份已恢复并通过校验。").into()))
                     },
                     2=>Ok(Update::Ready(Storage::open(&destination)?,tr!("已建立空数据集。原件继续保留在原位置。").into())),
                     3=>{
+                        crate::data_ui::remember_work_directory(&control,parent);
                         let(storage,report)=Storage::recover_to_new_directory(&source,&destination)?;
-                        Ok(Update::Ready(storage,tr!("已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。", report.copied_rows, report.discarded_rows, report.unreadable_tables, report.unavailable_images)))
+                        let mut info=tr!("已恢复 {} 行；已知无效记录 {} 行，无法完整读取的表 {} 个，缺失图片 {} 张。采集与快照已暂停，请先检查排除规则。", report.copied_rows, report.discarded_rows, report.unreadable_tables, report.unavailable_images);
+                        if report.retention_unknown {
+                            info.push('\n');
+                            info.push_str(tr!("原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"));
+                        }
+                        Ok(Update::Ready(storage,info))
                     },
                     _=>bail!(tr!("未知恢复操作")),
                 }

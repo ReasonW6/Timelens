@@ -3,9 +3,10 @@ use std::{fs, path::PathBuf};
 use rusqlite::{OptionalExtension, params};
 
 use super::{
-    Result, Snapshots, Storage, StorageError,
+    Refusal, Result, Snapshots, Storage, StorageError,
     crypto::sha256,
     database::{row_u64, to_sql_u64},
+    snapshot_container::FileKey,
 };
 
 const SNAPSHOT_DIRECTORY: &str = "snapshots";
@@ -205,7 +206,13 @@ impl Storage {
     }
 
     pub(crate) fn reconcile_snapshot_files(&self) -> Result<()> {
-        self.reconcile_snapshot_containers()
+        self.reconcile_snapshot_containers(FileKey::Dataset(&self.key_path()))
+    }
+
+    /// Take in images a restore or a recovery wrote as single files encrypted with
+    /// `file_key`, a key made for that one time.
+    pub(crate) fn adopt_snapshot_files(&self, file_key: &[u8]) -> Result<()> {
+        self.reconcile_snapshot_containers(FileKey::Once(file_key))
     }
 
     pub(crate) fn snapshot_directory(&self) -> PathBuf {
@@ -238,9 +245,7 @@ fn validate_policy(policy: SnapshotPolicy) -> Result<()> {
         || policy.max_bytes < 1024 * 1024
         || policy.max_bytes > i64::MAX as u64
     {
-        return Err(StorageError::Integrity(
-            "snapshot policy is outside supported bounds".to_owned(),
-        ));
+        return Err(StorageError::Refused(Refusal::SnapshotPolicyOutOfRange));
     }
     Ok(())
 }
@@ -257,8 +262,8 @@ fn validate_slot(
         || display.width > i32::MAX as u32
         || display.height > i32::MAX as u32
     {
-        return Err(StorageError::Integrity(
-            "snapshot slot is outside supported bounds".to_owned(),
+        return Err(StorageError::InvalidRequest(
+            "snapshot slot is outside supported bounds",
         ));
     }
     Ok(())
@@ -393,8 +398,8 @@ impl Snapshots<'_> {
         now_utc_ms: i64,
     ) -> Result<()> {
         if application_identity.is_empty() || application_identity.len() > 4096 {
-            return Err(StorageError::Integrity(
-                "snapshot exclusion identity is outside supported bounds".to_owned(),
+            return Err(StorageError::InvalidRequest(
+                "snapshot exclusion identity is outside supported bounds",
             ));
         }
         if excluded {
@@ -461,8 +466,8 @@ impl Snapshots<'_> {
             || request.webp.len() > u32::MAX as usize
             || !is_webp(&request.webp)
         {
-            return Err(StorageError::Integrity(
-                "snapshot image request is invalid".to_owned(),
+            return Err(StorageError::InvalidRequest(
+                "snapshot image request is invalid",
             ));
         }
         if let Some(existing) = self.storage.existing_slot_id(
@@ -495,8 +500,8 @@ impl Snapshots<'_> {
         limit: usize,
     ) -> Result<Vec<SnapshotSlot>> {
         if range_ended_utc_ms <= range_started_utc_ms || limit == 0 || limit > 10_000 {
-            return Err(StorageError::Integrity(
-                "snapshot list range or limit is invalid".to_owned(),
+            return Err(StorageError::InvalidRequest(
+                "snapshot list range or limit is invalid",
             ));
         }
         let mut statement = self.storage.connection.prepare(

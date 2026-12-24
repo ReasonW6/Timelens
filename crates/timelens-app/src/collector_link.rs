@@ -117,12 +117,12 @@ fn ingest_if_not_resetting(
     storage: &Arc<Mutex<Storage>>,
     batch: &timelens_ipc::EventBatch,
 ) -> timelens_storage::Result<()> {
-    let storage = storage.lock().map_err(|_| {
-        timelens_storage::StorageError::Integrity("storage lock poisoned".to_owned())
-    })?;
+    let storage = storage
+        .lock()
+        .map_err(|_| timelens_storage::StorageError::Unavailable("storage lock poisoned"))?;
     if collector_reset_active(storage.control_directory()) {
-        return Err(timelens_storage::StorageError::Integrity(
-            "collector delivery is paused for clear all".to_owned(),
+        return Err(timelens_storage::StorageError::Unavailable(
+            "collector delivery is paused for clear all",
         ));
     }
     storage.ingest().event_batch(batch).map(|_| ())

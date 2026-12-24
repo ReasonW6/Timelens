@@ -6,21 +6,17 @@ use std::{
     os::windows::ffi::OsStrExt,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
 
 use anyhow::{Context, Result, bail};
 use prost::Message;
 use timelens_ipc::{
     COLLECTOR_QUARANTINE_SUFFIX, COLLECTOR_SPOOL_FILE, COLLECTOR_SPOOL_KEY_FILE,
-    COLLECTOR_TRAY_STATE_FILE, EventBatch, TrayTransition,
+    COLLECTOR_TRAY_STATE_FILE, EventBatch, TrayTransition, dpapi,
 };
 use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
-        CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    },
+    Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
     Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
         MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -305,7 +301,7 @@ impl PendingSpool {
         if protected.len() != protected_length || crc32fast::hash(protected) != expected_crc {
             bail!("collector tray state file checksum is invalid");
         }
-        let plain = Zeroizing::new(unprotect_data(protected, &self.key)?);
+        let plain = unprotect_data(protected, &self.key)?;
         let state = PersistedTrayState::decode(plain.as_slice())
             .context("collector tray state payload is invalid")?;
         if state.version != 1 {
@@ -370,7 +366,7 @@ impl PendingSpool {
             return Ok(None);
         }
         let (protected, total) = self.read_record(self.header.head, self.header.used)?;
-        let plain = Zeroizing::new(unprotect_data(&protected, &self.key)?);
+        let plain = unprotect_data(&protected, &self.key)?;
         let batch = EventBatch::decode(plain.as_slice())
             .context("collector spool contains an invalid event batch")?;
         batch
@@ -609,7 +605,7 @@ fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     if key.len() != KEY_BYTES {
         bail!("collector spool key has an invalid length");
     }
-    Ok(Zeroizing::new(key))
+    Ok(key)
 }
 
 fn random_key() -> Result<Zeroizing<Vec<u8>>> {
@@ -629,82 +625,26 @@ fn random_key() -> Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
-fn protect_data(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
-    let input = blob(plain);
-    let entropy = blob(entropy_bytes);
-    let description = wide("Timelens collector spool record");
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input`, `entropy` and `description` point at buffers that outlive the call, the optional arguments are null, and `output` receives a LocalAlloc blob that `copy_local_blob` frees.
-    if unsafe {
-        CryptProtectData(
-            &input,
-            description.as_ptr(),
-            &entropy,
-            null(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    } == 0
-    {
-        bail!(
-            "collector spool encryption failed: {}",
-            io::Error::last_os_error()
-        );
-    }
-    copy_local_blob(output)
-}
-
-fn unprotect_data(protected: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
-    let input = blob(protected);
-    let entropy = blob(entropy_bytes);
-    let mut description = null_mut();
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` and `entropy` point at buffers that outlive the call, the optional arguments are null, and the description and `output` LocalAlloc buffers are freed below.
-    if unsafe {
-        CryptUnprotectData(
-            &input,
-            &mut description,
-            &entropy,
-            null(),
-            null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    } == 0
-    {
-        bail!(
-            "collector spool decryption failed: {}",
-            io::Error::last_os_error()
-        );
-    }
-    if !description.is_null() {
-        // SAFETY: DPAPI allocated `description` with LocalAlloc; it is freed once and not used afterwards.
-        unsafe {
-            LocalFree(description.cast());
+fn protect_data(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    match dpapi::protect(plain, Some("Timelens collector spool record"), entropy) {
+        Ok(protected) if protected.is_empty() => {
+            bail!("collector spool data-protection output is empty")
         }
-    }
-    copy_local_blob(output)
-}
-
-fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
-    CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_ptr().cast_mut(),
+        Ok(protected) => Ok(protected),
+        // Only the text goes on: a refusal by DPAPI is not an I/O error that a
+        // later try may clear, see `is_io_error`.
+        Err(error) => bail!("collector spool encryption failed: {error}"),
     }
 }
 
-fn copy_local_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>> {
-    if blob.pbData.is_null() || blob.cbData == 0 {
-        bail!("collector spool data-protection output is empty");
+fn unprotect_data(protected: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    match dpapi::unprotect(protected, entropy) {
+        Ok(plain) if plain.is_empty() => {
+            bail!("collector spool data-protection output is empty")
+        }
+        Ok(plain) => Ok(plain),
+        Err(error) => bail!("collector spool decryption failed: {error}"),
     }
-    // SAFETY: DPAPI returned `cbData` bytes at the non-null `pbData`, which stay valid until the LocalFree below.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec();
-    // SAFETY: DPAPI allocated `pbData` with LocalAlloc; the bytes were copied out above and the pointer is not used again.
-    unsafe {
-        LocalFree(blob.pbData.cast());
-    }
-    Ok(bytes)
 }
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {

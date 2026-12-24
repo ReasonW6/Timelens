@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 pub mod diagnostics;
+pub mod dpapi;
 mod peer;
 mod pipe;
 pub mod privacy;

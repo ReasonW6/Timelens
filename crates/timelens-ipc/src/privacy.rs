@@ -1,18 +1,15 @@
 //! Typed local collection policy. Fixed-name, DPAPI-protected files contain no
 //! commands or arbitrary output paths and grant the collector no new capability.
-use crate::{IpcError, MAX_IDENTITY_BYTES, Result};
+use crate::{IpcError, MAX_IDENTITY_BYTES, Result, dpapi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
     io::{Read, Write},
     path::Path,
-    ptr::null_mut,
 };
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::Cryptography::*,
-    Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 pub const POLICY_FILE: &str = "collection-policy.dpapi";
 pub const SYSTEM_KINDS: &[&str] = &[
@@ -61,7 +58,7 @@ impl Policy {
         if protected.len() > 2 * 1024 * 1024 {
             return Err(IpcError::InvalidMessage("policy too large".into()));
         }
-        let bytes = protect(&protected, false)?;
+        let bytes = dpapi::unprotect(&protected, ENTROPY)?;
         let p: Self = serde_json::from_slice(&bytes)
             .map_err(|_| IpcError::InvalidMessage("invalid encrypted collection policy".into()))?;
         p.validate()?;
@@ -73,7 +70,7 @@ impl Policy {
             serde_json::to_vec(self)
                 .map_err(|_| IpcError::InvalidMessage("invalid policy".into()))?,
         );
-        let encrypted = protect(&plain, true)?;
+        let encrypted = dpapi::protect(&plain, None, ENTROPY)?;
         let destination = directory.join(POLICY_FILE);
         let staged = directory.join("collection-policy.next");
         let mut file = fs::OpenOptions::new()
@@ -104,54 +101,4 @@ impl Policy {
         }
         Ok(())
     }
-}
-fn protect(bytes: &[u8], encrypt: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let entropy = CRYPT_INTEGER_BLOB {
-        cbData: ENTROPY.len() as u32,
-        pbData: ENTROPY.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` and `entropy` point at buffers that outlive the call, the optional arguments are null, and `output` receives a LocalAlloc blob that is wiped and freed below.
-    let okay = unsafe {
-        if encrypt {
-            CryptProtectData(
-                &input,
-                std::ptr::null(),
-                &entropy,
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                &entropy,
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        }
-    };
-    if okay == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if output.pbData.is_null() {
-        return Ok(zeroize::Zeroizing::new(Vec::new()));
-    }
-    // SAFETY: DPAPI succeeded and returned `cbData` bytes at the non-null `pbData`, which stay valid until the LocalFree below.
-    let result =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
-    // SAFETY: `pbData` points at `cbData` writable bytes allocated by DPAPI; they are wiped, freed once and not used again.
-    unsafe {
-        std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
-        LocalFree(output.pbData.cast());
-    }
-    Ok(zeroize::Zeroizing::new(result))
 }

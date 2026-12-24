@@ -1680,6 +1680,10 @@ msgstr[0] "{} 個目錄規則"
 msgid "{}:00–{}:00 日均"
 msgstr "{}:00–{}:00 日均"
 
+#: maintenance_ui.rs
+msgid "{}，但采集器未能恢复记录，请重新启动 Timelens"
+msgstr "{}，但採集器未能恢復記錄，請重新啟動 Timelens"
+
 #: trend_ui.rs
 msgid "上一周期 {} · {}"
 msgstr "上一週期 {} · {}"
@@ -1856,6 +1860,10 @@ msgstr "分類名稱不能為空或過長"
 msgid "{}，但重新读取分类失败：{}"
 msgstr "{}，但重新讀取分類失敗：{}"
 
+#: storage_errors.rs
+msgid "保留天数或空间上限超出支持的范围"
+msgstr "保留天數或空間上限超出支援的範圍"
+
 #: trend_ui.rs
 msgid "未能读取这段时间的趋势。"
 msgstr "未能讀取這段時間的趨勢。"
@@ -1888,6 +1896,14 @@ msgstr "備份檔案驗證失敗"
 msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "切換未完成，原資料仍在使用；已驗證的副本位於 {}。{}"
 
+#: recovery.rs
+msgid "原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"
+msgstr "原來的保留設定讀不出來，現在設為永久保留，還原的記錄不會因為過期被清理；超過空間上限時仍會從最舊的刪起。請到設定裡重新選擇保留多久和空間上限。"
+
+#: storage_errors.rs
+msgid "快照间隔、保留天数或空间上限超出支持的范围"
+msgstr "快照間隔、保留天數或空間上限超出支援的範圍"
+
 #: storage_errors.rs
 msgid "没有权限写入数据位置记录。"
 msgstr "沒有權限寫入資料位置記錄。"
@@ -1897,9 +1913,37 @@ msgid "数据位置记录正被其他程序占用。"
 msgstr "資料位置記錄正被其他程式佔用。"
 
 #: storage_errors.rs
+msgid "数据已经清空，但数据密钥没有换成。请重新启动 Timelens，再清空一次"
+msgstr "資料已經清除，但資料金鑰沒有換成。請重新啟動 Timelens，再清除一次"
+
+#: storage_errors.rs
+msgid "数据库正被其他程序读取，这次没有完成。请稍后再试"
+msgstr "資料庫正被其他程式讀取，這次沒有完成。請稍後再試"
+
+#: storage_errors.rs
 msgid "磁盘空间不足。"
 msgstr "磁碟空間不足。"
 
 #: storage_errors.rs
 msgid "无法更新数据位置记录。"
 msgstr "無法更新資料位置記錄。"
+
+#: storage_errors.rs
+msgid "这个备份设有密码，输入的密码不正确"
+msgstr "這個備份設有密碼，輸入的密碼不正確"
+
+#: storage_errors.rs
+msgid "采集器没有确认暂停，没有清空任何数据。请稍后再试"
+msgstr "採集器沒有確認暫停，沒有清除任何資料。請稍後再試"
+
+#: storage_errors.rs
+msgid "上一次更换的数据密钥还没有存到位，没有清空任何数据。请确认数据目录里的密钥文件不是只读、也没有被其他程序占用，重新启动 Timelens 后再试"
+msgstr "上一次更換的資料金鑰還沒有存到位，沒有清除任何資料。請確認資料目錄裡的金鑰檔案不是唯讀、也沒有被其他程式占用，重新啟動 Timelens 後再試"
+
+#: storage_errors.rs
+msgid "新位置的副本打不开。"
+msgstr "新位置的副本打不開。"
+
+#: storage_errors.rs
+msgid "数据已经恢复，但排除规则还没有更新，采集器仍按原来的规则记录。请重新启动 Timelens"
+msgstr "資料已經復原，但排除規則還沒有更新，採集器仍按原來的規則記錄。請重新啟動 Timelens"

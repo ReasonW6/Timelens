@@ -20,6 +20,27 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         Refusal::Quarantined => {
             tr!("检测到数据损坏，已停止写入。请进入恢复界面，保留原件后恢复到新目录。").to_owned()
         }
+        Refusal::DatabaseInUse => {
+            tr!("数据库正被其他程序读取，这次没有完成。请稍后再试").to_owned()
+        }
+        Refusal::RetentionOutOfRange => tr!("保留天数或空间上限超出支持的范围").to_owned(),
+        Refusal::SnapshotPolicyOutOfRange => {
+            tr!("快照间隔、保留天数或空间上限超出支持的范围").to_owned()
+        }
+        Refusal::CollectorDidNotPause => {
+            tr!("采集器没有确认暂停，没有清空任何数据。请稍后再试").to_owned()
+        }
+        Refusal::KeyChangeFailed => {
+            tr!("数据已经清空，但数据密钥没有换成。请重新启动 Timelens，再清空一次").to_owned()
+        }
+        Refusal::RestoredRulesPending => tr!(
+            "数据已经恢复，但排除规则还没有更新，采集器仍按原来的规则记录。请重新启动 Timelens"
+        )
+        .to_owned(),
+        Refusal::KeyChangeUnsettled => tr!(
+            "上一次更换的数据密钥还没有存到位，没有清空任何数据。请确认数据目录里的密钥文件不是只读、也没有被其他程序占用，重新启动 Timelens 后再试"
+        )
+        .to_owned(),
         Refusal::DatabaseIntegrityFailed => tr!("数据库完整性检查失败").to_owned(),
         Refusal::DatabaseReferencesFailed => tr!("数据库引用完整性检查失败").to_owned(),
         Refusal::BackupSchemaVersionInvalid => tr!("备份数据库版本无效").to_owned(),
@@ -31,6 +52,7 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         Refusal::ArchiveUnexpectedPath => tr!("ZIP 包含重复、越界或未知路径").to_owned(),
         Refusal::ArchiveSizeOverflow => tr!("ZIP 容量溢出").to_owned(),
         Refusal::ArchiveTooLarge => tr!("ZIP 解压大小超出限制").to_owned(),
+        Refusal::BackupPasswordWrong => tr!("这个备份设有密码，输入的密码不正确").to_owned(),
         Refusal::BackupManifestUnreadable => tr!("备份清单无效或密码错误").to_owned(),
         Refusal::BackupFormatIncompatible => tr!("不兼容的备份格式版本").to_owned(),
         Refusal::BackupManifestMismatch => tr!("清单与 ZIP 内容不一致").to_owned(),
@@ -96,6 +118,7 @@ fn switch_failure(cause: SwitchFailure) -> &'static str {
         SwitchFailure::AccessDenied => tr!("没有权限写入数据位置记录。"),
         SwitchFailure::InUse => tr!("数据位置记录正被其他程序占用。"),
         SwitchFailure::DiskFull => tr!("磁盘空间不足。"),
+        SwitchFailure::CopyUnusable => tr!("新位置的副本打不开。"),
         SwitchFailure::Other => tr!("无法更新数据位置记录。"),
     }
 }

@@ -421,7 +421,7 @@ mod tests {
             snapshot_files_settled: Default::default(),
             data_directory: directory.clone(),
             control_directory: directory,
-            key_path,
+            key_file: key_path.into(),
             database_path,
         };
         let end = unix_time_ms();

@@ -285,6 +285,9 @@ public static class Program {
     public static int Main(string[] arguments) {
         string line = string.Join("|", arguments);
         System.IO.File.AppendAllText(@"$calls", line + "\n");
+        string result = @"$TestDrive\uninstall-result.txt";
+        if (line == "--uninstall-data" && System.IO.File.Exists(result))
+            return int.Parse(System.IO.File.ReadAllText(result));
         return line.Contains("Denied") ? 1 : 0;
     }
 }
@@ -314,6 +317,29 @@ public static class Program {
             Invoke-InstalledScript 'maintenance.ps1' @('-Mode', 'PrepareUpgrade') | Should Be 0
             Invoke-InstalledScript 'register-tasks.ps1' @() | Should Be 0
             @(Get-ScheduledTask -TaskPath $task | ForEach-Object { $_.Triggers[0].Enabled }) -join ' ' | Should Be 'False False'
+
+            # Data that could not be deleted keeps the installation, to try again.
+            Set-Content -LiteralPath "$TestDrive\uninstall-result.txt" 1
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 1
+            Get-Content -LiteralPath $reason -Raw | Should Match 'returned 1'
+            Get-TaskNames | Should Be 'Collector Core'
+            # A copy may be somewhere else, but what comes after the data fails: the reason
+            # says to look first, as trying again deletes the list.
+            Set-Content -LiteralPath "$TestDrive\uninstall-result.txt" 20
+            $service = New-Object -ComObject 'Schedule.Service'
+            $service.Connect()
+            $held = $task.Trim('\') + '\Held'
+            [void] $service.GetFolder('\').CreateFolder($held)
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 1
+            Get-Content -LiteralPath $reason -Raw | Should Match 'Before trying again.*timelens\.log'
+            $service.GetFolder('\').DeleteFolder($held, 0)
+            # With nothing in the way it is no failure: only the uninstaller hears of it.
+            Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 20
+            Test-Path -LiteralPath $reason | Should Be $false
+            Get-TaskNames | Should Be ''
+            Remove-Item -LiteralPath "$TestDrive\uninstall-result.txt"
+            Invoke-InstalledScript 'register-tasks.ps1' @() | Should Be 0
+            Get-TaskNames | Should Be 'Collector Core'
 
             Invoke-InstalledScript 'unregister-tasks.ps1' @('-DataMode', 'Delete') | Should Be 0
             Get-TaskNames | Should Be ''

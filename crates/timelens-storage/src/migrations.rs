@@ -6,13 +6,27 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::{
     Result, StorageError,
-    database::{check_integrity, open_encrypted, schema_version, shm_path, wal_path},
+    database::{check_integrity, checkpoint, open_encrypted, schema_version, shm_path, wal_path},
     staging::{copy_atomically, partial_path, remove_file_if_present},
 };
 
 pub(crate) const BACKUP_FILE: &str = "timelens.sqlite3.migration-backup";
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 17;
+/// The version the last migration leaves, so adding one raises it by itself.
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;
+
+// Versions count up from 1 without a gap. A restore marks the database it
+// migrated as the latest version, so a wrong number would never be noticed later.
+const _: () = {
+    let mut index = 0;
+    while index < MIGRATIONS.len() {
+        assert!(
+            MIGRATIONS[index].version == index as i64 + 1,
+            "migration versions must count up from 1"
+        );
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -499,6 +513,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
 ];
 
+/// Open the database writable and bring it up to the last of `migrations`. One
+/// that is already there is not checked again: the caller has just done so, and
+/// the check reads the whole file.
 pub(crate) fn migrate_database(
     database_path: &Path,
     backup_path: &Path,
@@ -520,13 +537,13 @@ pub(crate) fn migrate_database(
         });
     }
     if current_version >= target_version {
-        check_integrity(&connection)?;
         return Ok(connection);
     }
 
     if had_existing_database {
         check_integrity(&connection)?;
-        connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        // The copy takes the database file alone, so the log must be empty.
+        checkpoint(&connection)?;
         drop(connection);
         copy_atomically(database_path, backup_path)?;
         connection = open_encrypted(database_path, key, false)?;

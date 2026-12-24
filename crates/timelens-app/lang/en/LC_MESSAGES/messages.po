@@ -1709,6 +1709,10 @@ msgstr[1] "{} folder rules"
 msgid "{}:00–{}:00 日均"
 msgstr "{}:00–{}:00 daily average"
 
+#: maintenance_ui.rs
+msgid "{}，但采集器未能恢复记录，请重新启动 Timelens"
+msgstr "{}, but the collector could not resume recording. Restart Timelens"
+
 #: trend_ui.rs
 msgid "上一周期 {} · {}"
 msgstr "Previous period {} · {}"
@@ -1885,6 +1889,10 @@ msgstr "The category name is empty or too long"
 msgid "{}，但重新读取分类失败：{}"
 msgstr "{}, but reading the categories again failed: {}"
 
+#: storage_errors.rs
+msgid "保留天数或空间上限超出支持的范围"
+msgstr "The retention period or space limit is outside the supported range"
+
 #: trend_ui.rs
 msgid "未能读取这段时间的趋势。"
 msgstr "Could not read the trend for this period."
@@ -1917,6 +1925,14 @@ msgstr "Backup file verification failed"
 msgid "切换未完成，原数据仍使用；已验证的副本位于 {}。{}"
 msgstr "Switch incomplete; the original data stays in use. The verified copy is at {}. {}"
 
+#: recovery.rs
+msgid "原来的保留设置读不出来，现在设为永久保留，恢复的记录不会因为过期被清理；超过空间上限时仍会从最旧的删起。请到设置里重新选择保留多久和空间上限。"
+msgstr "The original retention settings couldn't be read, so history is now kept forever and the recovered records won't be cleaned up for being old. Past the space limit, the oldest are still deleted first. Choose how long to keep history and the space limit in Settings."
+
+#: storage_errors.rs
+msgid "快照间隔、保留天数或空间上限超出支持的范围"
+msgstr "The snapshot interval, retention period or space limit is outside the supported range"
+
 #: storage_errors.rs
 msgid "没有权限写入数据位置记录。"
 msgstr "Windows denied writing the data location record."
@@ -1926,9 +1942,37 @@ msgid "数据位置记录正被其他程序占用。"
 msgstr "Another program is using the data location record."
 
 #: storage_errors.rs
+msgid "数据已经清空，但数据密钥没有换成。请重新启动 Timelens，再清空一次"
+msgstr "The data is cleared, but the data key wasn't rotated. Restart Timelens, then clear once more"
+
+#: storage_errors.rs
+msgid "数据库正被其他程序读取，这次没有完成。请稍后再试"
+msgstr "Another program is reading the database, so this didn't finish. Try again in a moment"
+
+#: storage_errors.rs
 msgid "磁盘空间不足。"
 msgstr "The disk is full."
 
 #: storage_errors.rs
 msgid "无法更新数据位置记录。"
 msgstr "Couldn't update the data location record."
+
+#: storage_errors.rs
+msgid "这个备份设有密码，输入的密码不正确"
+msgstr "This backup has a password, and the one entered is wrong"
+
+#: storage_errors.rs
+msgid "采集器没有确认暂停，没有清空任何数据。请稍后再试"
+msgstr "The collector didn't confirm the pause, so nothing was cleared. Try again in a moment"
+
+#: storage_errors.rs
+msgid "上一次更换的数据密钥还没有存到位，没有清空任何数据。请确认数据目录里的密钥文件不是只读、也没有被其他程序占用，重新启动 Timelens 后再试"
+msgstr "The new data key from last time isn't in place yet, so nothing was cleared. Make sure the key files in the data folder aren't read-only or in use by another program, restart Timelens, then try again"
+
+#: storage_errors.rs
+msgid "新位置的副本打不开。"
+msgstr "The copy in the new location can't be opened."
+
+#: storage_errors.rs
+msgid "数据已经恢复，但排除规则还没有更新，采集器仍按原来的规则记录。请重新启动 Timelens"
+msgstr "The data is restored, but the exclusion rules aren't updated yet, so the collector still records by the earlier ones. Restart Timelens"

@@ -31,7 +31,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .min(i64::MAX as u128) as i64;
     let range_started_utc_ms =
         range_ended_utc_ms.saturating_sub(range_minutes.saturating_mul(60_000));
-    let storage = Storage::open(&data_directory)?;
+    // The core may have the dataset open right now, so this only looks.
+    let storage = Storage::open_read_only(&data_directory)?;
     let snapshot_policy = storage.snapshots().policy()?;
     let snapshot_exclusions = storage.snapshots().exclusions()?;
     let timeline = storage

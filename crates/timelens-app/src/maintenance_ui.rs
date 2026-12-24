@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use slint::ComponentHandle;
 use timelens_ipc::PROTOCOL_VERSION;
+use timelens_storage::{Refusal, StorageError};
 
 use crate::background::Actions;
 use crate::i18n::{tr, trn};
@@ -106,6 +107,14 @@ fn install_cleanup_callback(window: &AppWindow, actions: &Actions) {
     });
 }
 
+fn clear_failure(error: &anyhow::Error) -> String {
+    match error.downcast_ref() {
+        // The data is gone, so this one did not fail to clear it.
+        Some(StorageError::Refused(Refusal::KeyChangeFailed)) => error.to_string(),
+        _ => tr!("清空失败：{}", error),
+    }
+}
+
 fn install_clear_callback(window: &AppWindow, actions: &Actions) {
     let settings = window.global::<SettingsState>();
     let actions = actions.clone();
@@ -119,16 +128,37 @@ fn install_clear_callback(window: &AppWindow, actions: &Actions) {
             |storage| {
                 let report = storage
                     .maintenance()
-                    .clear_all_coordinated(Duration::from_secs(12))?;
+                    .clear_all_coordinated(Duration::from_secs(12));
+                // Even one that did not finish may have removed everything shown.
                 data_ui::dataset_changed();
+                let report = report?;
                 storage.record_component_health("core", PROTOCOL_VERSION, None)?;
-                Ok(trn!(
+                let cleared = trn!(
                     report.deleted_rows,
                     "已清空 {} 行本地数据并轮换数据密钥",
                     report.deleted_rows
-                ))
+                );
+                Ok(if report.collector_resumed {
+                    cleared
+                } else {
+                    tr!("{}，但采集器未能恢复记录，请重新启动 Timelens", cleared)
+                })
             },
-            |result| result.unwrap_or_else(|error| tr!("清空失败：{}", error)),
+            |result| result.unwrap_or_else(|error| clear_failure(&error)),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_that_did_not_change_is_not_called_a_failed_clearing() {
+        let refused = |refusal| anyhow::Error::from(StorageError::Refused(refusal));
+        let cleared = refused(Refusal::KeyChangeFailed);
+        assert_eq!(clear_failure(&cleared), cleared.to_string());
+        let kept = refused(Refusal::KeyChangeUnsettled);
+        assert_ne!(clear_failure(&kept), kept.to_string());
+    }
 }

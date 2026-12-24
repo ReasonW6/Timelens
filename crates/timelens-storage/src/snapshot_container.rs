@@ -49,6 +49,24 @@ pub(crate) fn owned_container_name(name: &str) -> bool {
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// What an image kept as a file of its own is encrypted with. Images in the daily
+/// containers each have their own key in the database.
+#[derive(Clone, Copy)]
+pub(crate) enum FileKey<'a> {
+    /// The dataset's key in this file, as before there were containers. Such files
+    /// are still read, never written.
+    Dataset(&'a Path),
+    /// A key that exists only while a restore or a recovery hands over its images.
+    Once(&'a [u8]),
+}
+
+/// Whether an image file is there. Its index is deleted when it is not, so a file
+/// that only cannot be looked up right now is an error and not a missing one.
+fn is_stored(path: &Path) -> Result<bool> {
+    fault("snapshot_lookup")?;
+    Ok(path.try_exists()?)
+}
+
 fn image_path(directory: &Path, name: &str) -> Result<PathBuf> {
     if !owned_container_name(name) && !super::relocation::owned_snapshot_name(name) {
         return Err(invalid("invalid snapshot file name"));
@@ -355,7 +373,7 @@ impl Storage {
         read_payload(
             &self.connection,
             &self.snapshot_directory(),
-            &self.key_path,
+            FileKey::Dataset(&self.key_path()),
             blob_id,
             slot_id,
         )
@@ -364,7 +382,7 @@ impl Storage {
 
     /// Only the image-container layer changes. Historical local-day assignments
     /// from a current backup are retained; old snapshots use OS timezone rules.
-    pub(crate) fn migrate_snapshot_containers(&self) -> Result<()> {
+    fn migrate_snapshot_containers(&self, file_key: FileKey<'_>) -> Result<()> {
         let pending = self.connection.prepare(
             "SELECT s.slot_id,s.blob_id,s.captured_at_utc_ms,d.local_day FROM snapshot_slots s
              LEFT JOIN snapshot_slot_days d USING(slot_id)
@@ -406,12 +424,10 @@ impl Storage {
                     // A day copied before an interruption may since be damaged; the
                     // retained old file is still an authenticated source.
                     let directory = self.snapshot_directory();
-                    let plain = read_payload(&tx, &directory, &self.key_path, blob, None).or_else(
-                        |error| {
-                            read_legacy_payload(&tx, &directory, &self.key_path, blob)
-                                .map_err(|_| error)
-                        },
-                    )?;
+                    let plain =
+                        read_payload(&tx, &directory, file_key, blob, None).or_else(|error| {
+                            read_legacy_payload(&tx, &directory, file_key, blob).map_err(|_| error)
+                        })?;
                     let hash = tx.query_row(
                         "SELECT content_sha256 FROM snapshot_blobs WHERE blob_id=?",
                         [blob],
@@ -430,7 +446,7 @@ impl Storage {
         }
         // Retain all old files until every original reference has a verified
         // replacement. Reopening after any interruption retries idempotently.
-        let has_legacy = if self.snapshot_directory().exists() {
+        let has_legacy = if self.snapshot_directory().try_exists()? {
             fs::read_dir(self.snapshot_directory())?.try_fold(false, |found, entry| {
                 let entry = entry?;
                 Ok::<_, std::io::Error>(
@@ -485,16 +501,19 @@ impl Storage {
             .prepare("SELECT file_name FROM snapshot_blobs ORDER BY blob_id")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(names
-            .into_iter()
-            .filter(|name| directory.join(name).is_file())
-            .collect())
+        let mut stored = Vec::new();
+        for name in names {
+            if is_stored(&directory.join(&name))? {
+                stored.push(name);
+            }
+        }
+        Ok(stored)
     }
 
-    pub(crate) fn reconcile_snapshot_containers(&self) -> Result<()> {
+    pub(crate) fn reconcile_snapshot_containers(&self, file_key: FileKey<'_>) -> Result<()> {
         let directory = self.snapshot_directory();
         // Legacy staged deletes are still understood during the format upgrade.
-        if directory.exists() {
+        if directory.try_exists()? {
             for entry in fs::read_dir(&directory)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -505,7 +524,7 @@ impl Storage {
                 {
                     let referenced: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM snapshot_blobs WHERE file_name=?1 UNION ALL SELECT 1 FROM snapshot_containers WHERE file_name=?1)",[original],|r|r.get(0))?;
                     let path = image_path(&directory, original)?;
-                    if referenced && !path.exists() {
+                    if referenced && !is_stored(&path)? {
                         fs::rename(entry.path(), path)?;
                     } else {
                         fs::remove_file(entry.path())?;
@@ -526,10 +545,14 @@ impl Storage {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (day, name, bytes) in containers {
             let path = image_path(&directory, &name)?;
-            if !path.exists() {
+            if !is_stored(&path)? {
                 let legacy = self.connection.prepare("SELECT b.file_name FROM snapshot_container_records r JOIN snapshot_blobs b USING(blob_id) WHERE r.local_day=?")?
                     .query_map([&day],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                if !legacy.is_empty() && legacy.iter().all(|n| directory.join(n).is_file()) {
+                let mut complete = !legacy.is_empty();
+                for name in &legacy {
+                    complete = complete && is_stored(&image_path(&directory, name)?)?;
+                }
+                if complete {
                     self.connection
                         .execute("DELETE FROM snapshot_containers WHERE local_day=?", [&day])?;
                 } else {
@@ -562,7 +585,7 @@ impl Storage {
         let missing = self.connection.prepare("SELECT b.blob_id,b.file_name FROM snapshot_blobs b WHERE NOT EXISTS(SELECT 1 FROM snapshot_container_records r WHERE r.blob_id=b.blob_id)")?
             .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (blob, name) in missing {
-            if !image_path(&directory, &name)?.exists() {
+            if !is_stored(&image_path(&directory, &name)?)? {
                 let _durable = SnapshotWrite::new(&self.connection)?;
                 let tx =
                     Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
@@ -572,7 +595,7 @@ impl Storage {
                 self.maintenance().checkpoint()?;
             }
         }
-        self.migrate_snapshot_containers()?;
+        self.migrate_snapshot_containers(file_key)?;
         // Reconciliation always sweeps, including after a backup replaced every row.
         self.snapshot_files_settled.set(false);
         self.settle_snapshot_files()
@@ -600,7 +623,7 @@ impl Storage {
             .snapshot_container_files()?
             .into_iter()
             .collect::<BTreeSet<_>>();
-        if directory.exists() {
+        if directory.try_exists()? {
             for entry in fs::read_dir(&directory)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -700,7 +723,7 @@ impl Storage {
         let cleanup = self.finish_snapshot_key_cleanup().and_then(|()| {
             for name in container.map(|(name, _)| name).into_iter().chain(orphans) {
                 let path = image_path(&self.snapshot_directory(), &name)?;
-                if path.exists() {
+                if path.try_exists()? {
                     released += fs::metadata(&path)?.len();
                     fs::remove_file(path)?;
                 }
@@ -975,7 +998,7 @@ impl Storage {
         self.finish_snapshot_key_cleanup()
             .and_then(|()| {
                 let path = image_path(&self.snapshot_directory(), &name)?;
-                if orphan && path.exists() {
+                if orphan && path.try_exists()? {
                     let bytes = fs::metadata(&path)?.len();
                     fs::remove_file(path)?;
                     released = bytes;
@@ -987,17 +1010,7 @@ impl Storage {
     }
 
     fn finish_snapshot_key_cleanup(&self) -> Result<()> {
-        let (busy, remaining): (i64, i64) =
-            self.connection
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-        if busy != 0 || remaining > 0 {
-            return Err(invalid(
-                "snapshot key cleanup is waiting for database readers",
-            ));
-        }
-        Ok(())
+        self.maintenance().checkpoint()
     }
 }
 
@@ -1009,11 +1022,11 @@ fn cleanup_pending(error: StorageError) -> StorageError {
 pub(crate) fn read_payload(
     connection: &Connection,
     directory: &Path,
-    key_path: &Path,
+    file_key: FileKey<'_>,
     blob_id: i64,
     slot_id: Option<i64>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    read_blob(connection, directory, key_path, blob_id, slot_id, false)
+    read_blob(connection, directory, file_key, blob_id, slot_id, false)
 }
 
 /// Reads only the old per-image file a stopped format upgrade keeps, for when
@@ -1021,16 +1034,16 @@ pub(crate) fn read_payload(
 pub(crate) fn read_legacy_payload(
     connection: &Connection,
     directory: &Path,
-    key_path: &Path,
+    file_key: FileKey<'_>,
     blob_id: i64,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    read_blob(connection, directory, key_path, blob_id, None, true)
+    read_blob(connection, directory, file_key, blob_id, None, true)
 }
 
 fn read_blob(
     connection: &Connection,
     directory: &Path,
-    key_path: &Path,
+    file_key: FileKey<'_>,
     blob_id: i64,
     slot_id: Option<i64>,
     legacy_only: bool,
@@ -1061,7 +1074,15 @@ fn read_blob(
         read_record(directory, &record, &hash)?
     } else {
         let bytes = fs::read(image_path(directory, &name)?)?;
-        Zeroizing::new(decrypt_snapshot(&load_key(key_path)?, &bytes, &hash)?)
+        let dataset_key;
+        let key = match file_key {
+            FileKey::Dataset(path) => {
+                dataset_key = load_key(path)?;
+                dataset_key.as_slice()
+            }
+            FileKey::Once(key) => key,
+        };
+        Zeroizing::new(decrypt_snapshot(key, &bytes, &hash)?)
     };
     if plain.len() as u64 != size || snapshot_pixel_hash(&plain, width, height)? != hash {
         return Err(invalid("snapshot image failed integrity verification"));
@@ -1134,7 +1155,7 @@ pub(crate) mod tests {
             let hash: [u8; 32] = hash.try_into().unwrap();
             let plain = storage.read_snapshot_payload(id, None).unwrap();
             let bytes =
-                encrypt_snapshot(&load_key(&storage.key_path).unwrap(), &plain, &hash).unwrap();
+                encrypt_snapshot(&load_key(&storage.key_path()).unwrap(), &plain, &hash).unwrap();
             let path = storage.snapshot_directory().join(name);
             crate::staging::write_new_file(&path, &bytes).unwrap();
             originals.push((path, bytes));
@@ -1188,7 +1209,7 @@ pub(crate) mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_ne!(keys[0], keys[1]);
-        assert_ne!(keys[0], load_key(&storage.key_path).unwrap().as_slice());
+        assert_ne!(keys[0], load_key(&storage.key_path()).unwrap().as_slice());
     }
 
     #[test]
@@ -1343,7 +1364,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
@@ -1383,7 +1404,7 @@ pub(crate) mod tests {
             .connection
             .execute_batch("PRAGMA busy_timeout=0")
             .unwrap();
-        let key = load_key(&storage.key_path).unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
         let reader = crate::database::open_encrypted(&storage.database_path, &key, true).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM snapshot_slots;")
@@ -2226,5 +2247,60 @@ pub(crate) mod tests {
         assert_eq!(files(&target).len(), 2);
         assert_eq!(target.snapshots().load_image(first).unwrap().webp, a.webp);
         assert_eq!(target.snapshots().load_image(second).unwrap().webp, b.webp);
+    }
+
+    #[test]
+    fn an_image_file_that_cannot_be_looked_up_keeps_its_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let a = request(1_700_000_000_000, 10);
+        let id = storage.snapshots().store(&a).unwrap();
+        let container = files(&storage).remove(0);
+        drop(storage);
+        // The disk answers with an error: the day stays, for a later open to check.
+        fail_at("snapshot_lookup");
+        let storage = Storage::open(directory.path()).unwrap();
+        assert!(crate::faults::failed());
+        assert_eq!(storage.snapshots().load_image(id).unwrap().webp, a.webp);
+        drop(storage);
+        // It answers that there is no such file: only then does the index go.
+        fs::remove_file(container).unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        assert!(storage.snapshots().load_image(id).is_err());
+        assert!(storage.snapshot_container_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn images_handed_over_by_a_restore_are_read_with_the_key_made_for_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let a = request(1_700_000_000_000, 10);
+        let id = storage.snapshots().store(&a).unwrap();
+        // The way a restore hands them over: a file per image and no containers.
+        let image_key = random_key().unwrap();
+        let hash = snapshot_pixel_hash(&a.webp, a.pixel_width, a.pixel_height).unwrap();
+        let name: String = storage
+            .connection
+            .query_row("SELECT file_name FROM snapshot_blobs", [], |r| r.get(0))
+            .unwrap();
+        let handed_over = storage.snapshot_directory().join(name);
+        crate::staging::write_new_file(
+            &handed_over,
+            &encrypt_snapshot(&image_key, &a.webp, &hash).unwrap(),
+        )
+        .unwrap();
+        storage
+            .connection
+            .execute_batch(
+                "DELETE FROM snapshot_container_records; DELETE FROM snapshot_containers;",
+            )
+            .unwrap();
+
+        // The dataset's own key does not open them, and the file stays.
+        assert!(storage.reconcile_snapshot_files().is_err());
+        assert!(handed_over.exists());
+        storage.adopt_snapshot_files(&image_key).unwrap();
+        assert!(!handed_over.exists());
+        assert_eq!(storage.snapshots().load_image(id).unwrap().webp, a.webp);
     }
 }

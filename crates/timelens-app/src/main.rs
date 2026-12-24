@@ -81,6 +81,11 @@ slint::include_modules!();
 /// so history past its retention lingers at most this long.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How long after the start its first run waits. Opening the dataset has just
+/// checked it, and history that expired while Timelens was off can wait a little
+/// longer. Runs shorter than this leave it to the next longer one.
+const MAINTENANCE_DELAY: Duration = Duration::from_secs(3 * 60);
+
 /// Timelens runs as the signed-in user; only the collector is elevated.
 fn require_ordinary_privilege() -> Result<()> {
     use windows_sys::Win32::{
@@ -115,21 +120,20 @@ fn require_ordinary_privilege() -> Result<()> {
     Ok(())
 }
 
+/// How `--uninstall-data` ends when everything it could find is deleted but the data or
+/// a copy of it may be somewhere else. The uninstaller goes on and tells the user;
+/// `maintenance.ps1` and `Timelens.iss` know the number.
+const COPY_MAY_REMAIN: i32 = 20;
+
 /// Deletes everything Timelens keeps for this user, when the uninstaller asks.
-fn delete_user_data(options: &Options) -> Result<()> {
+/// Returns what to tell the user of data that may still be somewhere.
+fn delete_user_data(options: &Options) -> Result<Vec<String>> {
     let _instance = SingleInstanceGuard::acquire_core()?;
     let _collector =
         SingleInstanceGuard::acquire_collector().context(tr!("删除数据前必须先停止采集器"))?;
-    let data = options.data_directory()?;
     let control = options.control_directory()?;
-    // One left behind would be a whole dataset with its key.
-    data_ui::remove_stale_restore_stages(&control, &data)
-        .context("an interrupted restore could not be cleaned up")?;
-    Storage::delete_owned_dataset(&data)?;
-    if data != control {
-        Storage::delete_owned_dataset(&control)?;
-    }
-    local_config::delete_all(&control)
+    let data = local_config::resolve_for_deletion(&control)?;
+    local_config::delete_user_data(&control, &data)
 }
 
 fn main() -> Result<()> {
@@ -161,12 +165,23 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if options.uninstall_data {
-        // Logging starts only once it failed: the log is among what gets deleted.
-        return delete_user_data(&options).inspect_err(|_| {
+        // Logging starts only once there is something to tell: the log is among what
+        // gets deleted.
+        let log = || {
             if let Ok(control) = options.control_directory() {
+                let _ = std::fs::create_dir_all(&control);
                 diagnostics::install(control.join(diagnostics::CORE_LOG_FILE), "Timelens");
             }
-        });
+        };
+        let left = delete_user_data(&options).inspect_err(|_| log())?;
+        if !left.is_empty() {
+            log();
+            for line in left {
+                diagnostics::record(&line);
+            }
+            std::process::exit(COPY_MAY_REMAIN);
+        }
+        return Ok(());
     }
     #[cfg(debug_assertions)]
     let qa_headless = qa::start_headless(options.data_directory.as_deref())?;
@@ -216,29 +231,21 @@ fn run() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let mut storage = recovery::open(
-        options.data_directory(),
-        &control_directory,
-        options.recover,
-    )?;
+    let data_directory = options.data_directory();
+    // Before the recovery window can open: work cut short there would otherwise
+    // pile up, a whole dataset each time, until the disk is full. A headless QA run
+    // has no singleton to say that nothing is running.
+    if !qa_headless {
+        let data = data_directory.as_ref().unwrap_or(&control_directory);
+        if let Err(error) = data_ui::remove_unfinished_work(&control_directory, data) {
+            diagnostics::record(&format!(
+                "unfinished work could not be cleaned up yet: {error}"
+            ));
+        }
+    }
+    let mut storage = recovery::open(data_directory, &control_directory, options.recover)?;
     storage.set_control_directory(&control_directory)?;
     let data_directory = storage.data_directory().to_path_buf();
-    if let Err(error) = data_ui::remove_stale_restore_stages(&control_directory, &data_directory) {
-        eprintln!("an interrupted restore could not be cleaned up yet: {error}");
-    }
-    let retention = storage
-        .maintenance()
-        .apply_retention(unix_time_ms())
-        .context("failed to apply the configured retention policy")?;
-    if retention.activity_items > 0 || retention.input_items > 0 || retention.snapshot_items > 0 {
-        println!(
-            "retention cleanup complete: snapshot_items={} activity_items={} input_items={} released_bytes={}",
-            retention.snapshot_items,
-            retention.activity_items,
-            retention.input_items,
-            retention.released_bytes
-        );
-    }
     storage.record_component_health("core", PROTOCOL_VERSION, None)?;
     let collector_task = options.collector_task();
     if let Some(task) = &collector_task {
@@ -301,6 +308,9 @@ fn run() -> Result<()> {
     }
     let maintenance_storage = Arc::clone(&storage);
     thread::spawn(move || {
+        // Both steps hold the storage, and on a day's first start the check reads
+        // all of it. The window and the tray come first.
+        thread::sleep(MAINTENANCE_DELAY);
         loop {
             // Each step runs on its own, so one that fails (as the integrity check
             // does on a quarantined dataset) does not skip the other; failures are
@@ -473,5 +483,29 @@ fn apply_qa_viewport(window: &AppWindow) {
         window
             .window()
             .set_size(slint::LogicalSize::new(width as f32, height as f32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COPY_MAY_REMAIN;
+
+    /// Any other number stops the uninstaller, as a failure does.
+    #[test]
+    fn the_uninstaller_knows_the_number_for_data_that_may_remain() {
+        let installer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer");
+        for (script, line) in [
+            (
+                "maintenance.ps1",
+                format!("$copyMayRemain = {COPY_MAY_REMAIN}"),
+            ),
+            (
+                "Timelens.iss",
+                format!("CopyMayRemainCode = {COPY_MAY_REMAIN};"),
+            ),
+        ] {
+            let text = std::fs::read_to_string(installer.join(script)).unwrap();
+            assert!(text.lines().any(|found| found.trim() == line), "{line}");
+        }
     }
 }

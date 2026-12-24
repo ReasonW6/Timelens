@@ -3,41 +3,52 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
+use zeroize::Zeroizing;
 
 use super::{Refusal, Result, StorageError};
 
 pub(crate) const DATABASE_FILE: &str = "timelens.sqlite3";
 
+/// Why a dataset takes no more writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Quarantine {
+    /// What is stored is damaged: the way on is recovery.
+    Damaged,
+    /// Which key the file ended up with after a change of the key could not be
+    /// confirmed. Nothing is damaged, and the next start finds out.
+    KeyUnconfirmed,
+}
+
 /// Before the next database access, latch corruption reported by any statement.
 /// All storage entrypoints use this connection, including UI operations.
 pub(crate) struct GuardedConnection {
     raw: Connection,
-    quarantined: std::cell::Cell<bool>,
+    quarantined: std::cell::Cell<Option<Quarantine>>,
 }
 
 impl From<Connection> for GuardedConnection {
     fn from(raw: Connection) -> Self {
         Self {
             raw,
-            quarantined: std::cell::Cell::new(false),
+            quarantined: Default::default(),
         }
     }
 }
 
 impl GuardedConnection {
-    pub(crate) fn quarantine(&self) {
-        if !self.quarantined.replace(true) {
+    /// Stop writing. The first reason stays: under a key that was not confirmed,
+    /// sound pages read as damaged ones.
+    pub(crate) fn quarantine(&self, reason: Quarantine) {
+        if self.quarantined.get().is_none() {
+            self.quarantined.set(Some(reason));
             let _ = self.raw.execute_batch("PRAGMA query_only=ON;");
         }
     }
-    pub(crate) fn is_quarantined(&self) -> bool {
+    pub(crate) fn quarantined(&self) -> Option<Quarantine> {
         // SAFETY: `self.raw` owns an open connection, so its handle is valid for this read-only query.
         let code = unsafe { rusqlite::ffi::sqlite3_errcode(self.raw.handle()) };
-        if matches!(
-            code,
-            rusqlite::ffi::SQLITE_CORRUPT | rusqlite::ffi::SQLITE_NOTADB
-        ) {
-            self.quarantine();
+        if means_damage(code) {
+            self.quarantine(Quarantine::Damaged);
         }
         self.quarantined.get()
     }
@@ -46,16 +57,43 @@ impl GuardedConnection {
 impl std::ops::Deref for GuardedConnection {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        self.is_quarantined();
+        self.quarantined();
         &self.raw
     }
 }
 
 impl std::ops::DerefMut for GuardedConnection {
     fn deref_mut(&mut self) -> &mut Connection {
-        self.is_quarantined();
+        self.quarantined();
         &mut self.raw
     }
+}
+
+/// Whether SQLite's error code says the file is damaged. Connections report
+/// extended codes, such as `SQLITE_CORRUPT_INDEX`, whose low byte is the kind.
+fn means_damage(code: std::ffi::c_int) -> bool {
+    matches!(
+        code & 0xff,
+        rusqlite::ffi::SQLITE_CORRUPT | rusqlite::ffi::SQLITE_NOTADB
+    )
+}
+
+/// `before`, then `key` as SQLCipher's raw-key literal, then `after`. Built in
+/// one allocation of the full length, so wiping it leaves no copy behind.
+pub(crate) fn with_raw_key(before: &str, key: &[u8], after: &str) -> Zeroizing<String> {
+    let mut text = Zeroizing::new(String::with_capacity(
+        before.len() + key.len() * 2 + 3 + after.len(),
+    ));
+    text.push_str(before);
+    text.push_str("x'");
+    for byte in key {
+        for digit in [byte >> 4, byte & 0xf] {
+            text.push(char::from(b"0123456789abcdef"[usize::from(digit)]));
+        }
+    }
+    text.push('\'');
+    text.push_str(after);
+    text
 }
 
 pub(crate) fn open_encrypted(path: &Path, key: &[u8], read_only: bool) -> Result<Connection> {
@@ -67,8 +105,7 @@ pub(crate) fn open_encrypted(path: &Path, key: &[u8], read_only: bool) -> Result
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
     let connection = Connection::open_with_flags(path, flags)?;
-    let key_hex = hex::encode(key);
-    connection.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
+    connection.execute_batch(&with_raw_key("PRAGMA key = \"", key, "\";"))?;
     if cipher_version(&connection)?.is_empty() {
         return Err(StorageError::CipherUnavailable);
     }
@@ -116,7 +153,37 @@ pub(crate) fn check_integrity(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn rekey(connection: &Connection, key: &[u8]) -> Result<()> {
-    connection.execute_batch(&format!("PRAGMA rekey = \"x'{}'\";", hex::encode(key)))?;
+    connection.execute_batch(&with_raw_key("PRAGMA rekey = \"", key, "\";"))?;
+    Ok(())
+}
+
+/// Whether the database at `path` decrypts with `key`, by its first page. A wrong
+/// key and a damaged first page look alike; any other failure, such as another
+/// program holding the file, is an error.
+pub(crate) fn opens_with(path: &Path, key: &[u8]) -> Result<bool> {
+    match schema_version(&open_encrypted(path, key, true)?) {
+        Ok(_) => Ok(true),
+        Err(StorageError::Sqlite(error))
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Fold the whole WAL back into the database and empty it. SQLite reports a
+/// checkpoint that another reader kept from finishing in the row it returns,
+/// not as an error, so whoever copies the database file or relies on the log
+/// being gone would never know.
+pub(crate) fn checkpoint(connection: &Connection) -> Result<()> {
+    let (busy, remaining): (i64, i64) =
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if busy != 0 || remaining > 0 {
+        return Err(StorageError::Refused(Refusal::DatabaseInUse));
+    }
     Ok(())
 }
 
@@ -171,4 +238,68 @@ pub(crate) fn full_check(c: &Connection) -> Result<()> {
         return Err(StorageError::Refused(Refusal::DatabaseReferencesFailed));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fixtures, keys::load_key};
+
+    #[test]
+    fn every_kind_of_corruption_counts_as_damage_and_nothing_else_does() {
+        for code in [
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_CORRUPT_INDEX,
+            rusqlite::ffi::SQLITE_CORRUPT_SEQUENCE,
+            rusqlite::ffi::SQLITE_CORRUPT_VTAB,
+            rusqlite::ffi::SQLITE_NOTADB,
+        ] {
+            assert!(means_damage(code), "{code}");
+        }
+        for code in [
+            rusqlite::ffi::SQLITE_OK,
+            rusqlite::ffi::SQLITE_DONE,
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_IOERR_READ,
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+        ] {
+            assert!(!means_damage(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_key_literal_fills_its_one_allocation() {
+        let key = [0x00, 0x1f, 0xa0, 0xff];
+        let text = with_raw_key("PRAGMA key = \"", &key, "\";");
+        assert_eq!(*text, "PRAGMA key = \"x'001fa0ff'\";");
+        assert_eq!(text.capacity(), text.len());
+    }
+
+    #[test]
+    fn a_checkpoint_a_reader_holds_up_is_reported() {
+        let (_directory, storage) = fixtures::storage();
+        storage
+            .connection
+            .execute_batch("PRAGMA busy_timeout=0")
+            .unwrap();
+        let key = load_key(&storage.key_path()).unwrap();
+        let reader = open_encrypted(&storage.database_path, &key, true).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM collector_runs;")
+            .unwrap();
+        storage.record_component_health("core", 1, None).unwrap();
+        assert!(matches!(
+            checkpoint(&storage.connection),
+            Err(StorageError::Refused(Refusal::DatabaseInUse))
+        ));
+        drop(reader);
+        checkpoint(&storage.connection).unwrap();
+        assert_eq!(
+            wal_path(&storage.database_path)
+                .metadata()
+                .map_or(0, |log| log.len()),
+            0
+        );
+    }
 }

@@ -4,24 +4,27 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
+    io::{ErrorKind, Read, Seek, Write},
     path::Path,
 };
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
-use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{
+    AesMode, CompressionMethod, ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions,
+};
 
 use super::{
     Backup, Refusal, Result, Storage, StorageError,
     crypto::{encrypt_snapshot, random_snapshot_file_name, sha256},
     database::{
-        DATABASE_FILE, cipher_version, full_check, open_encrypted, row_u64, schema_version,
+        DATABASE_FILE, Quarantine, cipher_version, full_check, open_encrypted, row_u64,
+        schema_version, with_raw_key,
     },
-    keys::{KEY_FILE, load_key, load_or_create_key},
+    keys::{KEY_FILE, load_key, load_or_create_key, random_key},
     migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS},
-    snapshot_container,
+    snapshot_container::{self, FileKey},
     snapshots::snapshot_pixel_hash,
     staging::{RESTORE_STAGE_PREFIX, StageDir, write_new_file},
     unix_time_ms,
@@ -134,13 +137,20 @@ impl Storage {
         &self.data_directory
     }
     pub fn is_quarantined(&self) -> bool {
-        self.connection.is_quarantined()
+        self.quarantine().is_some()
+    }
+    /// Why the dataset takes no more writes, if it does not.
+    pub fn quarantine(&self) -> Option<Quarantine> {
+        self.connection.quarantined()
     }
     pub(crate) fn ensure_writable(&self) -> Result<()> {
-        if self.is_quarantined() {
-            return Err(StorageError::Refused(Refusal::Quarantined));
+        match self.quarantine() {
+            None => Ok(()),
+            Some(Quarantine::Damaged) => Err(StorageError::Refused(Refusal::Quarantined)),
+            Some(Quarantine::KeyUnconfirmed) => {
+                Err(StorageError::Refused(Refusal::KeyChangeFailed))
+            }
         }
-        Ok(())
     }
 
     /// All validation happens before this returns. Stage contents are encrypted with
@@ -183,7 +193,15 @@ impl Storage {
                 return Err(StorageError::Refused(Refusal::ArchiveTooLarge));
             }
         }
-        let manifest = read_entry(&mut archive, "manifest.json", password, 32 * 1024 * 1024)?;
+        let manifest = read_entry(&mut archive, "manifest.json", password, 32 * 1024 * 1024)
+            .map_err(|error| match error {
+                // The archive holds only two bytes to tell a wrong password by at once.
+                // One that passes shows here, when what it decrypts fails its check.
+                StorageError::Io(error) if error.kind() == ErrorKind::InvalidData => {
+                    StorageError::Refused(Refusal::BackupManifestUnreadable)
+                }
+                error => error,
+            })?;
         let info: BackupInfo = serde_json::from_slice(&manifest)
             .map_err(|_| StorageError::Refused(Refusal::BackupManifestUnreadable))?;
         if info.format_version != FORMAT {
@@ -208,6 +226,8 @@ impl Storage {
         let db = verified_entry(&mut archive, "database.sqlite3", password, MAX_DB, &entries)?;
         let mut plain = Connection::open_in_memory()?;
         plain.deserialize_read_exact("main", db.as_slice(), db.len(), false)?;
+        // SQLite has its own copy now, and this one can take up to MAX_DB.
+        drop(db);
         plain.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
         if schema_version(&plain)? != info.schema_version {
             return Err(StorageError::Refused(Refusal::BackupSchemaMismatch));
@@ -230,10 +250,7 @@ impl Storage {
         let database = directory.path().join(DATABASE_FILE);
         plain.execute(
             "ATTACH DATABASE ? AS staged KEY ?",
-            params![
-                database.to_string_lossy(),
-                format!("x'{}'", hex::encode(&*key))
-            ],
+            params![database.to_string_lossy(), *with_raw_key("", &key, "")],
         )?;
         let export = plain.query_row("SELECT sqlcipher_export('staged')", [], |_| Ok(()));
         if export.is_ok() {
@@ -241,21 +258,25 @@ impl Storage {
         }
         plain.execute_batch("DETACH DATABASE staged")?;
         export?;
+        let cipher_version = cipher_version(&plain)?;
+        // The images are next, and the plain database is not needed for them.
+        drop(plain);
         let storage = Storage {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
             connection: open_encrypted(&database, &key, false)?.into(),
             data_directory: directory.path().into(),
             control_directory: directory.path().into(),
-            key_path: directory.path().join(KEY_FILE),
+            key_file: directory.path().join(KEY_FILE).into(),
             database_path: database,
-            cipher_version: cipher_version(&plain)?,
+            cipher_version,
         };
         let blobs=storage.connection.prepare("SELECT blob_id,content_sha256,plaintext_bytes,pixel_width,pixel_height FROM snapshot_blobs")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,i64>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if entries.len() != blobs.len() + 1 {
             return Err(StorageError::Refused(Refusal::BackupImageCountMismatch));
         }
         fs::create_dir_all(directory.path().join("snapshots"))?;
+        let image_key = random_key()?;
         for (id, hash, size, width, height) in blobs {
             if width > 16384 || height > 16384 || u64::from(width) * u64::from(height) > 33_554_432
             {
@@ -276,7 +297,7 @@ impl Storage {
             let hash: [u8; 32] = hash
                 .try_into()
                 .map_err(|_| StorageError::Refused(Refusal::ImageHashInvalid))?;
-            let encrypted = encrypt_snapshot(&key, &bytes, &hash)?;
+            let encrypted = encrypt_snapshot(&image_key, &bytes, &hash)?;
             let name = random_snapshot_file_name()?;
             write_new_file(&directory.path().join("snapshots").join(&name), &encrypted)?;
             storage.connection.execute(
@@ -284,7 +305,7 @@ impl Storage {
                 params![name, encrypted.len() as i64, id],
             )?;
         }
-        storage.reconcile_snapshot_files()?;
+        storage.adopt_snapshot_files(&image_key)?;
         storage.verify_snapshot_containers()?;
         full_check(&storage.connection)?;
         storage.maintenance().checkpoint()?;
@@ -317,7 +338,12 @@ fn read_entry<R: Read + Seek>(
     password: Option<&str>,
     cap: u64,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let entry = archive.by_name_decrypt(name, password.unwrap_or("").as_bytes())?;
+    let entry = archive
+        .by_name_decrypt(name, password.unwrap_or("").as_bytes())
+        .map_err(|error| match error {
+            ZipError::InvalidPassword => StorageError::Refused(Refusal::BackupPasswordWrong),
+            error => error.into(),
+        })?;
     if entry.size() > cap {
         return Err(StorageError::Refused(Refusal::BackupFileTooLarge));
     }
@@ -387,7 +413,10 @@ impl Backup<'_> {
             Ok(())
         };
         self.storage.connection.execute_batch(
-            "ATTACH DATABASE ':memory:' AS portable KEY ''; PRAGMA portable.journal_mode=MEMORY;",
+            // Rows deleted from the copy below, image keys above all, must not stay in
+            // its free pages, which go into the backup too.
+            "ATTACH DATABASE ':memory:' AS portable KEY ''; PRAGMA portable.journal_mode=MEMORY;
+             PRAGMA portable.secure_delete=ON;",
         )?;
         let build: Result<()> = (|| {
             self.storage
@@ -464,7 +493,7 @@ impl Backup<'_> {
             return Err(StorageError::Refused(Refusal::ReplaceNeedsConfirmation));
         }
         prepared.storage.verify_snapshot_containers()?;
-        let stage_key = load_key(&prepared.storage.key_path)?;
+        let stage_key = load_key(&prepared.storage.key_path())?;
         fs::create_dir_all(self.storage.snapshot_directory())?;
         let containers = prepared
             .storage
@@ -510,7 +539,7 @@ impl Backup<'_> {
                 snapshot_container::read_payload(
                     &prepared.storage.connection,
                     &self.storage.snapshot_directory(),
-                    &prepared.storage.key_path,
+                    FileKey::Dataset(&prepared.storage.key_path()),
                     blob,
                     Some(id),
                 )?;
@@ -529,7 +558,7 @@ impl Backup<'_> {
             "ATTACH DATABASE ? AS restore_source KEY ?",
             params![
                 prepared.storage.database_path.to_string_lossy(),
-                format!("x'{}'", hex::encode(&*stage_key))
+                *with_raw_key("", &stage_key, "")
             ],
         )?;
         self.storage
@@ -567,11 +596,32 @@ impl Backup<'_> {
             let _ = self.storage.reconcile_snapshot_files();
         }
         replace?;
-        detach?;
-        self.storage.maintenance().checkpoint()?;
-        self.storage.reconcile_snapshot_files()?;
-        self.storage.collection().sync_policy()?;
-        Ok(())
+        // The dataset is replaced. What is left only tidies up and the next start
+        // does it too, so none of it may make the restore look undone.
+        for (step, result) in [
+            (
+                "letting go of the backup",
+                detach.map_err(StorageError::from),
+            ),
+            (
+                "folding the log in",
+                self.storage.maintenance().checkpoint(),
+            ),
+            (
+                "removing the previous images",
+                self.storage.reconcile_snapshot_files(),
+            ),
+        ] {
+            if let Err(error) = result {
+                eprintln!("after the restore, {step} failed: {error}");
+            }
+        }
+        // Until this one is done the collector goes by the previous rules, which the
+        // user has to know, but not as a restore that failed.
+        self.storage.collection().sync_policy().map_err(|error| {
+            eprintln!("after the restore, writing the collection policy failed: {error}");
+            StorageError::Refused(Refusal::RestoredRulesPending)
+        })
     }
 
     /// Exports the statistics of a range: each application's time and input,
@@ -719,8 +769,8 @@ mod tests {
             source.timeline().between(1000, 6000).unwrap().applications
         );
         assert_ne!(
-            *load_key(&target.key_path).unwrap(),
-            *load_key(&source.key_path).unwrap()
+            *load_key(&target.key_path()).unwrap(),
+            *load_key(&source.key_path()).unwrap()
         );
         assert!(
             !fs::read(target.database_path())
@@ -740,6 +790,78 @@ mod tests {
         target.maintenance().verify_integrity().unwrap();
     }
     #[test]
+    fn a_restore_whose_rules_cannot_be_written_yet_says_so_and_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_source, mut source) = fixtures::storage();
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut target = Storage::open(directory.path()).unwrap();
+        let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(directory.path().join(timelens_ipc::privacy::POLICY_FILE))
+            .unwrap();
+        assert!(matches!(
+            target.backup().replace(prepared, false),
+            Err(StorageError::Refused(Refusal::RestoredRulesPending))
+        ));
+        drop(held);
+        assert_eq!(
+            target.timeline().between(1000, 6000).unwrap().applications,
+            source.timeline().between(1000, 6000).unwrap().applications
+        );
+    }
+    #[test]
+    fn a_restore_that_is_committed_is_not_called_undone_when_a_reader_holds_up_the_log() {
+        let (_source, mut source) = fixtures::storage();
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut target = Storage::open(directory.path()).unwrap();
+        target
+            .connection
+            .execute_batch("PRAGMA busy_timeout=0")
+            .unwrap();
+        let key = load_key(&target.key_path()).unwrap();
+        let reader = open_encrypted(&target.database_path, &key, true).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM collector_runs;")
+            .unwrap();
+        // The next start would write it again, but the collector reads it before.
+        let policy = directory.path().join(timelens_ipc::privacy::POLICY_FILE);
+        fs::remove_file(&policy).unwrap();
+        let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
+        target.backup().replace(prepared, false).unwrap();
+        assert!(target.maintenance().checkpoint().is_err());
+        assert!(policy.exists());
+        assert_eq!(
+            target.timeline().between(1000, 6000).unwrap().applications,
+            source.timeline().between(1000, 6000).unwrap().applications
+        );
+    }
+    #[test]
     fn password_and_tampering_fail_before_replacement() {
         let (_source, mut source) = fixtures::storage();
         let folder = tempfile::tempdir().unwrap();
@@ -754,8 +876,15 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(Storage::prepare_restore(&path, Some("wrong"), folder.path()).is_err());
-        assert!(Storage::prepare_restore(&path, None, folder.path()).is_err());
+        for wrong in [Some("wrong"), None] {
+            assert!(matches!(
+                Storage::prepare_restore(&path, wrong, folder.path()),
+                Err(StorageError::Refused(
+                    // One wrong password in 65536 passes the first, short check.
+                    Refusal::BackupPasswordWrong | Refusal::BackupManifestUnreadable
+                ))
+            ));
+        }
         assert!(
             Storage::prepare_restore(&path, Some("independent-passphrase"), folder.path()).is_ok()
         );
@@ -856,5 +985,131 @@ mod tests {
         assert!(matches!(&names[..], [name] if name.starts_with(RESTORE_STAGE_PREFIX)));
         drop(prepared);
         assert_eq!(fs::read_dir(stages.path()).unwrap().count(), 0);
+    }
+
+    fn exported_database(source: &mut Storage, include_snapshots: bool) -> Zeroizing<Vec<u8>> {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("portable.zip");
+        source
+            .backup()
+            .export(
+                &archive,
+                BackupOptions {
+                    include_snapshots,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let mut zip = ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        read_entry(&mut zip, "database.sqlite3", None, MAX_DB).unwrap()
+    }
+
+    #[test]
+    fn no_page_of_a_backup_still_holds_an_image_key() {
+        let (_source, mut source) = fixtures::storage();
+        for color in 1..40 {
+            source
+                .snapshots()
+                .store(&snapshot_container::tests::request(
+                    1_700_000_000_000 + i64::from(color) * 1000,
+                    color,
+                ))
+                .unwrap();
+        }
+        let keys = source
+            .connection
+            .prepare("SELECT record_key FROM snapshot_container_records")
+            .unwrap()
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(keys.len(), 39);
+        for include_snapshots in [false, true] {
+            let database = exported_database(&mut source, include_snapshots);
+            assert!(fixtures::contains_bytes(&database, b"editor.exe"));
+            for key in &keys {
+                assert!(!fixtures::contains_bytes(&database, key));
+            }
+        }
+    }
+
+    /// A backup as the version that wrote schema 12 made it, with one image from
+    /// before there were daily containers.
+    fn backup_of_schema_12(archive: &Path, webp: &[u8]) {
+        let mut plain = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..12] {
+            plain.execute_batch(migration.sql).unwrap();
+        }
+        plain.pragma_update(None, "user_version", 12).unwrap();
+        let hash = snapshot_pixel_hash(webp, 16, 12).unwrap();
+        plain
+            .execute(
+                "INSERT INTO snapshot_blobs VALUES(1,'0123456789abcdef0123456789abcdef.tlsnap',?1,?2,?2,16,12,1700000000000)",
+                params![hash.as_slice(), webp.len() as i64],
+            )
+            .unwrap();
+        plain
+            .execute_batch(
+                "INSERT INTO snapshot_slots (
+                    slot_started_utc_ms,captured_at_utc_ms,display_key,display_x,display_y,display_width,display_height,
+                    orientation_degrees,pixel_width,pixel_height,blob_id,trigger,capture_method,result,missing_reason,timeline_started_utc_ms,timeline_ended_utc_ms)
+                 VALUES(1700000000000,1700000000010,'session',0,0,16,12,0,16,12,1,'manual','desktop_duplication','success',NULL,1700000000000,1700000000001);
+                 INSERT INTO applications VALUES('path:c:\\old\\editor.exe',1,1000,6000);
+                 UPDATE retention_policy SET retention_days=90;",
+            )
+            .unwrap();
+        let database = plain.serialize("main").unwrap();
+        let mut zip = ZipWriter::new(File::create(archive).unwrap());
+        let mut files = Vec::new();
+        for (name, bytes) in [
+            ("snapshots/1.webp", webp),
+            ("database.sqlite3", &database[..]),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+            files.push(BackupEntry {
+                name: name.into(),
+                bytes: bytes.len() as u64,
+                sha256: hex::encode(sha256(bytes).unwrap()),
+            });
+        }
+        let info = BackupInfo {
+            format_version: 1,
+            schema_version: 12,
+            created_utc_ms: 1_700_000_100_000,
+            includes_snapshots: true,
+            files,
+        };
+        zip.start_file("manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&json(&info).unwrap()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn a_backup_from_an_older_version_restores_with_its_images() {
+        let folder = tempfile::tempdir().unwrap();
+        let archive = folder.path().join("old.zip");
+        let image = snapshot_container::tests::request(1_700_000_000_000, 10);
+        backup_of_schema_12(&archive, &image.webp);
+        let target = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(target.path()).unwrap();
+        let prepared = Storage::prepare_restore(&archive, None, folder.path()).unwrap();
+        storage.backup().replace(prepared, false).unwrap();
+        drop(storage);
+        let storage = Storage::open(target.path()).unwrap();
+        assert_eq!(storage.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(storage.snapshots().load_image(1).unwrap().webp, image.webp);
+        assert_eq!(
+            storage.maintenance().retention_policy().unwrap().days,
+            Some(90)
+        );
+        let application: String = storage
+            .connection
+            .query_row("SELECT identity FROM applications", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(application, "path:c:\\old\\editor.exe");
+        storage.maintenance().verify_integrity().unwrap();
     }
 }
