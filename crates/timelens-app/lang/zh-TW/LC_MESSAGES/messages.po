@@ -1509,8 +1509,8 @@ msgid "载入更早的记录"
 msgstr "載入更早的記錄"
 
 #: labels.rs
-msgid "输入计数溢出"
-msgstr "輸入計數溢位"
+msgid "部分输入没有计入"
+msgstr "部分輸入沒有計入"
 
 #: pause.rs
 msgid "还剩 {} 分钟"

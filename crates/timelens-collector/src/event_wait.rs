@@ -56,6 +56,7 @@ mod tests {
                     calls.set(calls.get() + 1);
                     WindowEvents {
                         reconcile,
+                        desktop_switched: false,
                         events: if reconcile {
                             vec![]
                         } else {

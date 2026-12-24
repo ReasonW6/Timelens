@@ -14,10 +14,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Seek, SeekFrom, Write},
-    os::windows::{
-        fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
+    os::windows::{fs::OpenOptionsExt, io::FromRawHandle},
     panic,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -27,16 +24,15 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, SYSTEMTIME},
-    Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        GetFileInformationByHandle,
-    },
+    Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     System::{
         Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle},
         Pipes::CreatePipe,
         SystemInformation::GetSystemTime,
     },
 };
+
+use crate::plain_file::is_plain_file;
 
 /// The core's log.
 pub const CORE_LOG_FILE: &str = "timelens.log";
@@ -125,7 +121,7 @@ fn append_line(path: &Path, text: &str) -> std::io::Result<()> {
         .create(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if !is_plain_file(&file) {
+    if !is_plain_file(&file)? {
         return Ok(());
     }
     if file.seek(SeekFrom::End(0))? > MAX_LOG_BYTES {
@@ -133,15 +129,6 @@ fn append_line(path: &Path, text: &str) -> std::io::Result<()> {
         file.seek(SeekFrom::Start(0))?;
     }
     writeln!(file, "{} {text}", timestamp())
-}
-
-fn is_plain_file(file: &File) -> bool {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` keeps the handle open for the duration of the call, and `info` is a live out value.
-    let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    read != 0
-        && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        && info.nNumberOfLinks == 1
 }
 
 fn timestamp() -> String {

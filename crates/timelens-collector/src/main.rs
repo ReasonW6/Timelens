@@ -4,17 +4,17 @@
 mod collection;
 mod collector_loop;
 mod data_directory;
+mod delivery;
 mod event_wait;
 mod input_identity;
 mod live;
 mod spool;
+mod suspend;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
-    fs::OpenOptions,
     io::Write,
-    os::windows::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -23,18 +23,18 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use timelens_ipc::{
-    CollectorEvent, EventBatch, IdentitySource as ProtocolIdentitySource, InputMinute, IpcError,
-    LiveInput, MAX_INPUT_KEYS_PER_MINUTE, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,
+    CollectorEvent, DailyKeyCounts, EventBatch, IdentitySource as ProtocolIdentitySource,
+    InputMinute, LiveInput, MAX_KEY_COUNTS, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,
     SingleInstanceGuard, TrayTransition as ProtocolTrayTransition,
     TrayTransitionKind as ProtocolTrayTransitionKind,
     WindowObservation as ProtocolWindowObservation, WindowTransition as ProtocolWindowTransition,
     WindowTransitionKind as ProtocolWindowTransitionKind, collector_event, current_pipe_name,
-    diagnostics, has_elevated_counterpart, new_collector_run_id, run_client_event_batch,
-    run_client_probe, trust_peer_directory,
+    diagnostics, has_elevated_counterpart, new_collector_run_id, run_client_probe,
+    trust_peer_directory,
 };
 use timelens_observer::{
-    IdentitySource as ObserverIdentitySource, InputDrain, InputSampleKind, MouseButton,
-    TrayPresence, TrayTransition as ObserverTrayTransition,
+    IdentitySource as ObserverIdentitySource, InputDrain, InputSampleKind, MissedInput,
+    MouseButton, TrayPresence, TrayTransition as ObserverTrayTransition,
     TrayTransitionKind as ObserverTrayTransitionKind, WinEventMonitor, WindowObserver,
     WindowTransition as ObserverWindowTransition, WindowTransitionKind,
 };
@@ -42,12 +42,18 @@ use windows_sys::Win32::System::Time::{
     GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
 };
 
-use crate::spool::PendingSpool;
+use crate::{
+    delivery::Wake,
+    spool::{PendingSpool, is_io_error},
+};
 
 const CORE_NAMES: &[&str] = &["timelens.exe", "Timelens.exe"];
 const MAX_WINDOW_EVENTS_PER_BATCH: usize = 16;
+/// How often, and how far apart, a write to the spool, or dropping its oldest run
+/// when it is full, is tried again when it fails for a reason that may pass.
+const MAKE_ROOM_RETRIES: u32 = 4;
+const MAKE_ROOM_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
-const DELIVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const RESET_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RESET_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MINUTE_MS: i64 = 60_000;
@@ -120,7 +126,7 @@ fn core_pipe_name(options: &Options) -> Result<String> {
 #[allow(clippy::too_many_arguments)]
 fn publish_collection(
     spool: &Arc<Mutex<PendingSpool>>,
-    wake: &mpsc::Sender<()>,
+    wake: &mpsc::Sender<Wake>,
     run: &mut Vec<u8>,
     sequence: &mut u64,
     filter: &mut collection::Filter,
@@ -165,7 +171,7 @@ struct CurrentSnapshot<'a> {
 
 fn queue_events(
     spool: &Arc<Mutex<PendingSpool>>,
-    delivery_wake: &mpsc::Sender<()>,
+    delivery_wake: &mpsc::Sender<Wake>,
     collector_run_id: &mut Vec<u8>,
     next_sequence: &mut u64,
     events: &[CollectorEvent],
@@ -181,60 +187,131 @@ fn queue_events(
         let mut pending = spool
             .lock()
             .map_err(|_| anyhow::anyhow!("collector spool lock poisoned"))?;
-        if !pending.push(&batch)? {
-            let gap_started_at_utc_ms = pending
-                .oldest_observed_at_utc_ms()?
-                .unwrap_or_else(|| chunk[0].observed_at_utc_ms);
-            pending.reset()?;
+        if !push_making_room(&mut pending, &batch)? {
+            // Not even older runs are left to drop, so this run starts over.
+            let last = chunk.last().expect("chunks are never empty");
+            let gap = drop_everything(&mut pending, last.observed_at_utc_ms, last.monotonic_ms)?;
             drop(pending);
             queue_restart_snapshot(
                 spool,
                 collector_run_id,
                 next_sequence,
-                Some(gap_started_at_utc_ms),
-                chunk
-                    .last()
-                    .map_or(gap_started_at_utc_ms, |event| event.observed_at_utc_ms),
-                chunk.last().map_or(0, |event| event.monotonic_ms),
+                gap,
+                last.observed_at_utc_ms,
+                last.monotonic_ms,
                 current,
             )?;
-            let _ = delivery_wake.send(());
+            let _ = delivery_wake.send(Wake::Queued);
             return Ok(());
         }
         *next_sequence = last_sequence
             .checked_add(1)
             .context("collector event sequence overflow")?;
         drop(pending);
-        let _ = delivery_wake.send(());
+        let _ = delivery_wake.send(Wake::Queued);
     }
     Ok(())
 }
 
-/// Start a new run that opens with the current windows and tray applications. An
-/// overflow passes the start of the dropped span as an explicit gap; without one the
-/// core records the span since the old run's last event as a collector restart.
+/// Queues a batch, dropping the oldest runs while the spool is full, so that what
+/// is kept is the newest. Returns false when it does not fit even so.
+fn push_making_room(pending: &mut PendingSpool, batch: &EventBatch) -> Result<bool> {
+    let now = batch
+        .events
+        .first()
+        .map_or(0, |event| event.observed_at_utc_ms);
+    let mut retries = MAKE_ROOM_RETRIES;
+    loop {
+        // Trouble with the file may pass in a moment, and what waits is worth that.
+        let trouble = match pending.push(batch) {
+            Ok(true) => return Ok(true),
+            Ok(false) => match pending.evict_oldest_run(&batch.collector_run_id, now) {
+                Ok(true) => {
+                    eprintln!("collector spool is full; dropped its oldest run");
+                    continue;
+                }
+                Ok(false) => return Ok(false),
+                Err(error) if is_io_error(&error) && retries > 0 => error,
+                Err(error) => {
+                    eprintln!(
+                        "the oldest run of the full collector spool cannot be dropped: {error:#}"
+                    );
+                    return Ok(false);
+                }
+            },
+            Err(error) if is_io_error(&error) && retries > 0 => error,
+            Err(error) => return Err(error),
+        };
+        eprintln!("the collector spool cannot be written yet: {trouble:#}");
+        retries -= 1;
+        thread::sleep(MAKE_ROOM_RETRY_INTERVAL);
+    }
+}
+
+/// Drops all that waits in the spool. Returns the gap over its time, or nothing
+/// when there is no telling since when it waited: the core then records the time
+/// since the last batch it got as a collector restart.
+fn drop_everything(
+    pending: &mut PendingSpool,
+    observed_at_utc_ms: i64,
+    monotonic_ms: u64,
+) -> Result<Option<CollectorEvent>> {
+    let waiting_since = pending.oldest_observed_at_utc_ms().unwrap_or_else(|error| {
+        eprintln!("the full collector spool cannot be read: {error:#}");
+        None
+    });
+    pending.reset()?;
+    Ok(waiting_since.map(|started_at_utc_ms| {
+        input_gap(
+            started_at_utc_ms,
+            observed_at_utc_ms,
+            monotonic_ms,
+            MonitoringGapReason::BufferOverflow,
+        )
+    }))
+}
+
+/// Queues all events of a new run, or returns false when they do not fit.
+fn push_new_run(
+    pending: &mut PendingSpool,
+    collector_run_id: &[u8],
+    next_sequence: &mut u64,
+    events: &[CollectorEvent],
+) -> Result<bool> {
+    *next_sequence = 1;
+    for chunk in events.chunks(MAX_WINDOW_EVENTS_PER_BATCH) {
+        let batch = EventBatch {
+            collector_run_id: collector_run_id.to_vec(),
+            first_sequence: *next_sequence,
+            events: chunk.to_vec(),
+        };
+        let last_sequence = batch.last_sequence()?;
+        if !push_making_room(pending, &batch)? {
+            return Ok(false);
+        }
+        *next_sequence = last_sequence
+            .checked_add(1)
+            .context("collector event sequence overflow")?;
+    }
+    Ok(true)
+}
+
+/// Start a new run that opens with `opening`, if any, and the current windows and
+/// tray applications. After an overflow, `opening` is the gap over what was
+/// dropped; without a gap there, the core records any time since the old run's
+/// last event as a collector restart.
 fn queue_restart_snapshot(
     spool: &Arc<Mutex<PendingSpool>>,
     collector_run_id: &mut Vec<u8>,
     next_sequence: &mut u64,
-    overflow_gap_started_at_utc_ms: Option<i64>,
+    opening: Option<CollectorEvent>,
     observed_at_utc_ms: i64,
     monotonic_ms: u64,
     current: CurrentSnapshot<'_>,
 ) -> Result<()> {
     *collector_run_id = new_collector_run_id().context("failed to rotate collector run ID")?;
-    *next_sequence = 1;
     let mut events = Vec::with_capacity(current.windows.len() + current.tray.len() + 1);
-    if let Some(gap_started_at_utc_ms) = overflow_gap_started_at_utc_ms {
-        events.push(CollectorEvent {
-            observed_at_utc_ms,
-            monotonic_ms,
-            body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
-                started_at_utc_ms: gap_started_at_utc_ms.min(observed_at_utc_ms),
-                reason: MonitoringGapReason::BufferOverflow as i32,
-            })),
-        });
-    }
+    events.extend(opening);
     events.extend(current.windows.iter().map(|window| CollectorEvent {
         observed_at_utc_ms,
         monotonic_ms,
@@ -261,217 +338,25 @@ fn queue_restart_snapshot(
     let mut pending = spool
         .lock()
         .map_err(|_| anyhow::anyhow!("collector spool lock poisoned"))?;
-    for chunk in events.chunks(MAX_WINDOW_EVENTS_PER_BATCH) {
-        let batch = EventBatch {
-            collector_run_id: collector_run_id.clone(),
-            first_sequence: *next_sequence,
-            events: chunk.to_vec(),
-        };
-        let last_sequence = batch.last_sequence()?;
-        if !pending.push(&batch)? {
+    if !push_new_run(&mut pending, collector_run_id, next_sequence, &events)? {
+        // The spool is locked, so nothing of the new run has left it yet.
+        let gap = drop_everything(&mut pending, observed_at_utc_ms, monotonic_ms)?;
+        events.splice(..0, gap);
+        if !push_new_run(&mut pending, collector_run_id, next_sequence, &events)? {
             bail!("collector spool cannot fit the restart gap and newest window snapshot");
         }
-        *next_sequence = last_sequence
-            .checked_add(1)
-            .context("collector event sequence overflow")?;
     }
     eprintln!(
-        "collector started a new run{}; queued {} current windows and {} tray applications",
-        if overflow_gap_started_at_utc_ms.is_some() {
-            " after the spool overflowed"
-        } else {
-            ""
-        },
+        "collector started a new run; queued {} current windows and {} tray applications",
         current.windows.len(),
         current.tray.len()
     );
     Ok(())
 }
 
-/// A delivery problem that only the collection loop can repair, because repairing
-/// it may start a new collector run.
-#[derive(Debug, PartialEq)]
-enum DeliveryFault {
-    /// The oldest spooled batch can no longer be decoded, so nothing behind it can
-    /// be replayed in order.
-    UnreadableSpool,
-    /// The core will never accept the next batch of this run, nor any after it.
-    RejectedRun(Vec<u8>),
-}
-
-type DeliveryFaults = Arc<Mutex<Option<DeliveryFault>>>;
-
-fn delivery_fault_pending(faults: &DeliveryFaults) -> bool {
-    faults.lock().map_or(true, |fault| fault.is_some())
-}
-
-/// Repair the spool for a reported fault and return whether the current run was
-/// abandoned. The fault is cleared only while the spool is locked for the repair,
-/// so the delivery worker cannot read the same front again and report it twice.
-fn repair_delivery_fault(
-    spool: &Mutex<PendingSpool>,
-    faults: &DeliveryFaults,
-    collector_run_id: &[u8],
-) -> Result<bool> {
-    let mut pending = spool
-        .lock()
-        .map_err(|_| anyhow::anyhow!("collector spool lock poisoned"))?;
-    let fault = faults
-        .lock()
-        .map_err(|_| anyhow::anyhow!("collector delivery fault lock poisoned"))?
-        .take();
-    match fault {
-        None => Ok(false),
-        Some(DeliveryFault::UnreadableSpool) => {
-            pending.reset()?;
-            Ok(true)
-        }
-        Some(DeliveryFault::RejectedRun(run)) => {
-            pending.discard_run(&run)?;
-            Ok(run == collector_run_id)
-        }
-    }
-}
-
-fn spawn_delivery_worker(
-    pipe_name: String,
-    spool: Arc<Mutex<PendingSpool>>,
-    reset_request_path: PathBuf,
-    reset_paused_path: PathBuf,
-) -> (mpsc::Sender<()>, DeliveryFaults) {
-    let (wake_sender, wake_receiver) = mpsc::channel();
-    let faults = DeliveryFaults::default();
-    let worker_faults = faults.clone();
-    thread::spawn(move || {
-        delivery_worker(
-            &pipe_name,
-            &spool,
-            &worker_faults,
-            &wake_receiver,
-            &reset_request_path,
-            &reset_paused_path,
-        )
-    });
-    (wake_sender, faults)
-}
-
-fn delivery_worker(
-    pipe_name: &str,
-    spool: &Arc<Mutex<PendingSpool>>,
-    faults: &DeliveryFaults,
-    wake_receiver: &mpsc::Receiver<()>,
-    reset_request_path: &std::path::Path,
-    reset_paused_path: &std::path::Path,
-) {
-    let mut last_probe = Instant::now()
-        .checked_sub(RECONCILE_INTERVAL)
-        .unwrap_or_else(Instant::now);
-    loop {
-        // While a fault waits for the collection loop, the spool front is known to
-        // be undeliverable, so resending it would only repeat the failure.
-        if reset_request_path.exists()
-            || reset_paused_path.exists()
-            || delivery_fault_pending(faults)
-        {
-            let _ = wake_receiver.recv_timeout(RESET_POLL_INTERVAL);
-            continue;
-        }
-        let front = match spool.lock() {
-            Ok(mut pending) => pending.front(),
-            Err(_) => {
-                eprintln!("collector spool replay failed: lock poisoned");
-                return;
-            }
-        };
-        let front = match front {
-            Ok(front) => front,
-            Err(error) if crate::spool::is_io_error(&error) => {
-                eprintln!("collector spool replay deferred: {error:#}");
-                let _ = wake_receiver.recv_timeout(DELIVERY_RETRY_INTERVAL);
-                continue;
-            }
-            Err(error) => {
-                eprintln!("collector spool front is unreadable; discarding the spool: {error:#}");
-                report_delivery_fault(faults, DeliveryFault::UnreadableSpool);
-                continue;
-            }
-        };
-
-        if let Some(batch) = front {
-            let Ok(last_sequence) = batch.last_sequence() else {
-                // `front` already validated the range; treat a failure as corruption.
-                report_delivery_fault(faults, DeliveryFault::UnreadableSpool);
-                continue;
-            };
-            if reset_request_path.exists() || reset_paused_path.exists() {
-                continue;
-            }
-            match run_client_event_batch(pipe_name, CORE_NAMES, &batch) {
-                Ok(report) => {
-                    let removed = spool
-                        .lock()
-                        .ok()
-                        .and_then(|mut pending| pending.pop_if_matches(&batch).ok())
-                        .unwrap_or(false);
-                    if removed {
-                        println!(
-                            "collector event batch acknowledged: first={} last={} core_pid={}",
-                            batch.first_sequence, last_sequence, report.peer_process_id
-                        );
-                    }
-                    continue;
-                }
-                Err(IpcError::BatchRejectedPermanently(reason)) => {
-                    eprintln!(
-                        "core can never accept collector event batch first={} last={}; abandoning the rest of its run: {reason}",
-                        batch.first_sequence, last_sequence
-                    );
-                    report_delivery_fault(
-                        faults,
-                        DeliveryFault::RejectedRun(batch.collector_run_id),
-                    );
-                    let _ = wake_receiver.recv_timeout(RESET_POLL_INTERVAL);
-                    continue;
-                }
-                Err(error) => eprintln!(
-                    "collector event batch delivery deferred: first={} last={} error={error}",
-                    batch.first_sequence, last_sequence
-                ),
-            }
-            let _ = wake_receiver.recv_timeout(DELIVERY_RETRY_INTERVAL);
-            continue;
-        }
-
-        let elapsed = last_probe.elapsed();
-        if elapsed >= RECONCILE_INTERVAL {
-            match probe(pipe_name) {
-                Ok(report) => println!(
-                    "core heartbeat acknowledged by pid {}",
-                    report.peer_process_id
-                ),
-                Err(error) => eprintln!("core heartbeat deferred: {error}"),
-            }
-            last_probe = Instant::now();
-        }
-        let wait = RECONCILE_INTERVAL.saturating_sub(last_probe.elapsed());
-        let _ = wake_receiver.recv_timeout(wait.max(Duration::from_millis(100)));
-    }
-}
-
-fn report_delivery_fault(faults: &DeliveryFaults, fault: DeliveryFault) {
-    if let Ok(mut slot) = faults.lock() {
-        *slot = Some(fault);
-    }
-}
-
 fn acknowledge_collector_reset(path: &std::path::Path) -> Result<()> {
-    // A link planted at this name is overwritten itself, never followed.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    // A link planted at this name is removed itself, never written through.
+    let mut file = timelens_ipc::plain_file::create_anew(path)?;
     file.write_all(b"paused")?;
     file.sync_all()?;
     Ok(())
@@ -683,7 +568,7 @@ impl InputAggregator {
                     }
                     let physical_key = (scan_code, keyboard_layout);
                     if !counts.key_counts.contains_key(&physical_key)
-                        && counts.key_counts.len() >= MAX_INPUT_KEYS_PER_MINUTE
+                        && counts.key_counts.len() >= MAX_KEY_COUNTS
                     {
                         self.overflowed = true;
                         continue;
@@ -742,13 +627,12 @@ impl InputAggregator {
                 *total = total.saturating_add(count);
             }
         }
-        let count = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
         let key_counts = pressed
             .into_iter()
             .map(|(scan_code, total)| PhysicalKeyCount {
                 scan_code: u32::from(scan_code),
                 keyboard_layout: 0,
-                count: count(total),
+                count: wire_count(total),
             })
             .collect::<Vec<_>>();
         LiveInput {
@@ -760,13 +644,19 @@ impl InputAggregator {
                     .iter()
                     .fold(0_u32, |sum, key| sum.saturating_add(key.count))
             } else {
-                count(totals[0])
+                wire_count(totals[0])
             },
-            left_click_count: count(totals[1]),
-            middle_click_count: count(totals[2]),
-            right_click_count: count(totals[3]),
+            left_click_count: wire_count(totals[1]),
+            middle_click_count: wire_count(totals[2]),
+            right_click_count: wire_count(totals[3]),
             key_counts,
+            probe: false,
         }
+    }
+
+    /// Whether all input counted so far has been handed over.
+    fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
     }
 
     fn take_new_overflow(&mut self) -> bool {
@@ -778,6 +668,55 @@ impl InputAggregator {
         }
     }
 
+    /// Ends every minute counted so far, the one in progress included, for a run
+    /// that stops at `now`. Returns when it stops, and everything still to report.
+    ///
+    /// The clock may have gone back since the last input was counted. Its minute
+    /// then lies after `now`, and the run stops in that minute, which the clock did
+    /// show. Only counts from further ahead are lost, and leave a gap.
+    fn seal(&mut self, now: i64, monotonic_ms: u64) -> Result<(i64, Vec<CollectorEvent>)> {
+        let current = local_time_facts(now)?;
+        let newest = self
+            .buckets
+            .keys()
+            .map(|key| key.local_time.minute_started_at_utc_ms)
+            .max();
+        let at = match newest {
+            Some(minute) if minute >= now && minute <= now.saturating_add(MINUTE_MS) => minute + 1,
+            _ => now,
+        };
+        let mut events = Vec::new();
+        if self.take_new_overflow() {
+            events.push(input_gap(
+                current.minute_started_at_utc_ms,
+                at,
+                monotonic_ms,
+                MonitoringGapReason::InputOverflow,
+            ));
+        }
+        if newest.is_some_and(|minute| minute > at) {
+            self.buckets
+                .retain(|key, _| key.local_time.minute_started_at_utc_ms < at);
+            events.push(input_gap(
+                current.minute_started_at_utc_ms,
+                at,
+                monotonic_ms,
+                MonitoringGapReason::InputInterrupted,
+            ));
+        }
+        events.extend(self.take_completed(
+            at,
+            monotonic_ms,
+            LocalTimeFacts {
+                minute_started_at_utc_ms: i64::MAX,
+                ..current
+            },
+        ));
+        Ok((at, events))
+    }
+
+    /// The minutes that ended, preceded by the keys pressed in them. The keys go by
+    /// date alone: no more than the daily key frequency keeps ever leaves here.
     fn take_completed(
         &mut self,
         observed_at_utc_ms: i64,
@@ -792,28 +731,41 @@ impl InputAggregator {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let mut events = Vec::with_capacity(completed_keys.len());
+        let mut minutes = Vec::with_capacity(completed_keys.len());
+        let mut daily_keys = BTreeMap::<(String, i32), BTreeMap<(u16, u64), u64>>::new();
         for key in completed_keys {
             let counts = self
                 .buckets
                 .remove(&key)
                 .expect("completed input bucket disappeared");
-            // The core rejects a minute that has not ended by the event carrying it.
-            // Only a clock that moved backwards produces one, and its counts are dropped.
-            if !key.anonymous_only && key.local_time.minute_started_at_utc_ms >= observed_at_utc_ms
-            {
-                continue;
+            if !counts.key_counts.is_empty() {
+                let day = daily_keys
+                    .entry((
+                        key.local_time.local_date(),
+                        key.local_time.timezone_offset_minutes,
+                    ))
+                    .or_default();
+                for (physical_key, count) in &counts.key_counts {
+                    let total = day.entry(*physical_key).or_default();
+                    *total = total.saturating_add(*count);
+                }
             }
-            let Some(minute) = input_minute(key, counts) else {
-                self.overflowed = true;
-                continue;
-            };
-            events.push(CollectorEvent {
+            minutes.push(collector_event::Body::InputMinute(input_minute(
+                key, counts,
+            )));
+        }
+        let events = daily_keys
+            .into_iter()
+            .flat_map(|((local_date, timezone_offset_minutes), keys)| {
+                daily_key_counts(&local_date, timezone_offset_minutes, &keys)
+            })
+            .chain(minutes)
+            .map(|body| CollectorEvent {
                 observed_at_utc_ms,
                 monotonic_ms,
-                body: Some(collector_event::Body::InputMinute(minute)),
-            });
-        }
+                body: Some(body),
+            })
+            .collect();
         if self.buckets.keys().all(|key| {
             key.local_time.minute_started_at_utc_ms >= current_time.minute_started_at_utc_ms
         }) {
@@ -824,8 +776,70 @@ impl InputAggregator {
     }
 }
 
-fn input_minute(key: InputBucketKey, counts: InputBucketCounts) -> Option<InputMinute> {
-    Some(InputMinute {
+fn input_gap(
+    started_at_utc_ms: i64,
+    ended_at_utc_ms: i64,
+    monotonic_ms: u64,
+    reason: MonitoringGapReason,
+) -> CollectorEvent {
+    CollectorEvent {
+        observed_at_utc_ms: ended_at_utc_ms,
+        monotonic_ms,
+        body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+            started_at_utc_ms: started_at_utc_ms.min(ended_at_utc_ms),
+            reason: reason as i32,
+            ended_at_utc_ms: None,
+        })),
+    }
+}
+
+/// The span a lost input hook left uncounted, reported at `now`. The clock may
+/// have been set since it was measured.
+fn missed_input_gap(missed: MissedInput, now: i64, monotonic_ms: u64) -> CollectorEvent {
+    let ended_at_utc_ms = missed.ended_at_utc_ms.min(now);
+    CollectorEvent {
+        observed_at_utc_ms: now,
+        monotonic_ms,
+        body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+            started_at_utc_ms: missed.started_at_utc_ms.min(ended_at_utc_ms),
+            reason: MonitoringGapReason::InputInterrupted as i32,
+            ended_at_utc_ms: Some(ended_at_utc_ms),
+        })),
+    }
+}
+
+/// A count as the protocol carries it. Nobody types four billion keys a minute.
+fn wire_count(count: u64) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The keys of one date, in as many events as their number takes.
+fn daily_key_counts(
+    local_date: &str,
+    timezone_offset_minutes: i32,
+    keys: &BTreeMap<(u16, u64), u64>,
+) -> Vec<collector_event::Body> {
+    let keys = keys
+        .iter()
+        .map(|((scan_code, keyboard_layout), count)| PhysicalKeyCount {
+            scan_code: u32::from(*scan_code),
+            keyboard_layout: *keyboard_layout,
+            count: wire_count(*count),
+        })
+        .collect::<Vec<_>>();
+    keys.chunks(MAX_KEY_COUNTS)
+        .map(|keys| {
+            collector_event::Body::DailyKeyCounts(DailyKeyCounts {
+                local_date: local_date.to_owned(),
+                timezone_offset_minutes,
+                key_counts: keys.to_vec(),
+            })
+        })
+        .collect()
+}
+
+fn input_minute(key: InputBucketKey, counts: InputBucketCounts) -> InputMinute {
+    InputMinute {
         anonymous_only: key.anonymous_only,
         minute_started_at_utc_ms: if key.anonymous_only {
             0
@@ -837,22 +851,12 @@ fn input_minute(key: InputBucketKey, counts: InputBucketCounts) -> Option<InputM
         focused_application_identity: key
             .focused_application_identity
             .map(|identity| identity.to_string()),
-        keyboard_count: u32::try_from(counts.keyboard_count).ok()?,
-        left_click_count: u32::try_from(counts.left_click_count).ok()?,
-        middle_click_count: u32::try_from(counts.middle_click_count).ok()?,
-        right_click_count: u32::try_from(counts.right_click_count).ok()?,
-        key_counts: counts
-            .key_counts
-            .into_iter()
-            .map(|((scan_code, keyboard_layout), count)| {
-                Some(PhysicalKeyCount {
-                    scan_code: u32::from(scan_code),
-                    keyboard_layout,
-                    count: u32::try_from(count).ok()?,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?,
-    })
+        keyboard_count: wire_count(counts.keyboard_count),
+        left_click_count: wire_count(counts.left_click_count),
+        middle_click_count: wire_count(counts.middle_click_count),
+        right_click_count: wire_count(counts.right_click_count),
+        key_counts: Vec::new(),
+    }
 }
 
 fn window_identities(
@@ -1222,12 +1226,28 @@ mod tests {
             ..minute
         };
         let events = aggregator.take_completed(1_700_000_100_000, 60_000, next_minute);
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         // A sealed minute leaves the preview empty.
         let live = aggregator.live(next_minute, true);
         assert_eq!(live.keyboard_count + live.left_click_count, 0);
         assert!(live.key_counts.is_empty());
-        let Some(collector_event::Body::InputMinute(bucket)) = &events[0].body else {
+        // The keys leave without the minute and the application they belong to.
+        let Some(collector_event::Body::DailyKeyCounts(keys)) = &events[0].body else {
+            panic!("the keys were not emitted");
+        };
+        assert_eq!(
+            keys,
+            &DailyKeyCounts {
+                local_date: minute.local_date(),
+                timezone_offset_minutes: minute.timezone_offset_minutes,
+                key_counts: vec![PhysicalKeyCount {
+                    scan_code: 0x1e,
+                    keyboard_layout: 0x0804_0804,
+                    count: 3,
+                }],
+            }
+        );
+        let Some(collector_event::Body::InputMinute(bucket)) = &events[1].body else {
             panic!("completed input bucket was not emitted");
         };
         assert_eq!(
@@ -1243,9 +1263,50 @@ mod tests {
         assert_eq!(bucket.left_click_count, 2);
         assert_eq!(bucket.middle_click_count, 1);
         assert_eq!(bucket.right_click_count, 0);
-        assert_eq!(bucket.key_counts.len(), 1);
-        assert_eq!(bucket.key_counts[0].scan_code, 0x1e);
-        assert_eq!(bucket.key_counts[0].count, 3);
+        assert!(bucket.key_counts.is_empty());
+    }
+
+    #[test]
+    fn keys_of_all_applications_add_up_by_date_in_events_the_protocol_takes() {
+        let minute = local_time_facts(1_700_000_040_000).unwrap();
+        let identities =
+            HashMap::from([(1, "path:c:\\a.exe".into()), (2, "path:c:\\b.exe".into())]);
+        let mut aggregator = InputAggregator::default();
+        // Two applications share one key, and together use more than fit one event.
+        let samples = (0..700_u64)
+            .flat_map(|layout| [(1, layout), (2, layout + 699)])
+            .map(|(window_id, keyboard_layout)| InputSample {
+                minute_started_at_utc_ms: minute.minute_started_at_utc_ms,
+                window_id,
+                window_process_id: 0,
+                owned: false,
+                kind: InputSampleKind::Keyboard {
+                    scan_code: 0x1e,
+                    keyboard_layout,
+                },
+                count: 1,
+            })
+            .collect();
+        let drain = InputDrain {
+            samples,
+            overflowed: false,
+        };
+        aggregator.add(drain, &identities).unwrap();
+        let (_, events) = aggregator.seal(1_700_000_070_000, 1).unwrap();
+        let keys = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                Some(collector_event::Body::DailyKeyCounts(keys)) => Some(&keys.key_counts),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys.iter().map(|keys| keys.len()).collect::<Vec<_>>(),
+            [MAX_KEY_COUNTS, 1399 - MAX_KEY_COUNTS]
+        );
+        let total = keys.iter().flat_map(|keys| keys.iter());
+        assert_eq!(total.map(|key| key.count).sum::<u32>(), 1400);
+        assert_eq!(events.len(), 4);
     }
 
     #[test]
@@ -1263,79 +1324,300 @@ mod tests {
     }
 
     #[test]
-    fn input_minutes_that_have_not_ended_by_their_event_are_not_emitted() {
-        let minute = local_time_facts(1_700_000_040_000).unwrap();
+    fn input_counted_just_before_the_clock_went_back_is_kept_and_a_loss_is_a_gap() {
+        let minute = 1_700_000_040_000;
         let identities = HashMap::from([(42, "path:c:\\apps\\focused.exe".to_owned())]);
-        let mut aggregator = InputAggregator::default();
-        aggregator
-            .add(
-                InputDrain {
-                    samples: vec![InputSample {
-                        minute_started_at_utc_ms: minute.minute_started_at_utc_ms,
-                        window_id: 42,
-                        window_process_id: 0,
-                        owned: false,
-                        kind: InputSampleKind::Mouse(MouseButton::Left),
-                        count: 1,
-                    }],
-                    overflowed: false,
-                },
-                &identities,
-            )
-            .unwrap();
-
-        // The wall clock moved back before the minute was sealed.
-        let events = aggregator.take_completed(
-            minute.minute_started_at_utc_ms - 5_000,
-            90_000,
-            LocalTimeFacts {
-                minute_started_at_utc_ms: i64::MAX,
-                ..minute
-            },
+        let sealed_at = |now: i64, overflowed: bool| {
+            let mut aggregator = InputAggregator::default();
+            let click = InputSample {
+                minute_started_at_utc_ms: minute,
+                window_id: 42,
+                window_process_id: 0,
+                owned: false,
+                kind: InputSampleKind::Mouse(MouseButton::Left),
+                count: 1,
+            };
+            let drain = InputDrain {
+                samples: vec![click],
+                overflowed,
+            };
+            aggregator.add(drain, &identities).unwrap();
+            let (at, events) = aggregator.seal(now, 90_000).unwrap();
+            assert!(aggregator.buckets.is_empty());
+            assert!(events.iter().all(|event| event.observed_at_utc_ms == at));
+            let told = events
+                .iter()
+                .map(|event| match &event.body {
+                    Some(collector_event::Body::InputMinute(sealed)) => {
+                        assert_eq!(sealed.minute_started_at_utc_ms, minute);
+                        assert!(minute < at);
+                        None
+                    }
+                    Some(collector_event::Body::MonitoringGap(gap)) => {
+                        assert!(gap.started_at_utc_ms <= at);
+                        MonitoringGapReason::try_from(gap.reason).ok()
+                    }
+                    _ => panic!("unexpected event"),
+                })
+                .collect::<Vec<_>>();
+            (at, told)
+        };
+        // The minute is over, or in progress.
+        assert_eq!(
+            sealed_at(minute + 70_000, false),
+            (minute + 70_000, vec![None])
         );
-        assert!(events.is_empty());
-        assert!(aggregator.buckets.is_empty());
+        assert_eq!(sealed_at(minute + 1, false), (minute + 1, vec![None]));
+        // The run last reported just before the minute began, then the clock went back.
+        assert_eq!(sealed_at(minute, false), (minute + 1, vec![None]));
+        assert_eq!(sealed_at(minute - 900, false), (minute + 1, vec![None]));
+        // A clock that was far ahead for a moment does not move the run there.
+        let far = minute - 3_600_000;
+        assert_eq!(
+            sealed_at(far, false),
+            (far, vec![Some(MonitoringGapReason::InputInterrupted)])
+        );
+        // What did not fit the buffers is a gap here too.
+        assert_eq!(
+            sealed_at(minute + 1, true),
+            (
+                minute + 1,
+                vec![Some(MonitoringGapReason::InputOverflow), None]
+            )
+        );
+    }
+
+    fn system_event(at: i64) -> CollectorEvent {
+        CollectorEvent {
+            observed_at_utc_ms: at,
+            monotonic_ms: at as u64,
+            body: Some(collector_event::Body::SystemInterval(
+                timelens_ipc::SystemInterval {
+                    kind: "active".into(),
+                    started_utc_ms: at,
+                    duration_ms: 0,
+                    timezone_offset_minutes: 0,
+                },
+            )),
+        }
     }
 
     #[test]
-    fn a_delivery_fault_is_cleared_together_with_its_repair() {
+    fn a_full_spool_keeps_the_newest_runs_and_the_current_one_goes_on() {
         let directory = tempfile::tempdir().unwrap();
-        let spool = Mutex::new(PendingSpool::open(directory.path()).unwrap());
-        let faults = DeliveryFaults::default();
-        let batch = |run: u8| EventBatch {
-            collector_run_id: vec![run; 16],
-            first_sequence: 1,
-            events: vec![CollectorEvent {
-                observed_at_utc_ms: 1_700_000_000_000,
-                monotonic_ms: 1,
-                body: Some(collector_event::Body::SystemInterval(
-                    timelens_ipc::SystemInterval {
-                        kind: "system_end".into(),
-                        started_utc_ms: 1_700_000_000_000,
-                        duration_ms: 0,
-                        timezone_offset_minutes: 0,
-                    },
-                )),
-            }],
+        let spool = Arc::new(Mutex::new(
+            PendingSpool::open_sized(directory.path(), 64 * 1024).unwrap(),
+        ));
+        let (wake, _woken) = mpsc::channel();
+        let current = CurrentSnapshot {
+            windows: &[],
+            tray: &[],
         };
-        for run in [1, 2] {
-            assert!(spool.lock().unwrap().push(&batch(run)).unwrap());
+        let mut runs = Vec::new();
+        for run in 0..3_u8 {
+            let mut id = vec![run; 16];
+            let mut sequence = 1;
+            let events = (0..600)
+                .map(|event| system_event(1_000_000 * (i64::from(run) + 1) + event))
+                .collect::<Vec<_>>();
+            queue_events(&spool, &wake, &mut id, &mut sequence, &events, current).unwrap();
+            // The run was not replaced: nothing of it was lost.
+            assert_eq!((id[0], sequence), (run, 601));
+            runs.push(id);
         }
+        let mut spool = spool.lock().unwrap();
+        let (gap, id) = spool.front().unwrap().unwrap();
+        assert_eq!(gap.events.len(), 1);
+        let Some(collector_event::Body::MonitoringGap(lost)) = &gap.events[0].body else {
+            panic!("the lost time is not a gap");
+        };
+        assert_eq!(lost.reason, MonitoringGapReason::BufferOverflow as i32);
+        assert_eq!(lost.started_at_utc_ms, 1_000_000);
+        assert!(spool.pop(id).unwrap());
+        // What is left are whole runs, up to the last event of the newest.
+        let mut expected = None::<(Vec<u8>, u64)>;
+        let mut last = 0;
+        while let Some((batch, id)) = spool.front().unwrap() {
+            match &expected {
+                Some((run, next)) if *run == batch.collector_run_id => {
+                    assert_eq!(batch.first_sequence, *next);
+                }
+                _ => assert_eq!(batch.first_sequence, 1),
+            }
+            expected = Some((
+                batch.collector_run_id.clone(),
+                batch.last_sequence().unwrap() + 1,
+            ));
+            last = batch.events.last().unwrap().observed_at_utc_ms;
+            assert!(spool.pop(id).unwrap());
+        }
+        assert_eq!(expected.unwrap(), (runs[2].clone(), 601));
+        assert_eq!(last, 3_000_599);
+    }
 
-        report_delivery_fault(&faults, DeliveryFault::RejectedRun(vec![1; 16]));
-        assert!(!repair_delivery_fault(&spool, &faults, &[2; 16]).unwrap());
-        assert!(!delivery_fault_pending(&faults));
-        assert_eq!(spool.lock().unwrap().front().unwrap(), Some(batch(2)));
+    #[test]
+    fn a_run_that_fills_the_spool_alone_starts_over_with_a_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = Arc::new(Mutex::new(
+            PendingSpool::open_sized(directory.path(), 16 * 1024).unwrap(),
+        ));
+        let (wake, _woken) = mpsc::channel();
+        let (mut id, mut sequence) = (vec![1; 16], 1);
+        for event in 0..1_000 {
+            let current = CurrentSnapshot {
+                windows: &[],
+                tray: &[],
+            };
+            let event = system_event(1_000 + event);
+            queue_events(&spool, &wake, &mut id, &mut sequence, &[event], current).unwrap();
+            if id != [1; 16] {
+                break;
+            }
+        }
+        assert_ne!(id, [1; 16]);
+        let front = spool.lock().unwrap().front().unwrap().unwrap().0;
+        let Some(collector_event::Body::MonitoringGap(lost)) = &front.events[0].body else {
+            panic!("the lost time is not a gap");
+        };
+        assert_eq!(lost.started_at_utc_ms, 1_000);
+    }
 
-        report_delivery_fault(&faults, DeliveryFault::RejectedRun(vec![2; 16]));
-        assert!(repair_delivery_fault(&spool, &faults, &[2; 16]).unwrap());
-        assert!(spool.lock().unwrap().is_empty());
+    /// A spool full of old runs, and the events of the last one.
+    fn full_spool(directory: &std::path::Path) -> Arc<Mutex<PendingSpool>> {
+        let mut spool = PendingSpool::open_sized(directory, 32 * 1024).unwrap();
+        for run in 1.. {
+            for sequence in 1..=8 {
+                let batch = EventBatch {
+                    collector_run_id: vec![run; 16],
+                    first_sequence: sequence,
+                    events: vec![system_event(i64::from(run) * 1_000 + sequence as i64)],
+                };
+                if !spool.push(&batch).unwrap() {
+                    return Arc::new(Mutex::new(spool));
+                }
+            }
+        }
+        unreachable!()
+    }
 
-        assert!(spool.lock().unwrap().push(&batch(3)).unwrap());
-        report_delivery_fault(&faults, DeliveryFault::UnreadableSpool);
-        assert!(repair_delivery_fault(&spool, &faults, &[3; 16]).unwrap());
-        assert!(spool.lock().unwrap().is_empty());
-        assert!(!repair_delivery_fault(&spool, &faults, &[3; 16]).unwrap());
+    #[test]
+    fn a_full_spool_that_cannot_be_read_for_a_moment_loses_one_run_and_not_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = full_spool(directory.path());
+        let waiting = spool.lock().unwrap().len();
+        spool.lock().unwrap().failing_reads = MAKE_ROOM_RETRIES;
+        let (wake, _woken) = mpsc::channel();
+        let nothing = CurrentSnapshot {
+            windows: &[],
+            tray: &[],
+        };
+        let (mut id, mut sequence) = (vec![99; 16], 1);
+        let event = system_event(900_000);
+        queue_events(&spool, &wake, &mut id, &mut sequence, &[event], nothing).unwrap();
+        assert_eq!((id, sequence), (vec![99; 16], 2));
+        // Eight batches went; one gap and the new batch came.
+        assert_eq!(spool.lock().unwrap().len(), waiting - 6);
+    }
+
+    #[test]
+    fn a_batch_that_cannot_be_written_for_a_moment_is_stored_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let nothing = CurrentSnapshot {
+            windows: &[],
+            tray: &[],
+        };
+        let (wake, _woken) = mpsc::channel();
+        let open = || PendingSpool::open_sized(directory.path(), 32 * 1024).unwrap();
+        let spool = Arc::new(Mutex::new(open()));
+        let (mut id, mut sequence) = (vec![99; 16], 1);
+        for (at, failing) in [(1, 0), (2, 1), (3, MAKE_ROOM_RETRIES)] {
+            spool.lock().unwrap().failing_commits = failing;
+            queue_events(
+                &spool,
+                &wake,
+                &mut id,
+                &mut sequence,
+                &[system_event(at)],
+                nothing,
+            )
+            .unwrap();
+        }
+        assert_eq!((id, sequence), (vec![99; 16], 4));
+        drop(spool);
+        let mut spool = open();
+        for sequence in 1..=3 {
+            let (batch, front) = spool.front().unwrap().unwrap();
+            assert_eq!(batch.first_sequence, sequence);
+            assert!(spool.pop(front).unwrap());
+        }
+        assert!(spool.is_empty());
+    }
+
+    #[test]
+    fn a_new_run_starts_even_when_a_full_spool_cannot_be_read_at_all() {
+        let directory = tempfile::tempdir().unwrap();
+        let tray = (1..=40)
+            .map(|process_id| TrayPresence {
+                application_identity: format!("fixture-{process_id}"),
+                process_id,
+                process_started_at_100ns: 1,
+            })
+            .collect::<Vec<_>>();
+        let current = CurrentSnapshot {
+            windows: &[],
+            tray: &tray,
+        };
+        // Reads fail for good, or work again just as everything is dropped.
+        for (failing, gap) in [(u32::MAX, false), (MAKE_ROOM_RETRIES + 1, true)] {
+            let spool = full_spool(directory.path());
+            spool.lock().unwrap().failing_reads = failing;
+            let (mut id, mut sequence) = (vec![99; 16], 7);
+            queue_restart_snapshot(&spool, &mut id, &mut sequence, None, 900_000, 1, current)
+                .unwrap();
+            assert_ne!(id, [99; 16]);
+            assert_eq!(sequence, 41 + u64::from(gap));
+            let mut pending = spool.lock().unwrap();
+            pending.failing_reads = 0;
+            let mut next = 1;
+            while let Some((batch, front)) = pending.front().unwrap() {
+                assert_eq!((&batch.collector_run_id, batch.first_sequence), (&id, next));
+                if next == 1 {
+                    let first = &batch.events[0].body;
+                    assert_eq!(
+                        matches!(first, Some(collector_event::Body::MonitoringGap(lost))
+                        if lost.started_at_utc_ms == 1_001),
+                        gap
+                    );
+                }
+                next = batch.last_sequence().unwrap() + 1;
+                assert!(pending.pop(front).unwrap());
+            }
+            assert_eq!(next, sequence);
+            drop(pending);
+            // The next round starts from an empty file.
+            drop(spool);
+            std::fs::remove_file(directory.path().join(spool::SPOOL_FILE_NAME)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missed_span_never_reaches_past_its_report() {
+        let missed = MissedInput {
+            started_at_utc_ms: 5_000,
+            ended_at_utc_ms: 8_000,
+        };
+        for (now, span) in [
+            (9_000, (5_000, 8_000)),
+            (7_000, (5_000, 7_000)),
+            (4_000, (4_000, 4_000)),
+        ] {
+            let Some(collector_event::Body::MonitoringGap(gap)) =
+                missed_input_gap(missed, now, 1).body
+            else {
+                unreachable!()
+            };
+            assert_eq!((gap.started_at_utc_ms, gap.ended_at_utc_ms.unwrap()), span);
+        }
     }
 
     #[test]
@@ -1416,7 +1698,18 @@ mod tests {
             .find(|minute| !minute.anonymous_only)
             .unwrap();
         assert_eq!(normal.keyboard_count, 768);
-        assert_eq!(normal.key_counts[0].count, 768);
+        assert!(normal.key_counts.is_empty());
+        // Which keys the excluded application got is never told.
+        let keys = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                Some(collector_event::Body::DailyKeyCounts(keys)) => Some(&keys.key_counts),
+                _ => None,
+            })
+            .flatten()
+            .map(|key| key.count)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [768]);
     }
 
     #[test]

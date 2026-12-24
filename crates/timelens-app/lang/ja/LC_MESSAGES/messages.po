@@ -1509,8 +1509,8 @@ msgid "载入更早的记录"
 msgstr "以前の記録を読み込む"
 
 #: labels.rs
-msgid "输入计数溢出"
-msgstr "入力回数のオーバーフロー"
+msgid "部分输入没有计入"
+msgstr "一部の入力は未集計"
 
 #: pause.rs
 msgid "还剩 {} 分钟"

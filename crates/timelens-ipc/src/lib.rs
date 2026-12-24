@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod dpapi;
 mod peer;
 mod pipe;
+pub mod plain_file;
 pub mod privacy;
 mod protocol;
 mod system_component;
@@ -11,10 +12,10 @@ mod windows;
 
 pub use peer::{has_elevated_counterpart, require_elevated_peer, trust_peer_directory};
 pub use protocol::{
-    Ack, ClientHello, CollectorEvent, Envelope, EventBatch, HandshakeComplete, Heartbeat,
-    IdentitySource, InputMinute, LiveInput, MonitoringGap, MonitoringGapReason, PhysicalKeyCount,
-    ServerHello, SystemInterval, TrayTransition, TrayTransitionKind, WindowObservation,
-    WindowTransition, WindowTransitionKind, collector_event, envelope,
+    Ack, ClientHello, CollectorEvent, DailyKeyCounts, Envelope, EventBatch, HandshakeComplete,
+    Heartbeat, IdentitySource, InputMinute, LiveInput, MonitoringGap, MonitoringGapReason,
+    PhysicalKeyCount, ServerHello, SystemInterval, TrayTransition, TrayTransitionKind,
+    WindowObservation, WindowTransition, WindowTransitionKind, collector_event, envelope,
 };
 pub use system_component::is_system_component;
 pub use windows::{
@@ -23,7 +24,7 @@ pub use windows::{
     run_client_live_input, run_client_probe, run_server_probe, use_instance_scope,
 };
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_BATCH_EVENTS: usize = 512;
 pub const MAX_EXECUTABLE_PATH_BYTES: usize = 1024;
@@ -31,7 +32,8 @@ pub const MAX_IDENTITY_BYTES: usize = 512;
 pub const MAX_APP_USER_MODEL_ID_BYTES: usize = 512;
 pub const MAX_PACKAGE_IDENTITY_BYTES: usize = 512;
 pub const MAX_VIRTUAL_DESKTOP_ID_BYTES: usize = 128;
-pub const MAX_INPUT_KEYS_PER_MINUTE: usize = 1024;
+/// The most keys one event or preview counts.
+pub const MAX_KEY_COUNTS: usize = 1024;
 pub const NONCE_BYTES: usize = 32;
 pub const COLLECTOR_RUN_ID_BYTES: usize = 16;
 pub const COLLECTOR_RESET_REQUEST_FILE: &str = "collector-reset.request";
