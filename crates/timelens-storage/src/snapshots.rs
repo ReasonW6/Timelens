@@ -664,6 +664,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_slots_are_recorded_once_each_and_all_or_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let snapshots = storage.snapshots();
+        let first = 1_700_000_100_000;
+        let record = |slots: &[i64]| {
+            snapshots.record_missing_slots(
+                slots,
+                &[display()],
+                SnapshotTrigger::Scheduled,
+                SnapshotMissingReason::Sleep,
+            )
+        };
+        let listed = || {
+            snapshots
+                .list_slots(first - 1, first + 1_000_000, 100)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(record(&[first, first + 300_000]).unwrap(), 2);
+        assert_eq!(record(&[first + 300_000, first + 600_000]).unwrap(), 1);
+        assert_eq!(listed(), 3);
+        // One that is no slot takes the others back with it.
+        assert!(record(&[first + 900_000, -1]).is_err());
+        assert_eq!(listed(), 3);
+    }
+
+    #[test]
     fn snapshot_images_are_encrypted_deduplicated_previewed_and_deleted() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
