@@ -895,6 +895,41 @@ mod tests {
     }
 
     #[test]
+    fn what_a_deletion_cut_past_the_last_report_counts_only_from_there() {
+        let (_dir, s) = fixture();
+        ingest(
+            &s,
+            1,
+            vec![
+                window(2, "b", 0, WindowTransitionKind::Opened, true, false),
+                window(1, "a", 60_000, WindowTransitionKind::Opened, true, true),
+            ],
+        );
+        // Deleted while the collector is behind, the open window of the first
+        // begins later than anything it has reported.
+        let a = "path:c:\\apps\\a.exe";
+        s.applications()
+            .delete_activity_between(a, BASE + 50_000, BASE + 300_000)
+            .unwrap();
+        assert_eq!(check(&s, -1, 400_000).applications.len(), 2);
+        ingest(
+            &s,
+            3,
+            vec![window(
+                2,
+                "b",
+                350_000,
+                WindowTransitionKind::Updated,
+                false,
+                false,
+            )],
+        );
+        let view = check(&s, -1, 410_000);
+        let cut = view.applications.iter().find(|app| app.identity == a);
+        assert_eq!(cut.unwrap().focused_ms, 110_000);
+    }
+
+    #[test]
     fn a_windows_surface_merged_with_an_application_stays_out_of_its_live_view() {
         let (_dir, s) = fixture();
         // Recorded as an application by an older collector, and open all along.
@@ -924,6 +959,10 @@ mod tests {
             assert_eq!(view.applications[0].window_count, 1);
             assert_eq!(view.applications[0].focused_ms, 0);
         }
+        let all = s.timeline().all_until(BASE + 300).unwrap();
+        assert_eq!(all.applications.len(), 1);
+        assert_eq!(all.applications[0].window_count, 1);
+        assert_eq!(all.applications[0].focused_ms, 0);
     }
 
     /// Every way of reading the same records agrees, whatever happened and in

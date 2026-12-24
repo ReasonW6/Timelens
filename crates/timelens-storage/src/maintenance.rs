@@ -1597,6 +1597,31 @@ mod tests {
         assert_eq!(cleaned, (1_000, 7_000));
         // So none of the time it took counts as observed with nothing going on.
         assert_eq!(storage.timeline().coverage(1_000, 6_000).unwrap().0, 0);
+
+        // The same for the states of a window that is still open and stays.
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![
+                    window_event(WindowTransitionKind::Opened, 1_000, 10, true, true),
+                    window_event(WindowTransitionKind::Updated, 6_000, 5_010, true, false),
+                ],
+            ))
+            .unwrap();
+        storage.cleanup_before(7_000, "retention_time").unwrap();
+        let started: i64 = storage
+            .connection
+            .query_row(
+                "SELECT started_utc_ms FROM data_availability WHERE status = 'cleaned'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 1_000);
     }
 
     #[test]
