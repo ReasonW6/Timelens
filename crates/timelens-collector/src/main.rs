@@ -49,8 +49,8 @@ use crate::{
 
 const CORE_NAMES: &[&str] = &["timelens.exe", "Timelens.exe"];
 const MAX_WINDOW_EVENTS_PER_BATCH: usize = 16;
-/// How often, and how far apart, dropping the oldest run of a full spool is tried
-/// again when it fails for a reason that may pass.
+/// How often, and how far apart, a write to the spool, or dropping its oldest run
+/// when it is full, is tried again when it fails for a reason that may pass.
 const MAKE_ROOM_RETRIES: u32 = 4;
 const MAKE_ROOM_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
@@ -221,27 +221,31 @@ fn push_making_room(pending: &mut PendingSpool, batch: &EventBatch) -> Result<bo
         .first()
         .map_or(0, |event| event.observed_at_utc_ms);
     let mut retries = MAKE_ROOM_RETRIES;
-    while !pending.push(batch)? {
-        match pending.evict_oldest_run(&batch.collector_run_id, now) {
-            Ok(true) => eprintln!("collector spool is full; dropped its oldest run"),
-            Ok(false) => return Ok(false),
-            // Such trouble may pass in a moment, and what waits is worth that.
-            Err(error) if is_io_error(&error) && retries > 0 => {
-                eprintln!(
-                    "the oldest run of the full collector spool cannot be dropped yet: {error:#}"
-                );
-                retries -= 1;
-                thread::sleep(MAKE_ROOM_RETRY_INTERVAL);
-            }
-            Err(error) => {
-                eprintln!(
-                    "the oldest run of the full collector spool cannot be dropped: {error:#}"
-                );
-                return Ok(false);
-            }
-        }
+    loop {
+        // Trouble with the file may pass in a moment, and what waits is worth that.
+        let trouble = match pending.push(batch) {
+            Ok(true) => return Ok(true),
+            Ok(false) => match pending.evict_oldest_run(&batch.collector_run_id, now) {
+                Ok(true) => {
+                    eprintln!("collector spool is full; dropped its oldest run");
+                    continue;
+                }
+                Ok(false) => return Ok(false),
+                Err(error) if is_io_error(&error) && retries > 0 => error,
+                Err(error) => {
+                    eprintln!(
+                        "the oldest run of the full collector spool cannot be dropped: {error:#}"
+                    );
+                    return Ok(false);
+                }
+            },
+            Err(error) if is_io_error(&error) && retries > 0 => error,
+            Err(error) => return Err(error),
+        };
+        eprintln!("the collector spool cannot be written yet: {trouble:#}");
+        retries -= 1;
+        thread::sleep(MAKE_ROOM_RETRY_INTERVAL);
     }
-    Ok(true)
 }
 
 /// Drops all that waits in the spool. Returns the gap over its time, or nothing
@@ -1513,6 +1517,40 @@ mod tests {
         assert_eq!((id, sequence), (vec![99; 16], 2));
         // Eight batches went; one gap and the new batch came.
         assert_eq!(spool.lock().unwrap().len(), waiting - 6);
+    }
+
+    #[test]
+    fn a_batch_that_cannot_be_written_for_a_moment_is_stored_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let nothing = CurrentSnapshot {
+            windows: &[],
+            tray: &[],
+        };
+        let (wake, _woken) = mpsc::channel();
+        let open = || PendingSpool::open_sized(directory.path(), 32 * 1024).unwrap();
+        let spool = Arc::new(Mutex::new(open()));
+        let (mut id, mut sequence) = (vec![99; 16], 1);
+        for (at, failing) in [(1, 0), (2, 1), (3, MAKE_ROOM_RETRIES)] {
+            spool.lock().unwrap().failing_commits = failing;
+            queue_events(
+                &spool,
+                &wake,
+                &mut id,
+                &mut sequence,
+                &[system_event(at)],
+                nothing,
+            )
+            .unwrap();
+        }
+        assert_eq!((id, sequence), (vec![99; 16], 4));
+        drop(spool);
+        let mut spool = open();
+        for sequence in 1..=3 {
+            let (batch, front) = spool.front().unwrap().unwrap();
+            assert_eq!(batch.first_sequence, sequence);
+            assert!(spool.pop(front).unwrap());
+        }
+        assert!(spool.is_empty());
     }
 
     #[test]

@@ -36,9 +36,10 @@ use windows::{
 
 const MAX_DISTINCT_INPUT_SAMPLES: usize = 4096;
 const OTHER_SCAN_CODE: u16 = 0;
-/// Asks the hook thread to put new hooks in place of the ones it has.
-const REPLACE_HOOKS: u32 = WM_APP;
-/// Asks it to try a second hook beside the one it has, for the device in `wParam`.
+/// Asks the hook thread to put a new hook in place of the one it has, for the
+/// device in `wParam`.
+const REPLACE_HOOK: u32 = WM_APP;
+/// Asks it to try a second hook beside that one instead.
 const TRY_HOOK: u32 = WM_APP + 1;
 /// Asks it to end that trial, keeping the new hook if `lParam` is not zero.
 const END_TRIAL: u32 = WM_APP + 2;
@@ -150,10 +151,16 @@ impl InputMonitor {
 
     /// Observation of input begins again, after sleep or a locked session. The
     /// hooks may not have come through it, and keys let go meanwhile were not seen.
-    pub fn resume(&mut self) {
-        self.tell_hook_thread(REPLACE_HOOKS, 0, false);
+    /// Returns what [`Self::settle`] does, for the hooks from before.
+    pub fn resume(&mut self, now_utc_ms: i64) -> Vec<MissedInput> {
+        let missed = self.settle(now_utc_ms);
         self.interrupted();
-        self.watches = Default::default();
+        for device in Device::ALL {
+            if self.watches[device as usize].resume() {
+                self.tell_hook_thread(REPLACE_HOOK, device as usize, false);
+            }
+        }
+        missed
     }
 
     /// Input went elsewhere for a while, to the secure desktop for example, where
@@ -172,6 +179,20 @@ impl InputMonitor {
     /// beside them when they seem not to. Returns when input was missed, once a
     /// new hook proves that the old one was gone.
     pub fn check_hooks(&mut self, now_utc_ms: i64) -> Vec<MissedInput> {
+        self.judge(now_utc_ms, HookWatch::check)
+    }
+
+    /// Returns when input was missed, by what trials show so far. For when input
+    /// stops being counted, and there may be no later check.
+    pub fn settle(&mut self, now_utc_ms: i64) -> Vec<MissedInput> {
+        self.judge(now_utc_ms, HookWatch::settle)
+    }
+
+    fn judge(
+        &mut self,
+        now_utc_ms: i64,
+        verdict: fn(&mut HookWatch, Clock, Seen) -> HookVerdict,
+    ) -> Vec<MissedInput> {
         // Read before what the hooks saw, so that they are never behind for an
         // event that came in between.
         let Some(system_tick) = last_system_input() else {
@@ -186,7 +207,7 @@ impl InputMonitor {
         };
         let mut missed = Vec::new();
         for (device, seen) in seen.into_iter().enumerate() {
-            match self.watches[device].check(clock, seen) {
+            match verdict(&mut self.watches[device], clock, seen) {
                 HookVerdict::Undecided => {}
                 HookVerdict::Try => self.tell_hook_thread(TRY_HOOK, device, false),
                 HookVerdict::OldWorks => self.tell_hook_thread(END_TRIAL, device, false),
@@ -356,6 +377,9 @@ const ON_ITS_WAY_TICKS: u32 = 100;
 /// this many times before anything comes of it.
 const MISSED_INTERVAL_TICKS: u32 = 1_000;
 const MISSED_BEFORE_ACTING: u32 = 3;
+/// So many events have to reach only the new hook before the old one is gone. The
+/// hook of another program, installed in between, may keep one from the old hook.
+const ALONE_BEFORE_GONE: u32 = 10;
 /// Input also comes from where no hook sees it, such as touch, so trials that show
 /// nothing wrong grow further apart.
 const FIRST_REST_TICKS: u32 = 60_000;
@@ -368,8 +392,8 @@ const LAST_RETRY_TICKS: u32 = 60_000;
 ///
 /// Windows only says when it last got input, not from which device. Input that no
 /// hook saw is therefore no more than a reason to try a new hook beside the old
-/// one. The next event of the device decides: either both see it, or only the new
-/// one does. Until then the trial goes on, however long the device rests.
+/// one. The next events of the device decide: either both see one, or only the new
+/// one sees any. Until then the trial goes on, however long the device rests.
 #[derive(Default)]
 struct HookWatch {
     /// When the hook last was known to have missed nothing. Input of the other
@@ -397,8 +421,20 @@ impl HookWatch {
         self.missed_tick = None;
     }
 
+    /// Whether the hook is to be replaced, and watched afresh, as observation goes
+    /// on. A hook that seemed gone while no new one could be installed stays, and a
+    /// trial beside it is due: only that can still tell what was missed.
+    fn resume(&mut self) -> bool {
+        if self.failures > 0 {
+            self.rest = None;
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+
     fn check(&mut self, clock: Clock, seen: Seen) -> HookVerdict {
-        if let Some(verdict) = self.end_trial(clock, seen) {
+        if let Some(verdict) = self.end_trial(clock, seen, ALONE_BEFORE_GONE) {
             return verdict;
         }
         self.look_for_missed(clock, seen);
@@ -422,8 +458,15 @@ impl HookWatch {
         HookVerdict::Try
     }
 
-    /// What the trial shows by now, if it is over.
-    fn end_trial(&mut self, clock: Clock, seen: Seen) -> Option<HookVerdict> {
+    /// Goes by any event that only the new hook saw, since there may be no more.
+    fn settle(&mut self, clock: Clock, seen: Seen) -> HookVerdict {
+        self.end_trial(clock, seen, 1)
+            .unwrap_or(HookVerdict::Undecided)
+    }
+
+    /// What the trial shows by now, if it is over: it takes `enough` events that
+    /// only the new hook saw.
+    fn end_trial(&mut self, clock: Clock, seen: Seen, enough: u32) -> Option<HookVerdict> {
         let trial = self.trial.as_ref()?;
         if seen.shared != trial.seen.shared {
             *self = Self {
@@ -434,7 +477,7 @@ impl HookWatch {
             };
             return Some(HookVerdict::OldWorks);
         }
-        if seen.alone != trial.seen.alone {
+        if seen.alone.wrapping_sub(trial.seen.alone) >= enough {
             // The new hook missed nothing, so what was missed ends with its trial.
             let ended_at_utc_ms = trial.since_utc_ms;
             let started_at_utc_ms = self
@@ -472,7 +515,14 @@ impl HookWatch {
             } else {
                 clock.tick.wrapping_sub(seen.tick)
             };
-            self.complete_at_utc_ms = Some(clock.utc_ms.saturating_sub(i64::from(since)));
+            // Unless only the new one did, which says so of that one alone.
+            let of_new_one = self
+                .trial
+                .as_ref()
+                .is_some_and(|trial| seen.alone != trial.seen.alone);
+            if !of_new_one {
+                self.complete_at_utc_ms = Some(clock.utc_ms.saturating_sub(i64::from(since)));
+            }
             self.last_tick = seen.tick;
             self.missed = 0;
             self.missed_tick = None;
@@ -540,7 +590,7 @@ fn run_hook_thread(ready: &mpsc::SyncSender<Result<u32, Error>>) {
             }
             // No callback runs until the next wait, so none sees a change half made.
             match (message.message, hooks.get_mut(message.wParam.0)) {
-                (REPLACE_HOOKS, _) => hooks.iter_mut().for_each(DeviceHook::replace),
+                (REPLACE_HOOK, Some(hook)) => hook.replace(),
                 (TRY_HOOK, Some(hook)) => hook.try_new(),
                 (END_TRIAL, Some(hook)) => hook.end_trial(message.lParam.0 != 0),
                 #[cfg(test)]
@@ -806,7 +856,8 @@ fn pass_on(
         return next();
     }
     // Windows calls the newest hook first, and the older ones run before this
-    // returns. The one in use has therefore counted the event, if it is there.
+    // returns. The one in use has therefore counted the event, unless it is gone or
+    // a hook of another program, between the two, kept the event to itself.
     let before = feed.events.load(Ordering::Acquire);
     let result = next();
     if feed.events.load(Ordering::Acquire) != before {
@@ -923,6 +974,8 @@ fn unix_minute_started_at_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -1019,6 +1072,8 @@ mod tests {
         in_use: [bool; 2],
         on_trial: [Option<bool>; 2],
         installable: bool,
+        /// How many events make up the input of a second.
+        events: u32,
         verdicts: [HookVerdict; 2],
     }
 
@@ -1042,6 +1097,7 @@ mod tests {
                 in_use: [true; 2],
                 on_trial: [None; 2],
                 installable: true,
+                events: ALONE_BEFORE_GONE,
                 verdicts: [HookVerdict::Undecided; 2],
             };
             watched.next(KEY);
@@ -1064,20 +1120,27 @@ mod tests {
                 }
                 if self.on_trial[index] == Some(true) {
                     let both = self.in_use[index];
-                    seen.shared += u32::from(both);
-                    seen.alone += u32::from(!both);
+                    seen.shared += self.events * u32::from(both);
+                    seen.alone += self.events * u32::from(!both);
                 }
             }
+            self.judge(HookWatch::check)
+        }
+
+        fn judge(
+            &mut self,
+            question: fn(&mut HookWatch, Clock, Seen) -> HookVerdict,
+        ) -> Vec<(Device, MissedInput)> {
             let clock = Clock {
                 utc_ms: self.second * 1_000,
-                tick,
+                tick: self.second as u32 * 1_000,
                 system_tick: self.system_tick,
                 seen_tick: later(self.seen[0].tick, self.seen[1].tick),
             };
             let mut missed = Vec::new();
             for device in Device::ALL {
                 let index = device as usize;
-                let verdict = self.watches[index].check(clock, self.seen[index]);
+                let verdict = question(&mut self.watches[index], clock, self.seen[index]);
                 self.verdicts[index] = verdict;
                 match verdict {
                     HookVerdict::Undecided => {}
@@ -1094,6 +1157,18 @@ mod tests {
                         self.in_use[index] = self.on_trial[index].take().unwrap();
                         missed.push((device, span));
                     }
+                }
+            }
+            missed
+        }
+
+        /// Observation goes on after a break.
+        fn resume(&mut self) -> Vec<(Device, MissedInput)> {
+            let missed = self.judge(HookWatch::settle);
+            for index in 0..2 {
+                if self.watches[index].resume() {
+                    self.in_use[index] |= self.installable;
+                    self.on_trial[index] = None;
                 }
             }
             missed
@@ -1263,6 +1338,79 @@ mod tests {
     }
 
     #[test]
+    fn one_event_that_another_program_keeps_is_no_proof() {
+        let mut watched = Watched::new();
+        watched.events = 1;
+        watched.tries(Device::Keyboard, Input::Touch, 4);
+        for _ in 1..ALONE_BEFORE_GONE {
+            watched.in_use = [false; 2];
+            assert_eq!(watched.next(KEY), []);
+        }
+        // The next one gets through to the old hook, which was there all along.
+        watched.in_use = [true; 2];
+        assert_eq!(watched.next(KEY), []);
+        assert_eq!(watched.verdicts[0], HookVerdict::OldWorks);
+
+        // Without that, one more would have settled it, as of before the first.
+        let mut watched = Watched::new();
+        watched.events = 1;
+        watched.next(KEY);
+        watched.next(Input::None);
+        let started_at_utc_ms = watched.ms();
+        watched.in_use = [false; 2];
+        watched.tries(Device::Keyboard, KEY, 4);
+        let ended_at_utc_ms = watched.ms();
+        let mut missed = Vec::new();
+        for event in 1..=ALONE_BEFORE_GONE {
+            assert_eq!(missed, [], "{event}");
+            missed = watched.next(KEY);
+        }
+        let span = MissedInput {
+            started_at_utc_ms,
+            ended_at_utc_ms,
+        };
+        assert_eq!(missed, [(Device::Keyboard, span)]);
+    }
+
+    #[test]
+    fn a_break_settles_what_a_trial_shows_by_then() {
+        let lost = || {
+            let mut watched = Watched::new();
+            watched.events = 1;
+            watched.in_use = [false; 2];
+            watched.tries(Device::Keyboard, KEY, 4);
+            watched
+        };
+        // Nothing yet: the new hook has seen no event of its own.
+        assert_eq!(lost().resume(), []);
+        let mut watched = lost();
+        assert_eq!(watched.next(KEY), []);
+        assert_eq!(watched.resume().len(), 1);
+        // It is said once, and the hooks from after the break are watched afresh.
+        assert_eq!(watched.resume(), []);
+        assert!(watched.tries(Device::Keyboard, KEY, 100).is_empty());
+    }
+
+    #[test]
+    fn a_hook_that_could_not_be_replaced_before_a_break_is_not_forgotten() {
+        let mut watched = Watched::new();
+        watched.next(KEY);
+        watched.next(Input::None);
+        let complete = watched.ms();
+        watched.in_use = [false; 2];
+        watched.installable = false;
+        assert!(watched.tries(Device::Keyboard, KEY, 100).len() > 3);
+        assert_eq!(watched.resume(), []);
+        assert_eq!(watched.resume(), []);
+        // Tried again at once, not after what was left of the wait.
+        watched.installable = true;
+        assert_eq!(watched.tries(Device::Keyboard, Input::None, 1), [1]);
+        let missed = watched.next(KEY);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].1.started_at_utc_ms, complete);
+    }
+
+    #[test]
     fn a_new_watch_claims_nothing_from_before_it_began() {
         // A key hours ago, sleep, a click on the way in, and then the first check.
         let mut watch = HookWatch::default();
@@ -1324,7 +1472,7 @@ mod tests {
     fn a_new_hook_tells_whether_the_one_in_use_still_works() {
         let mut monitor = InputMonitor::new().unwrap();
         hook_state().lock().unwrap().pressed_scan_codes.insert(0x5b);
-        monitor.resume();
+        assert_eq!(monitor.resume(1), []);
         assert!(hook_state().lock().unwrap().pressed_scan_codes.is_empty());
         assert_eq!(monitor.check_hooks(1), []);
 
@@ -1332,7 +1480,11 @@ mod tests {
         let events = || feed.events.load(Ordering::Acquire);
         let before = events();
         if !nudge(|| events() != before) {
-            eprintln!("skipped: this desktop takes no input");
+            // Past the test harness, which keeps the output of tests that pass.
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED a_new_hook_tells_whether_the_one_in_use_still_works: this desktop takes no simulated input"
+            );
             return;
         }
         // Sent before the hook thread hears of it, input may still be on its way.
@@ -1370,7 +1522,7 @@ mod tests {
         // Hooks lost altogether come back after a break.
         tell(LOSE_HOOK, false);
         assert_eq!(moves(), (false, false, false));
-        monitor.resume();
+        monitor.resume(1);
         settle();
         assert_eq!(moves(), (true, false, false));
     }

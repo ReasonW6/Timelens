@@ -23,6 +23,7 @@ cargo test --locked --workspace --release -- --test-threads=2
 - 单个 crate / 单个测试：`cargo test --release -p timelens-storage <测试名>`。
 - 测试大多是各源文件内的 `#[cfg(test)]` 模块。DPAPI 相关测试需要当前 Windows 用户的凭据上下文。
 - 要用到单实例锁的测试先调 `timelens_ipc::use_instance_scope`，换成本进程自己的锁名，不和已安装的 Timelens 抢。
+- 观察层的 `a_new_hook_tells_whether_the_one_in_use_still_works` 要装真的钩子、发模拟输入；桌面不接受模拟输入时（CI 就是）会跳过，日志里有一行 `SKIPPED`。改了钩子的代码，以及发版前，在真机上跑一次：`cargo test -p timelens-observer a_new_hook`。
 - 安装器回归：`Invoke-Pester -Script .\installer\tests\startup.Tests.ps1`（Pester 3.4.0）。改权限和找数据目录的用例要在管理员终端里跑，否则会跳过。
 - 安装包：先 `cargo build --release -p timelens-app -p timelens-collector`，再 `& '.\.tools\innosetup-7.0.2-x64\ISCC.exe' 'installer\Timelens.iss'`，产物在 `dist/`（安装器版本取自 release 构建，即 `Cargo.toml`）。
 - `ui-capture.yml`（改到代码的 PR 和手动触发；推到 main 时只构建，给 PR 留缓存）在 Windows 上用 `design_fixture` 生成合成数据，再以 `TIMELENS_QA_CAPTURE` + `TIMELENS_QA_HEADLESS=1` 跑调试构建（runner 是关了 UAC 的管理员，而 Timelens 拒绝提权运行，所以这两步在 runner 上临时建一个普通用户来跑），把各页面截图转成 PNG 作为 artifact 上传（保留 3 天；手动触发时勾选 `screenshots_in_log` 会同时以 base64 写进作业日志，给拿不到 artifact 存储的地方用）。任何一帧没截到或没写出，QA 运行以 1 退出，这一步失败；新增页面时把它加进 `qa.rs` 的 `STEPS`，就会出现在截图里。

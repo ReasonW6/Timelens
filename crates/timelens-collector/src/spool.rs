@@ -83,6 +83,9 @@ pub struct PendingSpool {
     /// How many reads of the front fail from here on.
     #[cfg(test)]
     pub failing_reads: u32,
+    /// How many commits are not known to have reached the disk from here on.
+    #[cfg(test)]
+    pub failing_commits: u32,
 }
 
 /// Which batch was at the front, to remove that one and no other.
@@ -234,6 +237,8 @@ impl PendingSpool {
                 stop_before_the_gap_counts: false,
                 #[cfg(test)]
                 failing_reads: 0,
+                #[cfg(test)]
+                failing_commits: 0,
             });
         }
         if existing_length != file_bytes {
@@ -269,6 +274,8 @@ impl PendingSpool {
             stop_before_the_gap_counts: false,
             #[cfg(test)]
             failing_reads: 0,
+            #[cfg(test)]
+            failing_commits: 0,
         };
         spool.validate_records()?;
         Ok(spool)
@@ -298,10 +305,15 @@ impl PendingSpool {
         self.write_circular(self.header.tail, &record)?;
         self.file.sync_data()?;
 
+        let before = self.header;
         self.header.tail = (self.header.tail + total) % self.data_capacity;
         self.header.used += total;
         self.header.count += 1;
-        self.commit_header()?;
+        if let Err(error) = self.commit_header() {
+            // Pushed again, the batch goes where it was.
+            self.header = before;
+            return Err(error);
+        }
         if self.newest_run != batch.collector_run_id {
             self.newest_run.clone_from(&batch.collector_run_id);
             self.newest_run_bytes = 0;
@@ -639,6 +651,11 @@ impl PendingSpool {
             .context("collector spool header generation overflow")?;
         let next_slot = 1 - self.active_header_slot;
         write_header_slot(&mut self.file, next_slot, &self.header)?;
+        #[cfg(test)]
+        if self.failing_commits > 0 {
+            self.failing_commits -= 1;
+            return Err(io::Error::other("injected").into());
+        }
         self.file.sync_data()?;
         self.active_header_slot = next_slot;
         Ok(())
@@ -1202,6 +1219,24 @@ mod tests {
         let mut spool = small_spool(directory.path());
         assert_eq!(spool.len(), waiting - 3);
         assert_eq!(front(&mut spool), Some(run_batch(2, 1, 120_001)));
+    }
+
+    #[test]
+    fn an_eviction_that_cannot_be_committed_drops_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        let current = fill_with_runs(&mut spool);
+        let waiting = spool.len();
+        spool.failing_commits = 1;
+        assert!(spool.evict_oldest_run(&[current; 16], 0).is_err());
+        assert_eq!(spool.len(), waiting);
+        assert_eq!(front(&mut spool), Some(run_batch(1, 1, 60_001)));
+        // Tried again, it drops that run and no other.
+        assert!(spool.evict_oldest_run(&[current; 16], 0).unwrap());
+        assert_eq!(spool.len(), waiting - 2);
+        drop(spool);
+        let mut spool = small_spool(directory.path());
+        assert_eq!(gap(&front(&mut spool).unwrap()), Some((60_001, 120_001)));
     }
 
     #[test]

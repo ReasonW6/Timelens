@@ -245,11 +245,17 @@ impl CollectorLoop {
     /// leaves the next run to record a collector restart gap.
     fn stop(mut self, shutdown: bool) -> Result<()> {
         self.drain_input()?;
+        let missed = self.input_monitor.settle(self.last_now);
         // Nothing after this point is counted, so release the input hooks now.
         drop(self.input_monitor);
         let (now, mono) = self.observer.timestamp();
         // The final batch still belongs to this run, so it must not go backwards.
         let (now, mut events) = self.input.seal(now.max(self.last_now), mono)?;
+        events.extend(
+            missed
+                .into_iter()
+                .map(|missed| missed_input_gap(missed, now, mono)),
+        );
         events.extend(self.filter.windows.iter().map(|w| CollectorEvent {
             observed_at_utc_ms: now,
             monotonic_ms: mono,
@@ -406,8 +412,9 @@ impl CollectorLoop {
     /// overflow gap, and feeds the live preview.
     fn count_input(&mut self, now: i64, mono: u64) -> Result<()> {
         let local = local_time_facts(now)?;
+        let mut missed = Vec::new();
         if std::mem::take(&mut self.filter.resumed) {
-            self.input_monitor.resume();
+            missed = self.input_monitor.resume(now);
         }
         self.drain_input()?;
         self.identities.settled();
@@ -417,14 +424,16 @@ impl CollectorLoop {
             self.queue(&[gap], Snapshot::Current)?;
         }
         if self.filter.blocked {
-            // Nothing is counted now, so there is nothing to miss.
+            // Nothing is counted now, so there is nothing more to miss.
+            missed.extend(self.input_monitor.settle(now));
             self.input_monitor.interrupted();
         } else {
-            for missed in self.input_monitor.check_hooks(now) {
-                eprintln!("an input hook had stopped working; a new one has taken over");
-                let gap = missed_input_gap(missed, now, mono);
-                self.queue(&[gap], Snapshot::Current)?;
-            }
+            missed.extend(self.input_monitor.check_hooks(now));
+        }
+        for missed in missed {
+            eprintln!("an input hook had stopped working; a new one has taken over");
+            let gap = missed_input_gap(missed, now, mono);
+            self.queue(&[gap], Snapshot::Current)?;
         }
         let completed = self.input.take_completed(now, mono, local);
         if self.live.due() {
