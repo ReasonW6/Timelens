@@ -59,9 +59,18 @@ pub(crate) fn load_thumbnails(
             }
             // Small and one at a time, so a capture or a cleanup need not wait
             // for a screenful of these, nor these for a backup to finish.
-            let pixels = lock_storage(&storage)
-                .and_then(|storage| Ok(storage.snapshots().load_image(slot_id)?))
-                .and_then(|image| snapshot::decode_thumbnail(&image.webp));
+            let image = lock_storage(&storage).and_then(|storage| {
+                // The view may have moved on while a long task held the storage.
+                current()
+                    .then(|| storage.snapshots().load_image(slot_id))
+                    .transpose()
+                    .map_err(Into::into)
+            });
+            let pixels = match image {
+                Ok(None) => return,
+                Ok(Some(image)) => snapshot::decode_thumbnail(&image.webp),
+                Err(error) => Err(error),
+            };
             // Without them the tile keeps its placeholder; opening it reports
             // the error.
             let Ok(pixels) = pixels else {

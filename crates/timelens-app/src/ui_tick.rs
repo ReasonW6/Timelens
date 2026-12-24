@@ -60,6 +60,8 @@ pub(crate) struct UiTick {
     collector_status: Option<CollectorStatus>,
     /// Whether clearing all data pauses the collector, and when that was looked up.
     collector_reset: Option<(Instant, bool)>,
+    /// When to show names that came in on the rules page, which reads storage.
+    rule_names_due: Option<Instant>,
     /// The native window whose caption was styled. It exists only once shown,
     /// possibly later from the tray, and another one may take its place.
     chrome_applied: Option<isize>,
@@ -95,6 +97,7 @@ impl UiTick {
             collector_seen: None,
             collector_status: None,
             collector_reset: None,
+            rule_names_due: None,
             chrome_applied: None,
         }
     }
@@ -153,10 +156,6 @@ impl UiTick {
             self.gather_statistics(window);
             self.show_arrived_names(window);
         }
-        if !self.recovery_shown && self.stopped_by(Quarantine::Damaged) {
-            self.recovery_shown = true;
-            show_recovery_needed(window);
-        }
         self.show_collector(window);
         let mut refresh_requested = self.follow_data_change(window);
         refresh_requested |= self.follow_relabel(window);
@@ -167,6 +166,11 @@ impl UiTick {
             .due(ui_active, self.actions.running(), Instant::now())
         {
             self.refresh_pages(window);
+        }
+        // Last, as it is said only once and nothing may take its place.
+        if !self.recovery_shown && self.stopped_by(Quarantine::Damaged) {
+            self.recovery_shown = true;
+            show_recovery_needed(window);
         }
     }
 
@@ -188,7 +192,9 @@ impl UiTick {
     fn gather_statistics(&self, window: &AppWindow) {
         apps_ui::request_apps(window, &self.storage, &self.ui_state);
         trend_ui::request(window, &self.storage, &self.ui_state.borrow());
-        if let Err(error) = apps_ui::poll_apps(window, &self.ui_state) {
+        if let Err(error) = apps_ui::poll_apps(window, &self.ui_state)
+            && !self.stopped()
+        {
             show_failure(window, tr!("读取应用统计失败：{}", error_text(&error)));
         }
         let state = self.ui_state.borrow();
@@ -205,18 +211,24 @@ impl UiTick {
     }
 
     /// Draws again what waited for an application's name or icon.
-    fn show_arrived_names(&self, window: &AppWindow) {
-        if !app_icon::take_arrived(Instant::now()) {
-            return;
+    fn show_arrived_names(&mut self, window: &AppWindow) {
+        let now = Instant::now();
+        if let Some(arrived) = app_icon::take_arrived(now) {
+            apps_ui::names_arrived(window, &self.ui_state);
+            history::names_arrived(window, &self.storage, &self.history_state, arrived.renamed);
+            self.rule_names_due = Some(now);
         }
-        apps_ui::names_arrived(window, &self.ui_state);
-        history::names_arrived(window, &self.storage, &self.history_state);
-        let settings = window.global::<SettingsState>();
-        if settings.get_open()
-            && settings.get_tab() == SettingsTab::Rules
-            && !collection_ui::names_arrived(window)
-        {
-            app_icon::show_again();
+        if self.rule_names_due.is_some_and(|due| due <= now) {
+            self.rule_names_due = None;
+            let settings = window.global::<SettingsState>();
+            // Opening the page reads them anyway. Open, it may have to wait for
+            // the storage, and tries again by itself.
+            if settings.get_open()
+                && settings.get_tab() == SettingsTab::Rules
+                && !collection_ui::names_arrived(window)
+            {
+                self.rule_names_due = Some(now + Duration::from_secs(1));
+            }
         }
     }
 
@@ -336,11 +348,15 @@ impl UiTick {
             Ok(true) => self.ui_refresh.refreshed(Instant::now()),
             // Storage is busy with a long task; try again on a later tick.
             Ok(false) => {}
-            // Until the restart it was told to do, nothing may read; saying so
-            // every time would only cover that up.
-            Err(_) if self.stopped_by(Quarantine::KeyUnconfirmed) => {}
+            // Until the restart or recovery it was told to do, reading may fail;
+            // saying so every time would only cover that up.
+            Err(_) if self.stopped() => {}
             Err(error) => show_failure(window, tr!("刷新失败：{}", error_text(&error))),
         }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped_by(Quarantine::KeyUnconfirmed) || self.stopped_by(Quarantine::Damaged)
     }
 
     fn stopped_by(&self, reason: Quarantine) -> bool {

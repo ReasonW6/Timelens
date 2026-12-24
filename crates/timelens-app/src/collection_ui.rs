@@ -1,5 +1,5 @@
 use crate::i18n::{tr, trn};
-use crate::status_ui::{show_failure, show_result};
+use crate::status_ui::{self, show_failure, show_result};
 use crate::storage_errors::error_text;
 use crate::storage_lock::{lock_storage, lock_storage_now};
 use crate::{
@@ -680,8 +680,10 @@ pub fn install(
         let g = w.global::<CollectionState>();
         while let Ok((action, name, result)) = receiver.try_recv() {
             g.set_busy(false);
+            let mut unsaved_end = None;
             if action == CollectionAction::SetPaused {
                 crate::pause::look_again();
+                unsaved_end = crate::pause::take_unsaved_end();
             }
             let menu = action == CollectionAction::SaveRules && from_menu.replace(false);
             if action != CollectionAction::ChooseApp
@@ -735,6 +737,9 @@ pub fn install(
                 }
                 Ok(Some(_)) if action == CollectionAction::DeleteStretch => {
                     show_result(&w, tr!("这段时间没有可删除的记录"))
+                }
+                Ok(None) if unsaved_end.is_some() => {
+                    status_ui::show_failure_anywhere(&w, unsaved_end.unwrap_or_default());
                 }
                 Ok(None) if action == CollectionAction::SetPaused => show_result(
                     &w,

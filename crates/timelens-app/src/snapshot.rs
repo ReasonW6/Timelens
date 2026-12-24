@@ -75,11 +75,11 @@ const MAX_SNAPSHOT_DIMENSION: u32 = 1280;
 /// How late a slot's image may still be taken and be that slot's own. Later it
 /// would be a catch-up image, which a slot never gets.
 const SLOT_GRACE: Duration = Duration::from_secs(5);
-/// Slots missed in sleep that are recorded at most, the newest ones: over a
-/// month of one a minute. Only a clock set years ahead goes past it.
-const SLEEP_SLOTS: i64 = 50_000;
+/// Missed slots that are recorded at most, the newest ones: over a month of one
+/// a minute. Only a clock set years ahead goes past it.
+const MISSED_SLOTS: i64 = 50_000;
 /// How many of them are written while holding the storage lock once.
-const SLEEP_SLOTS_AT_ONCE: usize = 500;
+const MISSED_SLOTS_AT_ONCE: usize = 500;
 static SCHEDULER_WAKE: SchedulerWake = SchedulerWake {
     revision: Mutex::new(0),
     changed: Condvar::new(),
@@ -191,6 +191,7 @@ pub fn capture_now(storage: &Arc<Mutex<Storage>>, data_directory: &Path) -> Resu
             &policy,
             unix_time_ms(),
             SnapshotTrigger::Manual,
+            None,
             &mut observer,
         )
     })
@@ -239,6 +240,8 @@ struct Scheduler {
     next_slot_utc_ms: i64,
     last_wall_utc_ms: i64,
     last_awake_100ns: u64,
+    /// `SLOT_GRACE`, shorter in tests.
+    grace: Duration,
 }
 
 impl Scheduler {
@@ -254,65 +257,66 @@ impl Scheduler {
             next_slot_utc_ms: 0,
             last_wall_utc_ms: unix_time_ms(),
             last_awake_100ns: unbiased_interrupt_time_100ns(),
+            grace: SLOT_GRACE,
         }
     }
 
     fn tick(&mut self) -> Result<()> {
-        let now = unix_time_ms();
         let policy = lock_storage(&self.storage)?.snapshots().policy()?;
-        if !policy.enabled {
-            self.schedule_key = None;
-            self.last_wall_utc_ms = now;
-            self.last_awake_100ns = unbiased_interrupt_time_100ns();
-            return Ok(());
-        }
-
-        let key = (
-            policy.cycle_started_utc_ms,
-            policy.interval_minutes,
-            policy.capture_all_displays,
-        );
-        let interval_ms = i64::from(policy.interval_minutes) * 60_000;
-        if self.schedule_key != Some(key) {
-            self.schedule_key = Some(key);
-            self.next_slot_utc_ms = next_boundary(policy.cycle_started_utc_ms, interval_ms, now);
-            self.last_wall_utc_ms = now;
-            self.last_awake_100ns = unbiased_interrupt_time_100ns();
-            return Ok(());
-        }
-        if now < self.next_slot_utc_ms {
-            self.last_wall_utc_ms = now;
-            self.last_awake_100ns = unbiased_interrupt_time_100ns();
-            return Ok(());
-        }
-
+        // Both clocks are read only now: a long task may have held the storage
+        // for minutes, and that is neither sleep nor the slot's own time.
+        let now = unix_time_ms();
         let awake_now_100ns = unbiased_interrupt_time_100ns();
         let awake_elapsed = awake_now_100ns
             .saturating_sub(self.last_awake_100ns)
             .saturating_div(10_000)
             .min(i64::MAX as u64) as i64;
         let wall_elapsed = now.saturating_sub(self.last_wall_utc_ms);
-        let resumed_from_sleep = sleep_detected(wall_elapsed, awake_elapsed);
+        self.last_wall_utc_ms = now;
+        self.last_awake_100ns = awake_now_100ns;
+        if !policy.enabled {
+            self.schedule_key = None;
+            return Ok(());
+        }
+
+        let key = schedule_key(&policy);
+        let interval_ms = i64::from(policy.interval_minutes) * 60_000;
+        // A slot further off than one interval was planned by a clock that has
+        // since been set back.
+        if self.schedule_key != Some(key) || self.next_slot_utc_ms > now.saturating_add(interval_ms)
+        {
+            self.schedule_key = Some(key);
+            self.next_slot_utc_ms = next_boundary(policy.cycle_started_utc_ms, interval_ms, now);
+            return Ok(());
+        }
+        if now < self.next_slot_utc_ms {
+            return Ok(());
+        }
+
         let latest_due = self.next_slot_utc_ms.saturating_add(
             now.saturating_sub(self.next_slot_utc_ms)
                 .div_euclid(interval_ms)
                 .saturating_mul(interval_ms),
         );
+        let missing_reason = if sleep_detected(wall_elapsed, awake_elapsed) {
+            SnapshotMissingReason::Sleep
+        } else {
+            SnapshotMissingReason::CaptureFailed
+        };
         // Whatever happens to these slots, the schedule moves on: retrying the
         // same slot would capture the screen again every second.
-        let outcome = self.run_due_slots(&policy, latest_due, resumed_from_sleep, now);
+        let outcome = self.run_due_slots(&policy, latest_due, missing_reason, now);
         self.next_slot_utc_ms = latest_due.saturating_add(interval_ms);
-        self.last_wall_utc_ms = now;
-        self.last_awake_100ns = awake_now_100ns;
         outcome
     }
 
-    /// Records the slots missed in sleep and captures (or records) the latest one.
+    /// Records the slots whose time has passed and captures (or records) the
+    /// latest one.
     fn run_due_slots(
         &mut self,
         policy: &SnapshotPolicy,
         latest_due: i64,
-        resumed_from_sleep: bool,
+        missing_reason: SnapshotMissingReason,
         now: i64,
     ) -> Result<()> {
         let interval_ms = i64::from(policy.interval_minutes) * 60_000;
@@ -321,9 +325,9 @@ impl Scheduler {
         if lock_storage(&self.storage)?.is_quarantined() {
             return Ok(());
         }
-        let grace_ms = SLOT_GRACE.as_millis() as i64;
-        let late = resumed_from_sleep && latest_due < now.saturating_sub(grace_ms);
-        let missed = slept_slots(
+        let not_after = latest_due.saturating_add(self.grace.as_millis() as i64);
+        let late = now > not_after;
+        let missed = missed_slots(
             self.next_slot_utc_ms,
             if late {
                 latest_due.saturating_add(interval_ms)
@@ -331,60 +335,68 @@ impl Scheduler {
                 latest_due
             },
             interval_ms,
-            policy
-                .retention_days
-                .map(|days| now.saturating_sub(i64::from(days) * 86_400_000)),
         );
-        self.record_sleep_slots(&missed, policy.capture_all_displays)?;
-        if !late {
-            // Another heavy task gets a moment to end, as most do.
-            let captured = heavy_task::TURN
-                .take_within(SLOT_GRACE)
-                .map(|_turn| -> Result<()> {
-                    if self.observer.is_none() {
-                        self.observer = Some(
-                            WindowObserver::new()
-                                .context("failed to initialize window observer")?,
-                        );
-                    }
-                    let observer = self.observer.as_mut().expect("observer is initialized");
-                    capture_slot(
-                        &self.storage,
-                        &self.data_directory,
-                        policy,
-                        latest_due,
-                        SnapshotTrigger::Scheduled,
-                        observer,
-                    )?;
-                    Ok(())
-                });
-            match captured {
-                Some(Ok(())) => {}
-                Some(Err(error)) => {
-                    eprintln!("scheduled snapshot slot failed: {error:#}");
-                    record_session_missing(
-                        &self.storage,
-                        latest_due,
-                        SnapshotTrigger::Scheduled,
-                        SnapshotMissingReason::CaptureFailed,
-                    )?;
-                }
-                None => {
-                    eprintln!("scheduled snapshot slot skipped while another heavy task ran");
-                    record_session_missing(
-                        &self.storage,
-                        latest_due,
-                        SnapshotTrigger::Scheduled,
-                        SnapshotMissingReason::CaptureFailed,
-                    )?;
-                }
-            }
+        self.record_missed_slots(&missed, policy.capture_all_displays, missing_reason)?;
+        if late {
+            return Ok(());
         }
+        // Another heavy task gets a moment to end, as most do.
+        let patience = Duration::from_millis(not_after.saturating_sub(now).max(0) as u64);
+        let captured = heavy_task::TURN
+            .take_within(patience)
+            .map(|_turn| self.capture_due(policy, latest_due, not_after));
+        match captured {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(error)) => eprintln!("scheduled snapshot slot failed: {error:#}"),
+            None => eprintln!("scheduled snapshot slot skipped while another heavy task ran"),
+        }
+        record_session_missing(
+            &self.storage,
+            latest_due,
+            SnapshotTrigger::Scheduled,
+            SnapshotMissingReason::CaptureFailed,
+        )?;
         Ok(())
     }
 
-    /// Records slots nobody was awake for. The displays are those there now.
-    fn record_sleep_slots(&self, slots: &[i64], all_displays: bool) -> Result<()> {
+    /// Captures the slot that is due, in the turn taken for it.
+    fn capture_due(
+        &mut self,
+        planned: &SnapshotPolicy,
+        slot_utc_ms: i64,
+        not_after: i64,
+    ) -> Result<()> {
+        // Turned off, planned anew or replaced with the dataset while waiting:
+        // the slot is no longer one of the schedule's.
+        let policy = lock_storage(&self.storage)?.snapshots().policy()?;
+        if !policy.enabled || schedule_key(&policy) != schedule_key(planned) {
+            return Ok(());
+        }
+        if self.observer.is_none() {
+            self.observer =
+                Some(WindowObserver::new().context("failed to initialize window observer")?);
+        }
+        let observer = self.observer.as_mut().expect("observer is initialized");
+        capture_slot(
+            &self.storage,
+            &self.data_directory,
+            &policy,
+            slot_utc_ms,
+            SnapshotTrigger::Scheduled,
+            Some(not_after),
+            observer,
+        )?;
+        Ok(())
+    }
+
+    /// Records slots that went by without an image. The displays are those there
+    /// now.
+    fn record_missed_slots(
+        &self,
+        slots: &[i64],
+        all_displays: bool,
+        reason: SnapshotMissingReason,
+    ) -> Result<()> {
         if slots.is_empty() {
             return Ok(());
         }
@@ -398,40 +410,36 @@ impl Scheduler {
         } else {
             targets.iter().map(OutputTarget::display).collect()
         };
-        for slots in slots.chunks(SLEEP_SLOTS_AT_ONCE) {
+        for slots in slots.chunks(MISSED_SLOTS_AT_ONCE) {
             lock_storage(&self.storage)?
                 .snapshots()
-                .record_missing_slots(
-                    slots,
-                    &displays,
-                    SnapshotTrigger::Scheduled,
-                    SnapshotMissingReason::Sleep,
-                )?;
+                .record_missing_slots(slots, &displays, SnapshotTrigger::Scheduled, reason)?;
         }
         Ok(())
     }
 }
 
-/// The slots from `first` up to `end`, one an interval, without those already
-/// past being kept, which the next cleanup would only delete again.
-fn slept_slots(first: i64, end: i64, interval_ms: i64, kept_since: Option<i64>) -> Vec<i64> {
+/// What the slots are planned by; another key plans them anew.
+fn schedule_key(policy: &SnapshotPolicy) -> (i64, u32, bool) {
+    (
+        policy.cycle_started_utc_ms,
+        policy.interval_minutes,
+        policy.capture_all_displays,
+    )
+}
+
+/// The slots from `first` up to `end`, one an interval, however old: cleaning up
+/// takes images away but keeps what says that one is missing.
+fn missed_slots(first: i64, end: i64, interval_ms: i64) -> Vec<i64> {
     let mut first = first;
-    let skip_to = |first: i64, bound: i64| {
-        let missing = bound.saturating_sub(first).max(0);
-        first.saturating_add(
-            missing
-                .saturating_add(interval_ms - 1)
-                .div_euclid(interval_ms)
-                .saturating_mul(interval_ms),
-        )
-    };
-    if let Some(bound) = kept_since {
-        first = skip_to(first, bound);
-    }
-    let newest = end.saturating_sub(interval_ms.saturating_mul(SLEEP_SLOTS));
-    if first < newest {
-        eprintln!("snapshot slots before the newest {SLEEP_SLOTS} missed ones are not recorded");
-        first = skip_to(first, newest);
+    let count = end
+        .saturating_sub(first)
+        .max(0)
+        .saturating_add(interval_ms - 1)
+        .div_euclid(interval_ms);
+    if count > MISSED_SLOTS {
+        eprintln!("snapshot slots before the newest {MISSED_SLOTS} missed ones are not recorded");
+        first = first.saturating_add((count - MISSED_SLOTS).saturating_mul(interval_ms));
     }
     (first..end)
         .step_by(usize::try_from(interval_ms).unwrap_or(usize::MAX))
@@ -454,6 +462,7 @@ fn capture_slot(
     policy: &SnapshotPolicy,
     slot_utc_ms: i64,
     trigger: SnapshotTrigger,
+    not_after: Option<i64>,
     observer: &mut WindowObserver,
 ) -> Result<CaptureSummary> {
     let (data_directory, control_directory, paused) = {
@@ -513,6 +522,16 @@ fn capture_slot(
     }
     let exclusions = lock_storage(storage)?.snapshots().exclusions()?;
     let captured_at = unix_time_ms().max(slot_utc_ms);
+    // Waiting for the turn or the storage took too long: an image now would no
+    // longer be the slot's own.
+    if not_after.is_some_and(|limit| captured_at > limit) {
+        return record_session_missing(
+            storage,
+            slot_utc_ms,
+            trigger,
+            SnapshotMissingReason::CaptureFailed,
+        );
+    }
     let mut summary = CaptureSummary {
         slot_utc_ms,
         ..CaptureSummary::default()
@@ -1400,10 +1419,9 @@ fn intersection_area(first: &RECT, second: &RECT) -> i64 {
     }
 }
 
+/// The first slot after `now`. A cycle that starts later, as after the clock was
+/// set back, is counted backwards from its start.
 fn next_boundary(cycle_started_utc_ms: i64, interval_ms: i64, now_utc_ms: i64) -> i64 {
-    if now_utc_ms < cycle_started_utc_ms {
-        return cycle_started_utc_ms;
-    }
     cycle_started_utc_ms.saturating_add(
         now_utc_ms
             .saturating_sub(cycle_started_utc_ms)
@@ -1521,8 +1539,17 @@ mod tests {
                 rotate_image(image.clone(), DXGI_MODE_ROTATION_IDENTITY),
                 expected
             );
-            for rotation in [DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE270] {
-                assert_eq!(rotate_image(image.clone(), rotation).dimensions(), (2, 3));
+            // Where the top left corner goes, turning clockwise.
+            for (rotation, size, corner) in [
+                (DXGI_MODE_ROTATION_ROTATE90, (2, 3), (1, 0)),
+                (DXGI_MODE_ROTATION_ROTATE180, (3, 2), (2, 1)),
+                (DXGI_MODE_ROTATION_ROTATE270, (2, 3), (0, 2)),
+            ] {
+                let mut marked = image.clone();
+                marked.put_pixel(0, 0, image::Rgba([1, 2, 3, 255]));
+                let turned = rotate_image(marked, rotation);
+                assert_eq!(turned.dimensions(), size);
+                assert_eq!(turned.get_pixel(corner.0, corner.1).0, [1, 2, 3, 255]);
             }
             let short = D3D11_MAPPED_SUBRESOURCE {
                 RowPitch: 3 * stride as u32 - 1,
@@ -1578,41 +1605,153 @@ mod tests {
     }
 
     #[test]
-    fn slept_slots_leave_out_what_retention_would_delete_and_never_run_away() {
+    fn missed_slots_are_all_there_and_never_run_away() {
         let minute = 60_000;
         assert_eq!(
-            slept_slots(minute, 4 * minute, minute, None),
+            missed_slots(minute, 4 * minute, minute),
             [minute, 2 * minute, 3 * minute]
         );
-        assert!(slept_slots(minute, minute, minute, None).is_empty());
-        // Kept since partway between two slots: the later one is the first.
+        assert!(missed_slots(minute, minute, minute).is_empty());
+        // Longer than images are kept by default, and still every slot.
+        let days = 24 * 60 * minute;
         assert_eq!(
-            slept_slots(minute, 4 * minute, minute, Some(minute + 1)),
-            [2 * minute, 3 * minute]
+            missed_slots(minute, minute + 9 * days, minute).len(),
+            12_960
         );
-        assert!(slept_slots(minute, 4 * minute, minute, Some(10 * minute)).is_empty());
-        let ahead = minute * 60 * 24 * 365 * 70;
-        let slots = slept_slots(minute, ahead, minute, None);
-        assert_eq!(slots.len() as i64, SLEEP_SLOTS);
+        let ahead = 365 * 70 * days;
+        let slots = missed_slots(minute, ahead, minute);
+        assert_eq!(slots.len() as i64, MISSED_SLOTS);
         assert_eq!(*slots.last().unwrap(), ahead - minute);
         assert_eq!(slots[0] % minute, 0);
     }
 
     #[test]
-    fn a_long_sleep_records_every_slot_kept_without_reading_displays_each_time() {
+    fn a_long_sleep_records_every_slot_without_reading_displays_each_time() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
         let scheduler = Scheduler::new(Arc::clone(&storage), directory.path().to_path_buf());
-        let slots = slept_slots(60_000, 60_000 * 1_401, 60_000, None);
+        let slots = missed_slots(60_000, 60_000 * 1_401, 60_000);
         assert_eq!(slots.len(), 1_400);
-        scheduler.record_sleep_slots(&slots, false).unwrap();
         // Recorded once, however often it is tried.
-        scheduler.record_sleep_slots(&slots, false).unwrap();
+        for _ in 0..2 {
+            scheduler
+                .record_missed_slots(&slots, false, SnapshotMissingReason::Sleep)
+                .unwrap();
+        }
         let storage = storage.lock().unwrap();
         assert_eq!(
             storage.snapshots().count_slots(0, i64::MAX).unwrap(),
             (0, 1_400)
         );
+    }
+
+    /// A scheduler with one slot a minute, the next one due `ago` before now.
+    fn due_scheduler(storage: &Arc<Mutex<Storage>>, ago: Duration) -> (Scheduler, i64) {
+        let policy = {
+            let storage = storage.lock().unwrap();
+            let mut policy = storage.snapshots().policy().unwrap();
+            policy.interval_minutes = 1;
+            storage.snapshots().set_policy(policy, 1).unwrap();
+            storage.snapshots().policy().unwrap()
+        };
+        let mut scheduler = Scheduler::new(Arc::clone(storage), PathBuf::new());
+        scheduler.schedule_key = Some(schedule_key(&policy));
+        let due = unix_time_ms() - ago.as_millis() as i64;
+        scheduler.next_slot_utc_ms = due;
+        (scheduler, due)
+    }
+
+    fn missing_reasons(storage: &Arc<Mutex<Storage>>) -> Vec<Option<SnapshotMissingReason>> {
+        let storage = storage.lock().unwrap();
+        let slots = storage
+            .snapshots()
+            .list_slots(1, unix_time_ms() + 60_000, 100)
+            .unwrap();
+        assert!(slots.iter().all(|slot| !slot.success));
+        slots.iter().map(|slot| slot.missing_reason).collect()
+    }
+
+    #[test]
+    fn slots_missed_awake_are_failures_and_those_missed_asleep_are_sleep() {
+        for (asleep, reason) in [
+            (false, SnapshotMissingReason::CaptureFailed),
+            (true, SnapshotMissingReason::Sleep),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+            let ago = Duration::from_secs(130);
+            let (mut scheduler, due) = due_scheduler(&storage, ago);
+            scheduler.last_wall_utc_ms = due;
+            if !asleep {
+                scheduler.last_awake_100ns = scheduler
+                    .last_awake_100ns
+                    .checked_sub(ago.as_nanos() as u64 / 100)
+                    .expect("Windows has run for over two minutes");
+            }
+            scheduler.tick().unwrap();
+            // Ten seconds late, the last one gets no image either.
+            assert_eq!(missing_reasons(&storage), [Some(reason); 3]);
+            assert_eq!(scheduler.next_slot_utc_ms, due + 180_000);
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_storage_is_no_sleep_and_makes_the_slot_late() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, _) = due_scheduler(&storage, Duration::ZERO);
+        scheduler.grace = Duration::from_millis(200);
+        let (holding, held) = std::sync::mpsc::channel();
+        let long_task = thread::spawn({
+            let storage = Arc::clone(&storage);
+            move || {
+                let _storage = storage.lock().unwrap();
+                holding.send(()).unwrap();
+                thread::sleep(Duration::from_millis(600));
+            }
+        });
+        held.recv().unwrap();
+        scheduler.tick().unwrap();
+        long_task.join().unwrap();
+        assert_eq!(
+            missing_reasons(&storage),
+            [Some(SnapshotMissingReason::CaptureFailed)]
+        );
+        // What it slept is told from here on, not from before the wait.
+        scheduler.tick().unwrap();
+        assert_eq!(missing_reasons(&storage).len(), 1);
+    }
+
+    #[test]
+    fn a_slot_planned_by_a_clock_since_set_back_is_planned_anew() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, _) = due_scheduler(&storage, Duration::ZERO);
+        let now = unix_time_ms();
+        scheduler.next_slot_utc_ms = now + 3 * 60 * 60_000;
+        scheduler.tick().unwrap();
+        assert!(scheduler.next_slot_utc_ms <= unix_time_ms() + 60_000);
+        assert!(scheduler.next_slot_utc_ms > now);
+        assert!(missing_reasons(&storage).is_empty());
+    }
+
+    #[test]
+    fn a_slot_is_given_up_once_scheduled_snapshots_are_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, due) = due_scheduler(&storage, Duration::ZERO);
+        let planned = storage.lock().unwrap().snapshots().policy().unwrap();
+        let mut off = planned;
+        off.enabled = false;
+        storage
+            .lock()
+            .unwrap()
+            .snapshots()
+            .set_policy(off, 2)
+            .unwrap();
+        scheduler.capture_due(&planned, due, i64::MAX).unwrap();
+        assert!(scheduler.observer.is_none());
+        assert!(missing_reasons(&storage).is_empty());
     }
 
     #[test]
@@ -1695,6 +1834,7 @@ mod tests {
         assert_eq!(next_boundary(1_000, 300_000, 1_000), 301_000);
         assert_eq!(next_boundary(1_000, 300_000, 300_999), 301_000);
         assert_eq!(next_boundary(1_000, 300_000, 301_000), 601_000);
+        assert_eq!(next_boundary(3_001_000, 300_000, 1_500), 301_000);
     }
 
     #[test]

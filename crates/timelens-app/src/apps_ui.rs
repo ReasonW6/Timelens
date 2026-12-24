@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use timelens_storage::{ExportFormat, Storage, TimelineApplication, TimelineSnapshot};
 
 use crate::background::Actions;
@@ -90,10 +90,44 @@ pub(crate) fn install(
 }
 
 /// Shows application names and icons that were still being read when the totals
-/// were shown.
+/// were shown. Only those: the selection may since have moved, with the range,
+/// to an application these totals do not have.
 pub(crate) fn names_arrived(window: &AppWindow, ui_state: &Rc<RefCell<UiState>>) {
-    let shown = ui_state.borrow().apps.shown.clone();
-    rerender_shown(window, ui_state, shown);
+    let state = ui_state.borrow();
+    let Some((_, snapshot)) = &state.apps.shown else {
+        return;
+    };
+    let stats = window.global::<StatsState>();
+    let rows = stats.get_apps();
+    let selected = stats.get_selected_index();
+    for (index, mut row) in rows.iter().enumerate() {
+        let Some(application) = snapshot
+            .applications
+            .iter()
+            .find(|application| application.identity == row.identity.as_str())
+        else {
+            continue;
+        };
+        let was = row.clone();
+        row.name = app_icon::display_name(&application.identity, &application.display_name).into();
+        row.icon = app_icon::for_identity(&application.identity);
+        row.tint = app_icon::tint(&application.identity);
+        if index as i32 == selected {
+            stats.set_selected_name(row.name.clone());
+            stats.set_selected_icon(row.icon.clone());
+            stats.set_selected_tint(row.tint);
+            let segments = stats.get_segments();
+            for (index, mut segment) in segments.iter().enumerate() {
+                segment.tint = row.tint;
+                segments.set_row_data(index, segment);
+            }
+        }
+        if row != was {
+            rows.set_row_data(index, row);
+        }
+    }
+    drop(state);
+    timeline_ui::filter_apps(window);
 }
 
 /// Shows the totals already on screen again, for another selection or rule,
@@ -672,6 +706,27 @@ pub(crate) fn install_export_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_comes_in_leaves_the_selection_alone() {
+        let drawn = crate::window_tests::Drawn::new();
+        let mut snapshot = history::tests::history_fixture(1_700_001_500_000);
+        snapshot.applications[0].opened_ms = 1_500_000;
+        let shown = Some((AppsScope::All, Arc::new(snapshot)));
+        let state = Rc::new(RefCell::new(UiState::recent_hours(24)));
+        state.borrow_mut().apps.shown = shown.clone();
+        rerender_shown(&drawn.window, &state, shown);
+        let stats = drawn.window.global::<StatsState>();
+        assert_eq!(stats.get_apps().row_count(), 1);
+        // Chosen on the timeline with a range these totals are not for.
+        state.borrow_mut().selected_identity = Some("elsewhere".into());
+        names_arrived(&drawn.window, &state);
+        assert_eq!(
+            state.borrow().selected_identity.as_deref(),
+            Some("elsewhere")
+        );
+        assert_eq!(stats.get_apps().row_data(0).unwrap().name, "Fixture");
+    }
 
     #[test]
     fn many_stretches_become_at_most_one_run_per_cell() {

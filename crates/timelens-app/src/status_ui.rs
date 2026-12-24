@@ -43,6 +43,19 @@ pub(crate) fn show_failure(window: &AppWindow, message: impl Into<SharedString>)
     show(window, StatusKind::Failure, message);
 }
 
+/// Whether the window is where the user can see it.
+pub(crate) fn seen(window: &AppWindow) -> bool {
+    window.window().is_visible() && !window.window().is_minimized()
+}
+
+/// Says what failed also by the tray icon while the window is out of sight.
+pub(crate) fn show_failure_anywhere(window: &AppWindow, message: String) {
+    if !seen(window) {
+        crate::tray::show_message("Timelens", message.clone(), false);
+    }
+    show_failure(window, message);
+}
+
 /// Takes the toast away.
 pub(crate) fn clear(window: &AppWindow) {
     show(window, StatusKind::Result, "");

@@ -57,7 +57,7 @@ pub(crate) fn install(
 }
 
 /// Refreshes the list when the page opens.
-fn install_opened(
+pub(crate) fn install_opened(
     window: &AppWindow,
     storage: &Arc<Mutex<Storage>>,
     ui_state: &Rc<RefCell<UiState>>,
@@ -69,8 +69,8 @@ fn install_opened(
     let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
     snapshots.on_opened(move || {
-        // Where the page was scrolled last time says nothing of the grid made now.
-        snapshot_state.borrow_mut().visible = None;
+        // What the grid shows stays as it is: the page may be open already, and a
+        // grid made anew says so itself.
         if let Some(window) = weak.upgrade()
             && let Err(error) =
                 refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state)

@@ -13,7 +13,7 @@ use std::{
 use chrono::{Local, TimeZone};
 use slint::{ComponentHandle, Timer, TimerMode};
 
-use crate::{AppWindow, CollectionAction, CollectionState, status_ui::show_failure};
+use crate::{AppWindow, CollectionAction, CollectionState};
 
 pub const FILE: &str = "pause-until.txt";
 /// Where a new time is written before it replaces the other.
@@ -68,7 +68,19 @@ fn next_look(until: i64, now_ms: i64) -> Duration {
 }
 
 thread_local! {
+    /// Why the end of the pause under way could not be kept.
+    static UNSAVED: Cell<Option<String>> = const { Cell::new(None) };
     static TIMER: RefCell<Weak<Timer>> = const { RefCell::new(Weak::new()) };
+}
+
+/// What to say now that a pause is there whose end could not be kept.
+pub(crate) fn take_unsaved_end() -> Option<String> {
+    UNSAVED.take().map(|error| {
+        tr!(
+            "已暂停记录，但没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}",
+            error
+        )
+    })
 }
 
 /// Looks at the pause at once, as after pausing or resuming by hand.
@@ -141,13 +153,8 @@ pub fn install(window: &AppWindow, control: PathBuf) -> Rc<Timer> {
             let end = ends(minutes, crate::unix_time_ms());
             chosen.set(end);
             if let Err(error) = save(&chosen_control, end) {
-                show_failure(
-                    &window,
-                    tr!(
-                        "没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}",
-                        error
-                    ),
-                );
+                // Told once the pause is there, or that would take its place.
+                UNSAVED.set(Some(error.to_string()));
             }
             state.set_paused(true);
             state.invoke_action(CollectionAction::SetPaused);
@@ -223,6 +230,26 @@ mod tests {
         assert_eq!(load(&control), Some(7));
         save(&control, None).unwrap();
         assert_eq!(load(&control), None);
+    }
+
+    #[test]
+    fn an_end_that_was_not_kept_is_told_after_the_pause() {
+        let drawn = crate::window_tests::Drawn::new();
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join(NEXT_FILE);
+        fs::create_dir(&blocked).unwrap();
+        let _timer = install(&drawn.window, directory.path().to_owned());
+        let state = drawn.window.global::<CollectionState>();
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&told);
+        // Where the action's result is shown, the pause has been set.
+        state.on_action(move |_| seen.borrow_mut().push(take_unsaved_end()));
+        state.invoke_pause_for(15);
+        assert!(matches!(told.borrow().as_slice(), [Some(_)]));
+        assert!(state.get_paused());
+        fs::remove_dir(blocked).unwrap();
+        state.invoke_pause_for(15);
+        assert_eq!(told.borrow()[1], None);
     }
 
     #[test]

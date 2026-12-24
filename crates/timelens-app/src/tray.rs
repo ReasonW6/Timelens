@@ -1,7 +1,7 @@
 use crate::i18n::tr;
 use crate::{
     AppWindow, CollectionAction, CollectionState, ShellState, SnapshotState, heavy_task,
-    status_ui::{show_failure, show_progress},
+    status_ui::{seen, show_failure, show_failure_anywhere, show_progress},
     storage_errors::error_text,
 };
 use anyhow::{Result, anyhow};
@@ -709,7 +709,7 @@ pub fn install(
                 Event::QuitWaiting => {
                     let text = tr!("正在处理数据，完成后会自动退出…");
                     show_progress(&w, text);
-                    if !w.window().is_visible() {
+                    if !seen(&w) {
                         show_message("Timelens", text.into(), true);
                     }
                 }
@@ -721,7 +721,7 @@ pub fn install(
                 Event::QuitFailed(error) => {
                     quitting.set(false);
                     crate::collector_task::resume();
-                    show_failure(&w, tr!("退出未完成：{}", error));
+                    show_failure_anywhere(&w, tr!("退出未完成：{}", error));
                 }
                 Event::SettingChanged => crate::appearance::follow_system(&w),
             }

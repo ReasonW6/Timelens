@@ -4,7 +4,7 @@ use crate::status_ui::{self, show_failure, show_result};
 use crate::storage_errors::error_text;
 use crate::storage_lock::lock_storage;
 use crate::{
-    AppWindow, DataAction, DataState, MovePhase, SnapshotUiState,
+    AppWindow, DataAction, DataState, MovePhase, SnapshotUiState, StatusKind,
     file_dialog::{self, Owner},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -123,8 +123,9 @@ enum Update {
     Folder(PathBuf),
     Ready(String),
     BackedUp(String),
-    /// The dataset was replaced where it is; its location stays.
-    Restored(String),
+    /// The dataset was replaced where it is; its location stays. A failure when
+    /// the user has yet to restart for its rules to hold.
+    Restored(StatusKind, String),
     Exported(String),
     Checked(String),
     /// What was asked for, and why it failed.
@@ -597,8 +598,8 @@ fn apply_update(w: &AppWindow, update: Update) {
             forget_backup_password(&g);
             g.set_sensitive_confirmed(false);
         }
-        Update::Restored(message) => {
-            show_result(w, message);
+        Update::Restored(kind, message) => {
+            status_ui::show(w, kind, message);
             forget_checked_backup(&g);
             g.set_restore_password("".into());
         }
@@ -633,9 +634,13 @@ fn forget_backup_password(g: &DataState) {
 /// What to say about a restore: one that is only waiting for a restart worked.
 fn restored(replaced: timelens_storage::Result<()>) -> Result<Update> {
     match replaced {
-        Ok(()) => Ok(Update::Restored(tr!("数据集已恢复。").into())),
+        Ok(()) => Ok(Update::Restored(
+            StatusKind::Result,
+            tr!("数据集已恢复。").into(),
+        )),
         Err(error @ StorageError::Refused(Refusal::RestoredRulesPending)) => {
-            Ok(Update::Restored(error.to_string()))
+            // It asks for a restart, so it stays until dismissed.
+            Ok(Update::Restored(StatusKind::Failure, error.to_string()))
         }
         Err(error) => Err(error.into()),
     }
@@ -655,7 +660,7 @@ mod tests {
         let refused = |refusal| Err(StorageError::Refused(refusal));
         assert!(matches!(
             restored(refused(Refusal::RestoredRulesPending)),
-            Ok(Update::Restored(_))
+            Ok(Update::Restored(StatusKind::Failure, _))
         ));
         assert!(restored(refused(Refusal::Quarantined)).is_err());
     }
@@ -691,7 +696,7 @@ mod tests {
         assert_eq!(shown(), state(true, "checked", "secret", ""));
         // Restored, nothing that was checked is left to read as a failure.
         check();
-        apply_update(w, Update::Restored("done".into()));
+        apply_update(w, Update::Restored(StatusKind::Result, "done".into()));
         assert_eq!(shown(), state(false, "", "", "other"));
         // A wrong password stays to be corrected.
         check();

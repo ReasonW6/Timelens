@@ -1270,8 +1270,8 @@ msgid "没有缺失数据"
 msgstr "No missing data"
 
 #: pause.rs
-msgid "没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
-msgstr "Couldn't save when to resume, so recording won't resume by itself after Timelens restarts: {}"
+msgid "已暂停记录，但没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
+msgstr "Recording is paused, but when to resume couldn't be saved, so it won't resume by itself after Timelens restarts: {}"
 
 #: collection_ui.rs
 msgid "活动名单：{}\n输入名单：{}\n快照名单：{}"

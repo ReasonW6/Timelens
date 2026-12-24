@@ -46,7 +46,11 @@ component BarChart inherits VerticalLayout {
     private property <int> picked: 0;
     private property <int> told: root.hovered >= 0 ? root.hovered : keys.has-focus ? min(root.picked, root.bars.length - 1) : -1;
     private property <bool> pointing: root.told >= 0 && root.told < root.bars.length;
-    function pick(index: int) { root.picked = max(0, min(root.bars.length - 1, index)); }
+    // The pointer resting on a bar no longer says which is told; moving it does.
+    function pick(index: int) {
+        root.picked = max(0, min(root.bars.length - 1, index));
+        root.hovered = -1;
+    }
     spacing: 8px;
     Text {
         text: root.pointing ? root.bars[root.told].tip + " · " + root.bars[root.told].value : root.idle-text;
@@ -58,6 +62,8 @@ component BarChart inherits VerticalLayout {
         height: root.plot-height + 20px;
         accessible-role: list;
         accessible-label: root.idle-text;
+        // The focus stays on the chart, so it says which bar the keys are on.
+        accessible-value: root.pointing ? root.bars[root.told].tip + " · " + root.bars[root.told].value : "";
         accessible-item-count: root.bars.length;
         forward-focus: keys;
         keys := FocusScope {
@@ -92,6 +98,7 @@ component BarChart inherits VerticalLayout {
             accessible-role: list-item;
             accessible-label: bar.tip + " · " + bar.value;
             accessible-item-index: index;
+            accessible-item-selectable: true;
             accessible-item-selected: index == root.told;
             // A bar leaves a gap to its neighbors and stays narrow when few.
             Rectangle {

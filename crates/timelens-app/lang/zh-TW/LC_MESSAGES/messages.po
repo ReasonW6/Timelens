@@ -1247,8 +1247,8 @@ msgid "没有缺失数据"
 msgstr "沒有缺失資料"
 
 #: pause.rs
-msgid "没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
-msgstr "無法儲存自動繼續的時間，重新啟動 Timelens 後不會自動繼續：{}"
+msgid "已暂停记录，但没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
+msgstr "已暫停記錄，但無法儲存自動繼續的時間，重新啟動 Timelens 後不會自動繼續：{}"
 
 #: collection_ui.rs
 msgid "活动名单：{}\n输入名单：{}\n快照名单：{}"

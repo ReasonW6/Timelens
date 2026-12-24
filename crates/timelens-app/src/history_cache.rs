@@ -569,14 +569,15 @@ pub(super) fn search(
 }
 
 /// Shows names and icons read since the rows were made. A search goes by names,
-/// so it starts over.
+/// so it starts over once they are all in.
 pub(super) fn names_arrived(
     window: &AppWindow,
     storage: &Arc<Mutex<Storage>>,
     state: &Rc<RefCell<HistoryState>>,
+    renamed: bool,
 ) {
     let query = state.borrow().query.clone();
-    if query.trim().is_empty() {
+    if query.trim().is_empty() || !renamed {
         publish(window, &mut state.borrow_mut());
     } else {
         search(window, storage, state, &query);

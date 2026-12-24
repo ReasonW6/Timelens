@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,7 +15,12 @@ use slint::{
     },
 };
 
-use crate::{AppWindow, Page, RangeState, ShellState, SnapshotRow, SnapshotState, TimelineState};
+use timelens_storage::Storage;
+
+use crate::{
+    AppWindow, Page, RangeState, ShellState, SnapshotRow, SnapshotState, SnapshotUiState,
+    TimelineState, snapshot_ui, state::UiState,
+};
 
 struct InMemory {
     window: Rc<MinimalSoftwareWindow>,
@@ -151,4 +157,18 @@ fn the_calendar_is_one_tab_stop_that_the_arrow_keys_move_in() {
         pick_after(&[Key::PageUp, Key::PageUp, Key::Home]),
         "2026-10-10"
     );
+}
+
+#[test]
+fn opening_the_snapshots_again_keeps_what_the_grid_shows() {
+    let drawn = Drawn::new();
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+    let ui_state = Rc::new(RefCell::new(UiState::recent_hours(24)));
+    let shown = Rc::new(RefCell::new(SnapshotUiState::default()));
+    shown.borrow_mut().visible = Some((96, 119));
+    snapshot_ui::install_opened(&drawn.window, &storage, &ui_state, &shown);
+    // As the page's settings button and a second click in the sidebar do.
+    drawn.window.global::<SnapshotState>().invoke_opened();
+    assert_eq!(shown.borrow().visible, Some((96, 119)));
 }

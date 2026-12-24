@@ -68,6 +68,8 @@ thread_local! {
     /// Whether something came in since it was last shown, and when that was.
     static ARRIVED: Cell<bool> = const { Cell::new(false) };
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether a name changed since that was last told.
+    static RENAMED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What is known of one application, with its icon in the cache. Kept for every
@@ -238,6 +240,7 @@ fn arrived(request: &Request, found: Found, now: Instant) {
         }
         if found.name.is_some() && app.name != found.name {
             app.name = found.name;
+            RENAMED.set(true);
             changed = true;
         }
         if found.icon.is_some() && app.tint != found.tint {
@@ -262,25 +265,36 @@ fn retry_after(failures: u32) -> Duration {
     Duration::from_secs(30 << failures.saturating_sub(1).min(6)).min(Duration::from_secs(1_800))
 }
 
-/// Whether to draw again because names or icons came in. While more are on
-/// their way, once a second is enough.
-pub(crate) fn take_arrived(now: Instant) -> bool {
-    let settled = !queue().running;
-    let due = ARRIVED.get()
-        && (settled
-            || SHOWN
-                .get()
-                .is_none_or(|shown| now.duration_since(shown) >= Duration::from_secs(1)));
-    if due {
-        ARRIVED.set(false);
-        SHOWN.set(Some(now));
-    }
-    due
+/// That names or icons came in and are to be drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Arrived {
+    /// Names changed, and no more are on their way: what goes by names, such as
+    /// a search, can be done again once instead of with every few.
+    pub renamed: bool,
 }
 
-/// Says that what came in could not be shown yet.
-pub(crate) fn show_again() {
-    ARRIVED.set(true);
+/// Whether to draw again because names or icons came in. While more are on
+/// their way, once a second is enough.
+pub(crate) fn take_arrived(now: Instant) -> Option<Arrived> {
+    take_arrived_with(!queue().running, now)
+}
+
+fn take_arrived_with(settled: bool, now: Instant) -> Option<Arrived> {
+    let due = if settled {
+        ARRIVED.get() || RENAMED.get()
+    } else {
+        ARRIVED.get()
+            && SHOWN
+                .get()
+                .is_none_or(|shown| now.duration_since(shown) >= Duration::from_secs(1))
+    };
+    due.then(|| {
+        ARRIVED.set(false);
+        SHOWN.set(Some(now));
+        Arrived {
+            renamed: settled && RENAMED.take(),
+        }
+    })
 }
 
 /// Everything about one application, read from its own files or its Start menu
@@ -1022,8 +1036,9 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPS, ARRIVED, Found, KEPT_SIZE, Request, display_name, icon_tint, premultiplied_from_bgra,
-        read, readable_description, recover_premultiplied_rgba,
+        APPS, ARRIVED, Arrived, Found, KEPT_SIZE, Request, display_name, icon_tint,
+        premultiplied_from_bgra, read, readable_description, recover_premultiplied_rgba,
+        take_arrived_with,
     };
     use std::time::{Duration, Instant};
     use timelens_storage::ApplicationIconSource;
@@ -1226,6 +1241,33 @@ mod tests {
         assert_eq!(super::tint(identity), red);
         super::arrived(&asked, found(), now);
         assert!(!ARRIVED.get());
+    }
+
+    #[test]
+    fn names_are_told_of_once_the_last_has_come() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let arrived = |renamed| Some(Arrived { renamed });
+        let named = |name: &str| Found {
+            name: Some(name.into()),
+            ..Found::default()
+        };
+        let asked = request("aumi:named", None);
+        super::arrived(&asked, named("One"), now);
+        assert_eq!(take_arrived_with(false, now), arrived(false));
+        assert_eq!(take_arrived_with(false, later), None);
+        super::arrived(&asked, named("Two"), now);
+        assert_eq!(take_arrived_with(false, now), None);
+        assert_eq!(take_arrived_with(false, later), arrived(false));
+        // Nothing new to draw, but the last of the names is in.
+        assert_eq!(take_arrived_with(true, later), arrived(true));
+        assert_eq!(take_arrived_with(true, later), None);
+        let icon = Found {
+            icon: Some(SharedPixelBuffer::new(8, 8)),
+            ..Found::default()
+        };
+        super::arrived(&asked, icon, now);
+        assert_eq!(take_arrived_with(true, later), arrived(false));
     }
 
     #[test]
