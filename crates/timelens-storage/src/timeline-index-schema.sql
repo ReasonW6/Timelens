@@ -19,12 +19,12 @@ CREATE INDEX data_availability_by_end ON data_availability(ended_utc_ms);
 -- and once for the foreign key.
 CREATE INDEX window_states_by_instance ON window_state_intervals(window_instance_id);
 
--- The time routine cleanups last went by, and the first reading of a clock found
--- far ahead of it, so that a wrong clock cannot have one of them delete everything.
--- It starts from the last batch stored, unless that came under a clock ahead of
--- today's.
+-- The time routine cleanups last trusted, and what the clock first said when it was
+-- found out of step with that, so that a wrong clock cannot have one of them delete
+-- everything (see retention_clock.rs). The first starts from the last batch stored,
+-- unless that came under a clock ahead of today's.
 ALTER TABLE storage_checks ADD COLUMN retention_clock_utc_ms INTEGER;
-ALTER TABLE storage_checks ADD COLUMN retention_ahead_utc_ms INTEGER;
+ALTER TABLE storage_checks ADD COLUMN retention_doubted_utc_ms INTEGER;
 UPDATE storage_checks SET retention_clock_utc_ms = (
     SELECT MIN(MAX(persisted_utc_ms), CAST(strftime('%s', 'now') AS INTEGER) * 1000)
     FROM collector_batches);

@@ -344,7 +344,7 @@ mod tests {
             connection: connection.into(),
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
-            retention_step: Default::default(),
+            clock_watch: Default::default(),
             data_directory: directory.clone(),
             control_directory: directory,
             key_file: key_path.into(),

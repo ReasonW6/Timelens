@@ -288,7 +288,7 @@ impl Storage {
         let repaired = Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
-            retention_step: Default::default(),
+            clock_watch: Default::default(),
             cipher_version: cipher_version(&connection)?,
             connection: connection.into(),
             data_directory: stage.path().into(),

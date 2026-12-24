@@ -1179,7 +1179,7 @@ pub(crate) mod tests {
                  DROP INDEX system_intervals_by_end;
                  DROP INDEX data_availability_by_start;
                  DROP INDEX data_availability_by_end;
-                 ALTER TABLE storage_checks DROP COLUMN retention_ahead_utc_ms;
+                 ALTER TABLE storage_checks DROP COLUMN retention_doubted_utc_ms;
                  ALTER TABLE storage_checks DROP COLUMN retention_clock_utc_ms;
                  CREATE INDEX window_instances_timeline
                     ON window_instances(opened_utc_ms, closed_utc_ms, application_identity);

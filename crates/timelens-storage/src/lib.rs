@@ -16,6 +16,7 @@ mod portable;
 mod recovery;
 mod refusal;
 mod relocation;
+mod retention_clock;
 mod snapshot_container;
 mod snapshots;
 mod staging;
@@ -44,7 +45,7 @@ pub use views::{
 pub use coverage::CoverageGap;
 pub use database::Quarantine;
 pub use ingest::WindowBatchOutcome;
-pub use maintenance::{ClearReport, RetentionPolicy, RetentionReport};
+pub use maintenance::{ClearReport, RetainedDays, RetentionPolicy, RetentionReport};
 pub use snapshots::{
     SnapshotDeletion, SnapshotDisplay, SnapshotImage, SnapshotMissingReason, SnapshotPolicy,
     SnapshotSlot, SnapshotStoreRequest, SnapshotTrigger,
@@ -130,8 +131,8 @@ pub struct Storage {
     timeline_cache: std::cell::RefCell<timeline_cache::TimelineCache>,
     /// No image key or file is left over from a deletion; retention skips cleanup.
     snapshot_files_settled: std::cell::Cell<bool>,
-    /// When routine cleanups last moved on by the most they may at once.
-    retention_step: std::cell::Cell<Option<std::time::Instant>>,
+    /// How the clock behaved since the app started, for routine cleanups.
+    clock_watch: std::cell::Cell<retention_clock::Watch>,
     connection: GuardedConnection,
     data_directory: PathBuf,
     control_directory: PathBuf,
@@ -166,7 +167,7 @@ impl Storage {
         let storage = Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
-            retention_step: Default::default(),
+            clock_watch: Default::default(),
             connection: connection.into(),
             data_directory: data_directory.to_owned(),
             control_directory: data_directory.to_owned(),
@@ -209,7 +210,7 @@ impl Storage {
         Ok(Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
-            retention_step: Default::default(),
+            clock_watch: Default::default(),
             cipher_version: cipher_version(&connection)?,
             connection: connection.into(),
             data_directory: data_directory.to_owned(),
