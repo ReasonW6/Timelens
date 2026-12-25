@@ -3,7 +3,7 @@
 //! through the spool or into the log, so nothing finer than a sealed minute is
 //! ever kept, and only while the core answers that it shows them. Which keys
 //! were pressed goes along only while the core answers that it shows that too
-//! (ticket 20).
+//! (ticket 20). Whether it does is asked with a preview that counts nothing.
 
 use std::{
     sync::{
@@ -26,7 +26,8 @@ pub struct LivePreview {
     sender: mpsc::Sender<LiveInput>,
     wanted: Arc<AtomicBool>,
     keys: Arc<AtomicBool>,
-    last: Option<LiveInput>,
+    /// The input offered last, and whether it was sent or only asked about.
+    last: Option<(LiveInput, bool)>,
     asked: Option<Instant>,
 }
 
@@ -74,11 +75,70 @@ impl LivePreview {
     }
 
     pub fn offer(&mut self, input: LiveInput) {
-        if !self.due() || self.last.as_ref() == Some(&input) {
+        if !self.due() {
+            return;
+        }
+        let offered = (input, self.wanted());
+        if self.last.as_ref() == Some(&offered) {
             return;
         }
         self.asked = Some(Instant::now());
-        self.last = Some(input.clone());
-        let _ = self.sender.send(input);
+        let (input, wanted) = &offered;
+        let _ = self.sender.send(if *wanted {
+            input.clone()
+        } else {
+            question(input)
+        });
+        self.last = Some(offered);
+    }
+}
+
+/// Asks whether the core shows previews, with nothing in it that it would show.
+fn question(input: &LiveInput) -> LiveInput {
+    LiveInput {
+        minute_started_at_utc_ms: input.minute_started_at_utc_ms,
+        local_date: input.local_date.clone(),
+        probe: true,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_go_out_only_once_the_core_wants_them() {
+        let (sender, sent) = mpsc::channel();
+        let mut live = LivePreview {
+            sender,
+            wanted: Arc::default(),
+            keys: Arc::default(),
+            last: None,
+            asked: None,
+        };
+        let input = LiveInput {
+            minute_started_at_utc_ms: 60_000,
+            local_date: "2026-12-24".into(),
+            keyboard_count: 3,
+            left_click_count: 1,
+            ..Default::default()
+        };
+        live.offer(input.clone());
+        assert_eq!(sent.try_recv().unwrap(), question(&input));
+        assert_eq!(question(&input).keyboard_count, 0);
+        // Asked again no sooner than the interval, and never without new input.
+        live.offer(LiveInput {
+            keyboard_count: 4,
+            ..input.clone()
+        });
+        live.asked = None;
+        live.offer(input.clone());
+        assert!(sent.try_recv().is_err());
+        // The same input goes out in full as soon as it is wanted, and once.
+        live.wanted.store(true, Ordering::Relaxed);
+        live.offer(input.clone());
+        live.offer(input.clone());
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [input]);
     }
 }

@@ -83,7 +83,7 @@ pub(crate) fn spawn(
                 |input| {
                     live = true;
                     let wanted = live_input::wanted();
-                    if wanted {
+                    if wanted && !input.probe {
                         let input = input.clone();
                         let _ = window.upgrade_in_event_loop(move |window| {
                             live_input::receive(&window, input);

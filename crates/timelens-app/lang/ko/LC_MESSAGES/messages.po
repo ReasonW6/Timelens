@@ -1524,8 +1524,8 @@ msgid "载入更早的记录"
 msgstr "이전 기록 불러오기"
 
 #: labels.rs
-msgid "输入计数溢出"
-msgstr "입력 횟수 넘침"
+msgid "部分输入没有计入"
+msgstr "일부 입력이 집계되지 않음"
 
 #: pause.rs
 msgid "还剩 {} 分钟"

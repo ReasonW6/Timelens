@@ -3,7 +3,7 @@
 mod input;
 mod poll_interval;
 
-pub use input::{InputDrain, InputMonitor, InputSample, InputSampleKind, MouseButton};
+pub use input::{InputDrain, InputMonitor, InputSample, InputSampleKind, MissedInput, MouseButton};
 pub use poll_interval::PollInterval;
 
 use std::{
@@ -67,6 +67,7 @@ const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 static WINDOW_EVENTS: Mutex<WindowEvents> = Mutex::new(WindowEvents {
     events: Vec::new(),
     reconcile: false,
+    desktop_switched: false,
 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +87,8 @@ pub struct WindowEvent {
 pub struct WindowEvents {
     pub events: Vec<WindowEvent>,
     pub reconcile: bool,
+    /// Another desktop got the input, such as the secure desktop, or gave it back.
+    pub desktop_switched: bool,
 }
 
 impl WindowEvents {
@@ -329,8 +332,6 @@ impl WindowObserver {
 
     pub fn reconcile_transitions(&mut self) -> Result<ReconcileResult> {
         let windows = enumerate_windows()?;
-        // Periodic full reconciliation refreshes metadata as well as window facts.
-        self.process_cache.clear();
         self.observe_handles(windows, true, Vec::new())
     }
 
@@ -351,6 +352,15 @@ impl WindowObserver {
             if self.tracked.contains_key(&handle) || unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
                 handles.insert(handle);
             }
+        }
+        // Mostly child windows going away. Whatever they did to the focus comes as
+        // a foreground event of its own.
+        if handles.is_empty() && transitions.is_empty() {
+            return Ok(ReconcileResult {
+                current: Arc::clone(&self.current),
+                transitions,
+                tray_transitions: Vec::new(),
+            });
         }
         // A foreground event changes both ends of the focus transfer.
         handles.extend(self.tracked.iter().filter_map(|(handle, tracked)| {
@@ -401,9 +411,7 @@ impl WindowObserver {
             let handle = window_id(hwnd) as usize;
             // A window that leaves the taskbar, for example by hiding to the
             // notification area, is no longer an open window instance.
-            let Some(facts) = inspect_window(hwnd, focused, self.virtual_desktop.as_ref())
-                .filter(|facts| facts.on_taskbar)
-            else {
+            let Some(facts) = inspect_window(hwnd, focused, self.virtual_desktop.as_ref()) else {
                 close_tracked(
                     &mut self.tracked,
                     handle,
@@ -702,9 +710,20 @@ unsafe extern "system" fn win_event_callback(
     if object_event && (object_id != OBJID_WINDOW.0 || child_id != CHILDID_SELF as i32) {
         return;
     }
+    // Child windows are never tracked, and there are many of them. A window being
+    // destroyed no longer tells whether it was one.
+    if object_event
+        && event != EVENT_OBJECT_DESTROY
+        && !hwnd.is_invalid()
+        // SAFETY: Window handles are passed by value; a stale handle only makes the call return null.
+        && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+    {
+        return;
+    }
     let mut pending = WINDOW_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     if event == EVENT_SYSTEM_DESKTOPSWITCH || hwnd.is_invalid() {
         pending.reconcile = true;
+        pending.desktop_switched |= event == EVENT_SYSTEM_DESKTOPSWITCH;
     } else {
         pending.push(WindowEvent {
             window_id: window_id(hwnd),
@@ -830,7 +849,6 @@ fn close_tracked(
 
 struct WindowFacts {
     process_id: u32,
-    on_taskbar: bool,
     onboarding_candidate: bool,
     displayed: bool,
     focused: bool,
@@ -863,11 +881,17 @@ struct Classification {
     focused: bool,
 }
 
+impl ClassifierInput {
+    fn structural_candidate(&self) -> bool {
+        self.root_is_self
+            && (!self.has_owner || self.app_window)
+            && (!self.tool_window || self.app_window)
+            && (!self.no_activate || self.app_window)
+    }
+}
+
 fn classify(input: ClassifierInput) -> Classification {
-    let structural_candidate = input.root_is_self
-        && (!input.has_owner || input.app_window)
-        && (!input.tool_window || input.app_window)
-        && (!input.no_activate || input.app_window);
+    let structural_candidate = input.structural_candidate();
     let cloak_allows_onboarding = !input.cloaked.unwrap_or(false)
         || input.on_current_virtual_desktop == Some(false)
         || input.focused;
@@ -931,6 +955,8 @@ fn focus_chain(foreground: HWND) -> Vec<HWND> {
     chain
 }
 
+/// What a window with a taskbar button looks like now, or `None` for a window
+/// without one.
 fn inspect_window(
     hwnd: HWND,
     focused: Option<HWND>,
@@ -956,6 +982,21 @@ fn inspect_window(
     let extended_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     // SAFETY: Window handles are passed by value; a stale handle only makes the call return false.
     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let structure = ClassifierInput {
+        root_is_self: root == hwnd,
+        has_owner: owner.is_some(),
+        app_window: extended_style & WS_EX_APPWINDOW.0 != 0,
+        tool_window: extended_style & WS_EX_TOOLWINDOW.0 != 0,
+        no_activate: extended_style & WS_EX_NOACTIVATE.0 != 0,
+        visible,
+        ..Default::default()
+    };
+    // Most top-level windows are hidden or have no taskbar button by their nature.
+    // What follows asks the window manager and the shell about each window, so it
+    // is left to those it can change anything for.
+    if !visible || !structure.structural_candidate() {
+        return None;
+    }
     // SAFETY: Window handles are passed by value; a stale handle only makes the call return false.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
     let cloak = window_cloak(hwnd);
@@ -978,12 +1019,6 @@ fn inspect_window(
         })
         .unwrap_or((None, None));
     let classification = classify(ClassifierInput {
-        root_is_self: root == hwnd,
-        has_owner: owner.is_some(),
-        app_window: extended_style & WS_EX_APPWINDOW.0 != 0,
-        tool_window: extended_style & WS_EX_TOOLWINDOW.0 != 0,
-        no_activate: extended_style & WS_EX_NOACTIVATE.0 != 0,
-        visible,
         minimized,
         cloaked: cloak.map(|value| value != 0),
         app_cloaked: cloak == Some(DWM_CLOAKED_APP),
@@ -991,11 +1026,14 @@ fn inspect_window(
         has_area: rect.is_some_and(|value| value.right > value.left && value.bottom > value.top),
         on_current_virtual_desktop,
         focused: focused == Some(hwnd),
+        ..structure
     });
+    if !classification.on_taskbar {
+        return None;
+    }
 
     Some(WindowFacts {
         process_id,
-        on_taskbar: classification.on_taskbar,
         onboarding_candidate: classification.onboarding_candidate,
         displayed: classification.displayed,
         focused: classification.focused,
@@ -1028,26 +1066,33 @@ fn read_process_info(process_id: u32) -> Option<ProcessInfo> {
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
     let handle = ProcessHandle(handle);
     let started_at_100ns = process_start_time(handle.0)?;
-    let mut path_buffer = vec![0_u16; 32_768];
-    let mut path_length = path_buffer.len() as u32;
-    // SAFETY: `handle` is open, and `path_buffer` holds the `path_length` UTF-16 units the call may write.
-    let path = unsafe {
-        QueryFullProcessImageNameW(
-            handle.0,
-            Default::default(),
-            PWSTR(path_buffer.as_mut_ptr()),
-            &mut path_length,
-        )
-    }
-    .ok()
-    .map(|_| String::from_utf16_lossy(&path_buffer[..path_length as usize]));
-
     Some(ProcessInfo {
         started_at_100ns,
-        path,
+        path: process_path(handle.0),
         app_user_model_id: query_process_string(handle.0, GetApplicationUserModelId),
         package_identity: query_process_string(handle.0, GetPackageFullName),
     })
+}
+
+fn process_path(handle: HANDLE) -> Option<String> {
+    // Nearly every path fits the first buffer; none is longer than the second.
+    query_process_path(handle, &mut [0_u16; 512])
+        .or_else(|| query_process_path(handle, &mut vec![0_u16; 32_768]))
+}
+
+fn query_process_path(handle: HANDLE, buffer: &mut [u16]) -> Option<String> {
+    let mut length = buffer.len() as u32;
+    // SAFETY: The caller keeps `handle` open, and `buffer` holds the `length` UTF-16 units the call may write.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            Default::default(),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .ok()?;
+    Some(String::from_utf16_lossy(&buffer[..length as usize]))
 }
 
 /// Some programs draw their main window from a helper process, as Steam does with

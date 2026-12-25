@@ -4,7 +4,7 @@ use prost::{Enumeration, Message, Oneof};
 
 use crate::{
     COLLECTOR_RUN_ID_BYTES, IpcError, MAX_APP_USER_MODEL_ID_BYTES, MAX_BATCH_EVENTS,
-    MAX_EXECUTABLE_PATH_BYTES, MAX_FRAME_BYTES, MAX_IDENTITY_BYTES, MAX_INPUT_KEYS_PER_MINUTE,
+    MAX_EXECUTABLE_PATH_BYTES, MAX_FRAME_BYTES, MAX_IDENTITY_BYTES, MAX_KEY_COUNTS,
     MAX_PACKAGE_IDENTITY_BYTES, MAX_VIRTUAL_DESKTOP_ID_BYTES, NONCE_BYTES, PROTOCOL_VERSION,
     Result,
 };
@@ -91,7 +91,7 @@ pub struct CollectorEvent {
     pub observed_at_utc_ms: i64,
     #[prost(uint64, tag = "3")]
     pub monotonic_ms: u64,
-    #[prost(oneof = "collector_event::Body", tags = "4, 5, 6, 7, 8")]
+    #[prost(oneof = "collector_event::Body", tags = "4, 5, 6, 7, 8, 9")]
     pub body: Option<collector_event::Body>,
 }
 
@@ -110,6 +110,8 @@ pub mod collector_event {
         TrayTransition(TrayTransition),
         #[prost(message, tag = "8")]
         SystemInterval(SystemInterval),
+        #[prost(message, tag = "9")]
+        DailyKeyCounts(DailyKeyCounts),
     }
 }
 
@@ -133,7 +135,22 @@ pub struct InputMinute {
     pub middle_click_count: u32,
     #[prost(uint32, tag = "8")]
     pub right_click_count: u32,
+    /// Only collectors before protocol 7 said which keys a minute counted. What
+    /// they left in the spool is still accepted, so an update loses nothing; since
+    /// then keys arrive apart from the minute, as `DailyKeyCounts`.
     #[prost(message, repeated, tag = "9")]
+    pub key_counts: Vec<PhysicalKeyCount>,
+}
+
+/// Key presses to add to the daily key frequency of one local date: by physical
+/// key, without the minute or the application they were counted in.
+#[derive(Clone, PartialEq, Message)]
+pub struct DailyKeyCounts {
+    #[prost(string, tag = "1")]
+    pub local_date: String,
+    #[prost(sint32, tag = "2")]
+    pub timezone_offset_minutes: i32,
+    #[prost(message, repeated, tag = "3")]
     pub key_counts: Vec<PhysicalKeyCount>,
 }
 
@@ -159,6 +176,10 @@ pub struct LiveInput {
     pub right_click_count: u32,
     #[prost(message, repeated, tag = "7")]
     pub key_counts: Vec<PhysicalKeyCount>,
+    /// Only asks whether the core shows previews: it counts nothing, and is not
+    /// to be shown.
+    #[prost(bool, tag = "8")]
+    pub probe: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -209,6 +230,9 @@ pub struct MonitoringGap {
     pub started_at_utc_ms: i64,
     #[prost(enumeration = "MonitoringGapReason", tag = "2")]
     pub reason: i32,
+    /// When it ended, if that was before the event that reports it.
+    #[prost(int64, optional, tag = "3")]
+    pub ended_at_utc_ms: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -272,6 +296,10 @@ pub enum MonitoringGapReason {
     Unspecified = 0,
     BufferOverflow = 1,
     InputOverflow = 2,
+    /// Input reached Windows that the collector's hooks did not see.
+    InputInterrupted = 3,
+    /// Windows did not say whether the session was locked or connected.
+    SessionUnknown = 4,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -368,7 +396,7 @@ fn validate_event_batch(batch: &EventBatch) -> Result<()> {
                 if !crate::privacy::SYSTEM_KINDS.contains(&interval.kind.as_str())
                     || interval.started_utc_ms <= 0
                     || interval.started_utc_ms > event.observed_at_utc_ms
-                    || interval.duration_ms > 31 * 86400000
+                    || interval.duration_ms > crate::privacy::MAX_SYSTEM_INTERVAL_MS
                     || !(-1440..=1440).contains(&interval.timezone_offset_minutes)
                 {
                     return Err(IpcError::InvalidMessage("invalid system interval".into()));
@@ -385,6 +413,9 @@ fn validate_event_batch(batch: &EventBatch) -> Result<()> {
             }
             Some(collector_event::Body::TrayTransition(transition)) => {
                 validate_tray_transition(transition)?;
+            }
+            Some(collector_event::Body::DailyKeyCounts(keys)) => {
+                validate_daily_key_counts(keys)?;
             }
             None => {
                 return Err(IpcError::InvalidMessage(
@@ -441,27 +472,8 @@ fn validate_input_minute(minute: &InputMinute, observed_at_utc_ms: i64) -> Resul
     if let Some(identity) = &minute.focused_application_identity {
         validate_required_string(identity, MAX_IDENTITY_BYTES, "focused application identity")?;
     }
-    if minute.key_counts.len() > MAX_INPUT_KEYS_PER_MINUTE {
-        return Err(IpcError::InvalidMessage(
-            "input minute contains too many physical key counts".to_owned(),
-        ));
-    }
-    let mut seen = std::collections::HashSet::with_capacity(minute.key_counts.len());
-    let mut keyboard_total = 0_u64;
-    for key in &minute.key_counts {
-        if key.scan_code > 0x1ff
-            || key.count == 0
-            || !seen.insert((key.scan_code, key.keyboard_layout))
-        {
-            return Err(IpcError::InvalidMessage(
-                "input minute physical key counts are invalid".to_owned(),
-            ));
-        }
-        keyboard_total = keyboard_total
-            .checked_add(u64::from(key.count))
-            .ok_or_else(|| IpcError::InvalidMessage("input count overflow".to_owned()))?;
-    }
-    if (!minute.anonymous_only && keyboard_total != u64::from(minute.keyboard_count))
+    let keyboard_total = validate_key_counts(&minute.key_counts)?;
+    if (!minute.key_counts.is_empty() && keyboard_total != u64::from(minute.keyboard_count))
         || minute
             .keyboard_count
             .saturating_add(minute.left_click_count)
@@ -476,11 +488,53 @@ fn validate_input_minute(minute: &InputMinute, observed_at_utc_ms: i64) -> Resul
     Ok(())
 }
 
+fn validate_daily_key_counts(keys: &DailyKeyCounts) -> Result<()> {
+    if keys.key_counts.is_empty()
+        || !(-1_440..=1_440).contains(&keys.timezone_offset_minutes)
+        || !valid_local_date(&keys.local_date)
+    {
+        return Err(IpcError::InvalidMessage(
+            "daily key counts are incomplete".to_owned(),
+        ));
+    }
+    validate_key_counts(&keys.key_counts).map(|_| ())
+}
+
+/// Checks that every key is counted once, and returns the key presses in all.
+fn validate_key_counts(keys: &[PhysicalKeyCount]) -> Result<u64> {
+    if keys.len() > MAX_KEY_COUNTS {
+        return Err(IpcError::InvalidMessage(
+            "input contains too many physical key counts".to_owned(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    let mut total = 0_u64;
+    for key in keys {
+        if key.scan_code > 0x1ff
+            || key.count == 0
+            || !seen.insert((key.scan_code, key.keyboard_layout))
+        {
+            return Err(IpcError::InvalidMessage(
+                "input physical key counts are invalid".to_owned(),
+            ));
+        }
+        // At most MAX_KEY_COUNTS u32 values, which cannot overflow a u64.
+        total += u64::from(key.count);
+    }
+    Ok(total)
+}
+
 fn validate_live_input(input: &LiveInput) -> Result<()> {
     if input.minute_started_at_utc_ms <= 0
         || input.minute_started_at_utc_ms % 60_000 != 0
         || !valid_local_date(&input.local_date)
-        || input.key_counts.len() > MAX_INPUT_KEYS_PER_MINUTE
+        || input.key_counts.len() > MAX_KEY_COUNTS
+        || (input.probe
+            && (!input.key_counts.is_empty()
+                || input.keyboard_count > 0
+                || input.left_click_count > 0
+                || input.middle_click_count > 0
+                || input.right_click_count > 0))
     {
         return Err(IpcError::InvalidMessage("live input is invalid".to_owned()));
     }
@@ -535,8 +589,12 @@ fn validate_window_transition(transition: &WindowTransition) -> Result<()> {
     validate_window(window)
 }
 
-fn validate_monitoring_gap(gap: &MonitoringGap, ended_at_utc_ms: i64) -> Result<()> {
-    if gap.started_at_utc_ms <= 0 || gap.started_at_utc_ms > ended_at_utc_ms {
+fn validate_monitoring_gap(gap: &MonitoringGap, observed_at_utc_ms: i64) -> Result<()> {
+    let ended_at_utc_ms = gap.ended_at_utc_ms.unwrap_or(observed_at_utc_ms);
+    if gap.started_at_utc_ms <= 0
+        || gap.started_at_utc_ms > ended_at_utc_ms
+        || ended_at_utc_ms > observed_at_utc_ms
+    {
         return Err(IpcError::InvalidMessage(
             "monitoring gap range is invalid".to_owned(),
         ));
@@ -756,6 +814,28 @@ mod tests {
             })),
         )
         .unwrap();
+        // A question whether the core shows previews counts nothing.
+        for (probe, valid) in [
+            (
+                LiveInput {
+                    minute_started_at_utc_ms: input.minute_started_at_utc_ms,
+                    local_date: input.local_date.clone(),
+                    probe: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                LiveInput {
+                    probe: true,
+                    ..input.clone()
+                },
+                false,
+            ),
+        ] {
+            let probe = Envelope::new(envelope::Body::LiveInput(probe));
+            assert_eq!(write_frame(&mut Vec::new(), &probe).is_ok(), valid);
+        }
         // An empty minute says the previous one was sealed.
         let empty = LiveInput {
             keyboard_count: 0,
@@ -861,6 +941,7 @@ mod tests {
         batch.events[0].body = Some(collector_event::Body::MonitoringGap(MonitoringGap {
             started_at_utc_ms: 1_699_999_999_000,
             reason: MonitoringGapReason::BufferOverflow as i32,
+            ended_at_utc_ms: None,
         }));
         let message = Envelope::new(envelope::Body::EventBatch(batch.clone()));
         let mut bytes = Vec::new();
@@ -870,13 +951,23 @@ mod tests {
         let Some(collector_event::Body::MonitoringGap(gap)) = batch.events[0].body.as_mut() else {
             unreachable!()
         };
-        gap.started_at_utc_ms = 1_800_000_000_000;
-        let error = write_frame(
-            &mut Vec::new(),
-            &Envelope::new(envelope::Body::EventBatch(batch)),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("gap range"));
+        let (started, observed) = (gap.started_at_utc_ms, 1_700_000_000_000);
+        for (started, ended, valid) in [
+            (observed + 1, None, false),
+            (started, Some(started), true),
+            (started, Some(observed), true),
+            (started, Some(observed + 1), false),
+            (started, Some(started - 1), false),
+        ] {
+            let mut gap = gap.clone();
+            gap.started_at_utc_ms = started;
+            gap.ended_at_utc_ms = ended;
+            assert_eq!(
+                validate_monitoring_gap(&gap, observed).is_ok(),
+                valid,
+                "{started} {ended:?}"
+            );
+        }
     }
 
     #[test]
@@ -914,6 +1005,56 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("totals"));
+    }
+
+    #[test]
+    fn keys_travel_by_date_apart_from_the_minute_that_counted_them() {
+        let mut batch = valid_batch();
+        batch.events[0].observed_at_utc_ms = 1_700_000_040_000;
+        let minute = InputMinute {
+            minute_started_at_utc_ms: 1_699_999_980_000,
+            timezone_offset_minutes: 480,
+            local_date: "2023-11-15".to_owned(),
+            keyboard_count: 2,
+            ..Default::default()
+        };
+        let keys = DailyKeyCounts {
+            local_date: "2023-11-15".to_owned(),
+            timezone_offset_minutes: 480,
+            key_counts: vec![PhysicalKeyCount {
+                scan_code: 0x1e,
+                keyboard_layout: 0x0804_0804,
+                count: 2,
+            }],
+        };
+        batch.events[0].body = Some(collector_event::Body::DailyKeyCounts(keys.clone()));
+        batch.events.push(CollectorEvent {
+            body: Some(collector_event::Body::InputMinute(minute)),
+            ..batch.events[0].clone()
+        });
+        let message = Envelope::new(envelope::Body::EventBatch(batch.clone()));
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &message).unwrap();
+        assert_eq!(read_frame(&mut bytes.as_slice()).unwrap(), message);
+
+        for broken in [
+            DailyKeyCounts {
+                key_counts: Vec::new(),
+                ..keys.clone()
+            },
+            DailyKeyCounts {
+                local_date: "2023-1-15".to_owned(),
+                ..keys.clone()
+            },
+            DailyKeyCounts {
+                key_counts: vec![keys.key_counts[0].clone(); 2],
+                ..keys.clone()
+            },
+        ] {
+            batch.events[0].body = Some(collector_event::Body::DailyKeyCounts(broken));
+            let message = Envelope::new(envelope::Body::EventBatch(batch.clone()));
+            assert!(write_frame(&mut Vec::new(), &message).is_err());
+        }
     }
 
     #[test]

@@ -7,15 +7,20 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     ptr::null_mut,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use prost::Message;
 use timelens_ipc::{
     COLLECTOR_QUARANTINE_SUFFIX, COLLECTOR_SPOOL_FILE, COLLECTOR_SPOOL_KEY_FILE,
-    COLLECTOR_TRAY_STATE_FILE, EventBatch, TrayTransition, dpapi,
+    COLLECTOR_TRAY_STATE_FILE, CollectorEvent, EventBatch, MonitoringGap, MonitoringGapReason,
+    TrayTransition, collector_event, dpapi, new_collector_run_id,
+    plain_file::{create_anew, is_plain_file},
 };
 use windows_sys::Win32::{
+    Foundation::{ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, NTE_BAD_DATA},
     Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
     Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
@@ -40,6 +45,24 @@ const KEY_MAGIC: &[u8; 8] = b"TLSPKEY1";
 const KEY_BYTES: usize = 32;
 const DPAPI_LABEL: &[u8] = b"Timelens collector spool v1";
 const TRAY_STATE_MAGIC: &[u8; 8] = b"TLTRAY1\0";
+/// How many failed decryptions in a row may still be Windows' momentary trouble
+/// rather than the data's.
+pub const UNREADABLE_AFTER: u32 = 5;
+const OPEN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// A run that cannot be delivered goes on as a new one once it takes up this share
+/// of the spool. A full spool drops its oldest run, so this is how much is lost at
+/// a time.
+const RUN_SHARE: u64 = 8;
+
+/// Whether a run should end and go on as a new one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunLength {
+    Short,
+    /// It should, at the next good moment.
+    Long,
+    /// It should at once.
+    Overlong,
+}
 
 pub struct PendingSpool {
     file: File,
@@ -49,6 +72,27 @@ pub struct PendingSpool {
     data_capacity: u64,
     key_path: PathBuf,
     tray_state_path: PathBuf,
+    /// Changes whenever another batch becomes the front.
+    front_id: u64,
+    /// The run pushed last, and how much of it was pushed since the spool was
+    /// last empty.
+    newest_run: Vec<u8>,
+    newest_run_bytes: u64,
+    #[cfg(test)]
+    stop_before_the_gap_counts: bool,
+    /// How many reads of the front fail from here on.
+    #[cfg(test)]
+    pub failing_reads: u32,
+    /// How many commits are not known to have reached the disk from here on.
+    #[cfg(test)]
+    pub failing_commits: u32,
+}
+
+/// Which batch was at the front, to remove that one and no other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrontId {
+    id: u64,
+    total: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -73,10 +117,27 @@ impl PendingSpool {
     /// are returned unchanged because they may be transient (for example a sharing
     /// violation); only content that can never be decoded is set aside. The core
     /// records the undelivered span as a collector-restart gap.
+    ///
+    /// Windows failing to decrypt may be momentary as well, right after logon for
+    /// example. It counts against the content once it has failed repeatedly while
+    /// decrypting anything else works.
     pub fn open_or_quarantine(data_directory: &Path) -> Result<Self> {
-        let error = match Self::open(data_directory) {
-            Err(error) if !is_io_error(&error) => error,
-            opened => return opened,
+        let mut failures = 0;
+        let error = loop {
+            match Self::open(data_directory) {
+                Err(error) if is_decryption_failure(&error) => {
+                    failures += 1;
+                    if is_unreadable(failures) {
+                        break error;
+                    }
+                    if failures > UNREADABLE_AFTER {
+                        return Err(error);
+                    }
+                    thread::sleep(OPEN_RETRY_INTERVAL);
+                }
+                Err(error) if !is_io_error(&error) => break error,
+                opened => return opened,
+            }
         };
         eprintln!(
             "collector spool is unreadable and was moved aside; starting an empty spool: {error:#}"
@@ -84,7 +145,7 @@ impl PendingSpool {
         // Keep the key and the tray seed when only the spool itself is damaged.
         quarantine_file(&data_directory.join(SPOOL_FILE_NAME))?;
         match Self::open(data_directory) {
-            Err(error) if !is_io_error(&error) => {
+            Err(error) if !is_io_error(&error) || is_decryption_failure(&error) => {
                 for name in [SPOOL_KEY_FILE_NAME, TRAY_STATE_FILE_NAME] {
                     quarantine_file(&data_directory.join(name))?;
                 }
@@ -105,6 +166,15 @@ impl PendingSpool {
             &data_directory.join(SPOOL_FILE_NAME),
             &data_directory.join(SPOOL_KEY_FILE_NAME),
             SPOOL_FILE_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn open_sized(data_directory: &Path, file_bytes: u64) -> Result<Self> {
+        Self::open_paths(
+            &data_directory.join(SPOOL_FILE_NAME),
+            &data_directory.join(SPOOL_KEY_FILE_NAME),
+            file_bytes,
         )
     }
 
@@ -132,6 +202,12 @@ impl PendingSpool {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(spool_path)
             .with_context(|| format!("failed to open collector spool {}", spool_path.display()))?;
+        if !is_plain_file(&file)? {
+            bail!(
+                "collector spool is a link to another file: {}",
+                spool_path.display()
+            );
+        }
         let existing_length = file.metadata()?.len();
         let data_capacity = file_bytes - DATA_OFFSET;
 
@@ -154,6 +230,15 @@ impl PendingSpool {
                 data_capacity,
                 key_path: key_path.to_owned(),
                 tray_state_path,
+                front_id: 0,
+                newest_run: Vec::new(),
+                newest_run_bytes: 0,
+                #[cfg(test)]
+                stop_before_the_gap_counts: false,
+                #[cfg(test)]
+                failing_reads: 0,
+                #[cfg(test)]
+                failing_commits: 0,
             });
         }
         if existing_length != file_bytes {
@@ -182,6 +267,15 @@ impl PendingSpool {
             data_capacity,
             key_path: key_path.to_owned(),
             tray_state_path,
+            front_id: 0,
+            newest_run: Vec::new(),
+            newest_run_bytes: 0,
+            #[cfg(test)]
+            stop_before_the_gap_counts: false,
+            #[cfg(test)]
+            failing_reads: 0,
+            #[cfg(test)]
+            failing_commits: 0,
         };
         spool.validate_records()?;
         Ok(spool)
@@ -200,50 +294,162 @@ impl PendingSpool {
         batch
             .last_sequence()
             .context("collector spool rejected an empty or overflowing batch")?;
-        let plain = Zeroizing::new(batch.encode_to_vec());
-        let protected = protect_data(&plain, &self.key)?;
-        let total = RECORD_HEADER_BYTES
-            .checked_add(protected.len())
-            .context("collector spool record length overflow")? as u64;
+        let record = self.encode_record(batch)?;
+        let total = record.len() as u64;
         if total > self.data_capacity {
             bail!("collector event batch is larger than the entire spool");
         }
         if self.data_capacity - self.header.used < total {
             return Ok(false);
         }
-
-        let mut record = Vec::with_capacity(total as usize);
-        record.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-        record.extend_from_slice(&(protected.len() as u32).to_le_bytes());
-        record.extend_from_slice(&crc32fast::hash(&protected).to_le_bytes());
-        record.extend_from_slice(&protected);
         self.write_circular(self.header.tail, &record)?;
         self.file.sync_data()?;
 
+        let before = self.header;
         self.header.tail = (self.header.tail + total) % self.data_capacity;
         self.header.used += total;
         self.header.count += 1;
-        self.commit_header()?;
+        if let Err(error) = self.commit_header() {
+            // Pushed again, the batch goes where it was.
+            self.header = before;
+            return Err(error);
+        }
+        if self.newest_run != batch.collector_run_id {
+            self.newest_run.clone_from(&batch.collector_run_id);
+            self.newest_run_bytes = 0;
+        }
+        self.newest_run_bytes += total;
         Ok(true)
     }
 
-    pub fn front(&mut self) -> Result<Option<EventBatch>> {
-        self.read_front().map(|front| front.map(|(batch, _)| batch))
+    fn encode_record(&self, batch: &EventBatch) -> Result<Vec<u8>> {
+        let plain = Zeroizing::new(batch.encode_to_vec());
+        let protected = protect_data(&plain, &self.key)?;
+        let length = u32::try_from(protected.len())
+            .context("collector spool record length overflow")?
+            .to_le_bytes();
+        let mut record = Vec::with_capacity(RECORD_HEADER_BYTES + protected.len());
+        record.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        record.extend_from_slice(&length);
+        record.extend_from_slice(&crc32fast::hash(&protected).to_le_bytes());
+        record.extend_from_slice(&protected);
+        Ok(record)
     }
 
-    pub fn oldest_observed_at_utc_ms(&mut self) -> Result<Option<i64>> {
+    /// The oldest batch, and which one that is for [`Self::pop`].
+    pub fn front(&mut self) -> Result<Option<(EventBatch, FrontId)>> {
+        let id = self.front_id;
         Ok(self
-            .front()?
-            .and_then(|batch| batch.events.first().map(|event| event.observed_at_utc_ms)))
+            .read_front()?
+            .map(|(batch, total)| (batch, FrontId { id, total })))
     }
 
-    pub fn pop_if_matches(&mut self, expected: &EventBatch) -> Result<bool> {
-        let Some((front, total)) = self.read_front()? else {
-            return Ok(false);
-        };
-        if &front != expected {
-            return Ok(false);
+    /// How much of `run_id` has piled up undelivered.
+    pub fn run_length(&self, run_id: &[u8]) -> RunLength {
+        let waiting = self.newest_run_bytes.min(self.header.used);
+        let share = self.data_capacity / RUN_SHARE;
+        if self.newest_run != run_id || waiting < share {
+            RunLength::Short
+        } else if waiting < 2 * share {
+            RunLength::Long
+        } else {
+            RunLength::Overlong
         }
+    }
+
+    /// Makes room by dropping the oldest run, whose batches are of no use without
+    /// each other, and leaves a gap over its time in its place. `now` ends the gap
+    /// when nothing newer is waiting. Returns whether there was a run to drop
+    /// besides `current_run`.
+    pub fn evict_oldest_run(&mut self, current_run: &[u8], now: i64) -> Result<bool> {
+        let before = self.header;
+        let evicted = self.skip_oldest_run(current_run);
+        let Ok(Some(mut started_at_utc_ms)) = evicted else {
+            self.header = before;
+            return evicted.map(|_| false);
+        };
+        let resumed_at_utc_ms = match self.read_front() {
+            Ok(front) => front
+                .and_then(|(batch, _)| batch.events.first().map(|event| event.observed_at_utc_ms))
+                .unwrap_or(now),
+            Err(error) => {
+                self.header = before;
+                return Err(error);
+            }
+        };
+        started_at_utc_ms = started_at_utc_ms.min(resumed_at_utc_ms);
+        // The gap is written over what was dropped, so that must be gone for good
+        // first. Should the gap not get there, the core still sees one run end and
+        // the next begin, and records the time between as a collector restart.
+        self.front_moved();
+        if let Err(error) = self.commit_header() {
+            self.header = before;
+            return Err(error);
+        }
+        self.push_front(&EventBatch {
+            collector_run_id: new_collector_run_id()?,
+            first_sequence: 1,
+            events: vec![CollectorEvent {
+                observed_at_utc_ms: resumed_at_utc_ms,
+                monotonic_ms: 0,
+                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                    started_at_utc_ms,
+                    reason: MonitoringGapReason::BufferOverflow as i32,
+                    ended_at_utc_ms: None,
+                })),
+            }],
+        })?;
+        Ok(true)
+    }
+
+    /// Moves the head past the oldest run, without committing it, and returns when
+    /// that run's first waiting event was. A gap left by an earlier eviction goes
+    /// with the run behind it, or stays when there is none to drop.
+    fn skip_oldest_run(&mut self, current_run: &[u8]) -> Result<Option<i64>> {
+        let mut dropping = None::<Vec<u8>>;
+        let mut started_at_utc_ms = None;
+        let mut has_run = false;
+        while let Some((batch, total)) = self.read_front()? {
+            if dropping.as_ref() != Some(&batch.collector_run_id) {
+                if has_run || batch.collector_run_id == current_run {
+                    break;
+                }
+                dropping = Some(batch.collector_run_id.clone());
+            }
+            let first = &batch.events[0];
+            let gap = match &first.body {
+                Some(collector_event::Body::MonitoringGap(gap)) => Some(gap.started_at_utc_ms),
+                _ => None,
+            };
+            started_at_utc_ms.get_or_insert(gap.unwrap_or(first.observed_at_utc_ms));
+            has_run |= gap.is_none() || batch.events.len() > 1;
+            self.skip(total);
+        }
+        Ok(started_at_utc_ms.filter(|_| has_run))
+    }
+
+    /// Puts a batch before the front, in the space of batches already dropped.
+    fn push_front(&mut self, batch: &EventBatch) -> Result<()> {
+        let record = self.encode_record(batch)?;
+        let total = record.len() as u64;
+        if self.data_capacity - self.header.used < total {
+            bail!("collector spool has no room before its front");
+        }
+        let head = (self.header.head + self.data_capacity - total) % self.data_capacity;
+        self.write_circular(head, &record)?;
+        self.file.sync_data()?;
+        #[cfg(test)]
+        if self.stop_before_the_gap_counts {
+            bail!("stopped before the gap counts");
+        }
+        self.header.head = head;
+        self.header.used += total;
+        self.header.count += 1;
+        self.front_moved();
+        self.commit_header()
+    }
+
+    fn skip(&mut self, total: u64) {
         self.header.head = (self.header.head + total) % self.data_capacity;
         self.header.used -= total;
         self.header.count -= 1;
@@ -251,6 +457,29 @@ impl PendingSpool {
             self.header.head = self.header.tail;
             self.header.used = 0;
         }
+    }
+
+    fn front_moved(&mut self) {
+        self.front_id += 1;
+        if self.header.count == 0 {
+            self.newest_run_bytes = 0;
+        }
+    }
+
+    pub fn oldest_observed_at_utc_ms(&mut self) -> Result<Option<i64>> {
+        Ok(self
+            .front()?
+            .and_then(|(batch, _)| batch.events.first().map(|event| event.observed_at_utc_ms)))
+    }
+
+    /// Removes the batch that [`Self::front`] returned with `front`, unless it is
+    /// no longer the front.
+    pub fn pop(&mut self, front: FrontId) -> Result<bool> {
+        if self.header.count == 0 || front.id != self.front_id {
+            return Ok(false);
+        }
+        self.skip(front.total);
+        self.front_moved();
         self.commit_header()?;
         Ok(true)
     }
@@ -263,16 +492,11 @@ impl PendingSpool {
             if front.collector_run_id != run_id {
                 break;
             }
-            self.header.head = (self.header.head + total) % self.data_capacity;
-            self.header.used -= total;
-            self.header.count -= 1;
+            self.skip(total);
             discarded += 1;
         }
         if discarded > 0 {
-            if self.header.count == 0 {
-                self.header.head = self.header.tail;
-                self.header.used = 0;
-            }
+            self.front_moved();
             self.commit_header()?;
         }
         Ok(discarded)
@@ -284,6 +508,7 @@ impl PendingSpool {
         self.header.head = self.header.tail;
         self.header.used = 0;
         self.header.count = 0;
+        self.front_moved();
         self.commit_header()
     }
 
@@ -319,44 +544,22 @@ impl PendingSpool {
             .encode_to_vec(),
         );
         let protected = protect_data(&plain, &self.key)?;
-        let temporary = self
-            .tray_state_path
-            .with_extension(format!("dpapi.new.{}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&temporary)?;
-        file.write_all(TRAY_STATE_MAGIC)?;
-        file.write_all(&(protected.len() as u32).to_le_bytes())?;
-        file.write_all(&crc32fast::hash(&protected).to_le_bytes())?;
-        file.write_all(&protected)?;
-        file.sync_all()?;
-        drop(file);
-
-        let source = wide(&temporary);
-        let destination = wide(&self.tray_state_path);
-        // SAFETY: Both paths are NUL-terminated wide strings that live until the call returns.
-        if unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            let _ = fs::remove_file(&temporary);
-            bail!("collector tray state replacement failed: {error}");
-        }
-        Ok(())
+        replace_file(
+            &self.tray_state_path,
+            &[
+                TRAY_STATE_MAGIC,
+                &(protected.len() as u32).to_le_bytes(),
+                &crc32fast::hash(&protected).to_le_bytes(),
+                &protected,
+            ],
+        )
+        .context("collector tray state replacement failed")
     }
 
     pub fn rotate_key(&mut self) -> Result<()> {
         self.reset()?;
         let new_key = random_key()?;
-        replace_key_file(&self.key_path, &new_key)?;
+        write_key_file(&self.key_path, &new_key)?;
         self.key = new_key;
         self.save_tray_state(&[])
     }
@@ -364,6 +567,11 @@ impl PendingSpool {
     fn read_front(&mut self) -> Result<Option<(EventBatch, u64)>> {
         if self.header.count == 0 {
             return Ok(None);
+        }
+        #[cfg(test)]
+        if self.failing_reads > 0 {
+            self.failing_reads -= 1;
+            return Err(DecryptionFailure(io::Error::other("injected")).into());
         }
         let (protected, total) = self.read_record(self.header.head, self.header.used)?;
         let plain = unprotect_data(&protected, &self.key)?;
@@ -443,6 +651,11 @@ impl PendingSpool {
             .context("collector spool header generation overflow")?;
         let next_slot = 1 - self.active_header_slot;
         write_header_slot(&mut self.file, next_slot, &self.header)?;
+        #[cfg(test)]
+        if self.failing_commits > 0 {
+            self.failing_commits -= 1;
+            return Err(io::Error::other("injected").into());
+        }
         self.file.sync_data()?;
         self.active_header_slot = next_slot;
         Ok(())
@@ -456,6 +669,52 @@ pub fn is_io_error(error: &anyhow::Error) -> bool {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() != std::io::ErrorKind::UnexpectedEof)
+    })
+}
+
+/// Windows refused to decrypt for a reason that does not blame the data, so the
+/// same bytes may well be read later.
+#[derive(Debug)]
+struct DecryptionFailure(io::Error);
+
+impl std::fmt::Display for DecryptionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("collector spool decryption failed")
+    }
+}
+
+impl std::error::Error for DecryptionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub fn is_decryption_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<DecryptionFailure>().is_some())
+}
+
+/// Whether data that failed to decrypt `failures` times in a row, for reasons
+/// that do not blame it, is beyond reading after all: Windows still decrypts
+/// what it encrypts now.
+pub fn is_unreadable(failures: u32) -> bool {
+    failures >= UNREADABLE_AFTER
+        && dpapi::protect(KEY_MAGIC, None, DPAPI_LABEL)
+            .and_then(|protected| dpapi::unprotect(&protected, DPAPI_LABEL))
+            .is_ok()
+}
+
+/// What CryptUnprotectData reports for bytes that it did not make, or that
+/// changed since.
+fn blames_the_data(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [
+            ERROR_INVALID_DATA as i32,
+            ERROR_INVALID_PARAMETER as i32,
+            NTE_BAD_DATA,
+        ]
+        .contains(&code)
     })
 }
 
@@ -538,37 +797,30 @@ fn load_or_create_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         return load_key(path);
     }
     let key = random_key()?;
-    let protected = protect_data(&key, DPAPI_LABEL)?;
-    let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&temporary)?;
-    file.write_all(KEY_MAGIC)?;
-    file.write_all(&(protected.len() as u32).to_le_bytes())?;
-    file.write_all(&protected)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
-    }
+    write_key_file(path, &key)?;
     Ok(key)
 }
 
-fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
+fn write_key_file(path: &Path, key: &[u8]) -> Result<()> {
     let protected = protect_data(key, DPAPI_LABEL)?;
+    replace_file(
+        path,
+        &[
+            KEY_MAGIC,
+            &(protected.len() as u32).to_le_bytes(),
+            &protected,
+        ],
+    )
+    .context("collector spool key replacement failed")
+}
+
+/// Writes `parts` beside `path` and then puts that file in its place.
+fn replace_file(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let temporary = path.with_extension(format!("dpapi.new.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&temporary)?;
-    file.write_all(KEY_MAGIC)?;
-    file.write_all(&(protected.len() as u32).to_le_bytes())?;
-    file.write_all(&protected)?;
+    let mut file = create_anew(&temporary)?;
+    for part in parts {
+        file.write_all(part)?;
+    }
     file.sync_all()?;
     drop(file);
     let source = wide(&temporary);
@@ -584,7 +836,7 @@ fn replace_key_file(path: &Path, key: &[u8]) -> Result<()> {
     {
         let error = io::Error::last_os_error();
         let _ = fs::remove_file(&temporary);
-        bail!("collector spool key replacement failed: {error}");
+        return Err(error);
     }
     Ok(())
 }
@@ -643,7 +895,10 @@ fn unprotect_data(protected: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u8>>
             bail!("collector spool data-protection output is empty")
         }
         Ok(plain) => Ok(plain),
-        Err(error) => bail!("collector spool decryption failed: {error}"),
+        Err(error) if blames_the_data(&error) => {
+            bail!("collector spool decryption failed: {error}")
+        }
+        Err(error) => Err(DecryptionFailure(error).into()),
     }
 }
 
@@ -687,6 +942,15 @@ mod tests {
         }
     }
 
+    fn front(spool: &mut PendingSpool) -> Option<EventBatch> {
+        spool.front().unwrap().map(|(batch, _)| batch)
+    }
+
+    fn pop(spool: &mut PendingSpool) {
+        let (_, id) = spool.front().unwrap().unwrap();
+        assert!(spool.pop(id).unwrap());
+    }
+
     #[test]
     fn survives_reopen_and_never_writes_plain_facts() {
         let directory = tempfile::tempdir().unwrap();
@@ -703,10 +967,10 @@ mod tests {
         let bytes = fs::read(&spool_path).unwrap();
         assert!(!contains_bytes(&bytes, b"private-spool-marker"));
         let mut reopened = PendingSpool::open_paths(&spool_path, &key_path, 64 * 1024).unwrap();
-        assert_eq!(reopened.front().unwrap(), Some(first.clone()));
-        assert!(reopened.pop_if_matches(&first).unwrap());
-        assert_eq!(reopened.front().unwrap(), Some(second.clone()));
-        assert!(reopened.pop_if_matches(&second).unwrap());
+        assert_eq!(front(&mut reopened), Some(first.clone()));
+        pop(&mut reopened);
+        assert_eq!(front(&mut reopened), Some(second.clone()));
+        pop(&mut reopened);
         assert!(reopened.is_empty());
     }
 
@@ -722,7 +986,7 @@ mod tests {
         assert!(spool.push(&first).unwrap());
         assert!(!spool.push(&second).unwrap());
         assert_eq!(spool.len(), 1);
-        assert_eq!(spool.front().unwrap(), Some(first));
+        assert_eq!(front(&mut spool), Some(first));
     }
 
     #[test]
@@ -790,11 +1054,11 @@ mod tests {
 
         assert_eq!(spool.discard_run(&[7; 16]).unwrap(), 2);
         assert_eq!(spool.discard_run(&[7; 16]).unwrap(), 0);
-        assert_eq!(spool.front().unwrap(), Some(next_run.clone()));
+        assert_eq!(front(&mut spool), Some(next_run.clone()));
         drop(spool);
         let mut reopened = PendingSpool::open_paths(&spool_path, &key_path, 64 * 1024).unwrap();
         assert_eq!(reopened.len(), 1);
-        assert_eq!(reopened.front().unwrap(), Some(next_run));
+        assert_eq!(front(&mut reopened), Some(next_run));
     }
 
     #[test]
@@ -876,7 +1140,213 @@ mod tests {
         assert!(spool.push(&next).unwrap());
         drop(spool);
         let mut reopened = PendingSpool::open(directory.path()).unwrap();
-        assert_eq!(reopened.front().unwrap(), Some(next));
+        assert_eq!(front(&mut reopened), Some(next));
+    }
+
+    fn small_spool(directory: &Path) -> PendingSpool {
+        PendingSpool::open_sized(directory, DATA_OFFSET + 16 * 1024).unwrap()
+    }
+
+    fn run_batch(run: u8, sequence: u64, at: i64) -> EventBatch {
+        let mut batch = batch(sequence, &"x".repeat(300));
+        batch.collector_run_id = vec![run; 16];
+        batch.events[0].observed_at_utc_ms = at;
+        batch
+    }
+
+    fn gap(batch: &EventBatch) -> Option<(i64, i64)> {
+        match &batch.events[..] {
+            [
+                CollectorEvent {
+                    observed_at_utc_ms,
+                    body: Some(collector_event::Body::MonitoringGap(gap)),
+                    ..
+                },
+            ] => Some((gap.started_at_utc_ms, *observed_at_utc_ms)),
+            _ => None,
+        }
+    }
+
+    /// Fills the spool with runs of three batches, `run` minutes into the hour.
+    fn fill_with_runs(spool: &mut PendingSpool) -> u8 {
+        for run in 1.. {
+            for sequence in 1..=3 {
+                let at = i64::from(run) * 60_000 + sequence as i64;
+                if !spool.push(&run_batch(run, sequence, at)).unwrap() {
+                    return run;
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_full_spool_drops_its_oldest_run_and_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        let current = fill_with_runs(&mut spool);
+        assert!(current > 4, "{current}");
+        let waiting = spool.len();
+
+        assert!(spool.evict_oldest_run(&[current; 16], 0).unwrap());
+        // Three batches went, one gap came: from the first of them to run 2.
+        assert_eq!(spool.len(), waiting - 2);
+        assert_eq!(gap(&front(&mut spool).unwrap()), Some((60_001, 120_001)));
+
+        // The next one swallows that gap, so there is still one gap over both.
+        assert!(spool.evict_oldest_run(&[current; 16], 0).unwrap());
+        assert_eq!(spool.len(), waiting - 5);
+        assert_eq!(gap(&front(&mut spool).unwrap()), Some((60_001, 180_001)));
+
+        // All of it is there after a restart, newest runs complete and in order.
+        drop(spool);
+        let mut spool = small_spool(directory.path());
+        assert_eq!(spool.len(), waiting - 5);
+        pop(&mut spool);
+        assert_eq!(front(&mut spool), Some(run_batch(3, 1, 180_001)));
+    }
+
+    #[test]
+    fn an_eviction_cut_short_loses_only_the_run_it_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        let current = fill_with_runs(&mut spool);
+        let waiting = spool.len();
+        spool.stop_before_the_gap_counts = true;
+        assert!(spool.evict_oldest_run(&[current; 16], 0).is_err());
+        drop(spool);
+
+        let mut spool = small_spool(directory.path());
+        assert_eq!(spool.len(), waiting - 3);
+        assert_eq!(front(&mut spool), Some(run_batch(2, 1, 120_001)));
+    }
+
+    #[test]
+    fn an_eviction_that_cannot_be_committed_drops_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        let current = fill_with_runs(&mut spool);
+        let waiting = spool.len();
+        spool.failing_commits = 1;
+        assert!(spool.evict_oldest_run(&[current; 16], 0).is_err());
+        assert_eq!(spool.len(), waiting);
+        assert_eq!(front(&mut spool), Some(run_batch(1, 1, 60_001)));
+        // Tried again, it drops that run and no other.
+        assert!(spool.evict_oldest_run(&[current; 16], 0).unwrap());
+        assert_eq!(spool.len(), waiting - 2);
+        drop(spool);
+        let mut spool = small_spool(directory.path());
+        assert_eq!(gap(&front(&mut spool).unwrap()), Some((60_001, 120_001)));
+    }
+
+    #[test]
+    fn eviction_never_drops_the_current_run_or_a_gap_for_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        let (old, current) = (run_batch(1, 1, 60_000), run_batch(2, 1, 120_000));
+        for batch in [&old, &current] {
+            assert!(spool.push(batch).unwrap());
+        }
+        assert!(spool.evict_oldest_run(&[2; 16], 0).unwrap());
+        assert!(!spool.evict_oldest_run(&[2; 16], 0).unwrap());
+        assert_eq!(gap(&front(&mut spool).unwrap()), Some((60_000, 120_000)));
+        pop(&mut spool);
+        assert!(!spool.evict_oldest_run(&[2; 16], 0).unwrap());
+        assert_eq!(front(&mut spool), Some(current));
+        pop(&mut spool);
+        assert!(!spool.evict_oldest_run(&[2; 16], 0).unwrap());
+
+        // With nothing newer waiting yet, the gap ends now.
+        assert!(spool.push(&old).unwrap());
+        assert!(spool.evict_oldest_run(&[2; 16], 90_000).unwrap());
+        assert_eq!(gap(&front(&mut spool).unwrap()), Some((60_000, 90_000)));
+        drop(spool);
+        assert_eq!(small_spool(directory.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_delivered_batch_is_removed_only_while_it_is_the_front() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        for batch in [run_batch(1, 1, 1), run_batch(2, 1, 2)] {
+            assert!(spool.push(&batch).unwrap());
+        }
+        let (_, delivered) = spool.front().unwrap().unwrap();
+        // Pushing leaves the front alone; dropping it does not.
+        assert!(spool.push(&run_batch(2, 2, 3)).unwrap());
+        assert_eq!(spool.front().unwrap().unwrap().1, delivered);
+        assert!(spool.evict_oldest_run(&[2; 16], 0).unwrap());
+        assert!(!spool.pop(delivered).unwrap());
+        assert_eq!(spool.len(), 3);
+        pop(&mut spool);
+        assert_eq!(spool.len(), 2);
+        spool.reset().unwrap();
+        assert!(!spool.pop(delivered).unwrap());
+    }
+
+    #[test]
+    fn a_run_is_long_once_it_piles_up_undelivered() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = small_spool(directory.path());
+        let mut sequence = 0;
+        while spool.run_length(&[1; 16]) == RunLength::Short {
+            sequence += 1;
+            assert!(sequence < 20);
+            assert!(spool.push(&run_batch(1, sequence, 1)).unwrap());
+        }
+        assert!(sequence > 1);
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Long);
+        assert_eq!(spool.run_length(&[2; 16]), RunLength::Short);
+        while spool.run_length(&[1; 16]) == RunLength::Long {
+            sequence += 1;
+            assert!(sequence < 40);
+            assert!(spool.push(&run_batch(1, sequence, 1)).unwrap());
+        }
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Overlong);
+        // Delivery catching up makes it short again, and an empty spool starts over.
+        for _ in 0..sequence {
+            pop(&mut spool);
+        }
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Short);
+        assert!(spool.push(&run_batch(1, sequence + 1, 1)).unwrap());
+        assert_eq!(spool.run_length(&[1; 16]), RunLength::Short);
+    }
+
+    #[test]
+    fn a_spool_that_links_to_another_file_is_not_written_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.bin");
+        fs::write(&target, b"").unwrap();
+        fs::hard_link(&target, directory.path().join(SPOOL_FILE_NAME)).unwrap();
+        // A spool with no key is refused before it is opened.
+        write_key_file(&directory.path().join(SPOOL_KEY_FILE_NAME), &[1; KEY_BYTES]).unwrap();
+
+        let mut spool = PendingSpool::open_or_quarantine(directory.path()).unwrap();
+        assert!(spool.push(&batch(1, "elsewhere")).unwrap());
+        assert!(fs::read(&target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_errors_that_blame_the_data_make_it_unreadable_at_once() {
+        for code in [
+            ERROR_INVALID_DATA as i32,
+            ERROR_INVALID_PARAMETER as i32,
+            NTE_BAD_DATA,
+        ] {
+            assert!(blames_the_data(&io::Error::from_raw_os_error(code)));
+        }
+        // RPC_S_SERVER_UNAVAILABLE, as when the local security service is busy.
+        let busy = io::Error::from_raw_os_error(1722);
+        assert!(!blames_the_data(&busy));
+        let busy = anyhow::Error::from(DecryptionFailure(busy)).context("reading the front");
+        assert!(is_decryption_failure(&busy) && is_io_error(&busy));
+        // It is up to the data only once decrypting anything else works.
+        assert!(!is_unreadable(UNREADABLE_AFTER - 1));
+        assert!(is_unreadable(UNREADABLE_AFTER));
+
+        let error = unprotect_data(b"not protected data", DPAPI_LABEL).unwrap_err();
+        assert!(!is_decryption_failure(&error), "{error:#}");
+        assert!(!is_io_error(&error), "{error:#}");
     }
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

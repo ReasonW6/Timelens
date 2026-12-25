@@ -12,20 +12,25 @@ use std::{
 use anyhow::Result;
 use timelens_ipc::{
     COLLECTOR_RESET_PAUSED_FILE, COLLECTOR_RESET_REQUEST_FILE, COLLECTOR_STOP_REQUEST_FILE,
-    COLLECTOR_STOP_SHUTDOWN, CollectorEvent, MonitoringGap, MonitoringGapReason,
-    SingleInstanceGuard, TrayTransition as ProtocolTrayTransition,
-    TrayTransitionKind as ProtocolTrayTransitionKind, WindowTransition as ProtocolWindowTransition,
+    COLLECTOR_STOP_SHUTDOWN, CollectorEvent, MonitoringGapReason, SingleInstanceGuard,
+    TrayTransition as ProtocolTrayTransition, TrayTransitionKind as ProtocolTrayTransitionKind,
+    WindowTransition as ProtocolWindowTransition,
     WindowTransitionKind as ProtocolWindowTransitionKind, collector_event, new_collector_run_id,
 };
 use timelens_observer::{InputMonitor, TrayPresence, WinEventMonitor, WindowObservation};
 
 use crate::{
-    CORE_NAMES, CurrentSnapshot, DeliveryFaults, InputAggregator, LocalTimeFacts, MINUTE_MS,
-    RECONCILE_INTERVAL, RESET_POLL_INTERVAL, RESET_REQUEST_TIMEOUT, acknowledge_collector_reset,
-    collection, continue_run_clock, delivery_fault_pending, event_wait, input_identity, live,
-    local_time_facts, observer_tray_seed, protocol_window, publish_collection, queue_events,
-    queue_restart_snapshot, repair_delivery_fault, save_tray_state, spawn_delivery_worker,
-    spool::PendingSpool, unix_time_ms, window_identities,
+    CORE_NAMES, CurrentSnapshot, InputAggregator, MINUTE_MS, RECONCILE_INTERVAL,
+    RESET_POLL_INTERVAL, RESET_REQUEST_TIMEOUT, acknowledge_collector_reset, collection,
+    continue_run_clock,
+    delivery::{
+        DeliveryFaults, Wake, delivery_fault_pending, repair_delivery_fault, spawn_delivery_worker,
+    },
+    event_wait, input_gap, input_identity, live, local_time_facts, missed_input_gap,
+    observer_tray_seed, protocol_window, publish_collection, queue_events, queue_restart_snapshot,
+    save_tray_state,
+    spool::{PendingSpool, RunLength},
+    suspend, unix_time_ms, window_identities,
 };
 
 /// How long a stopping collector waits for the core to take what is still spooled.
@@ -48,7 +53,7 @@ pub(crate) struct CollectorLoop {
     reset_request_path: PathBuf,
     reset_paused_path: PathBuf,
     spool: Arc<Mutex<PendingSpool>>,
-    delivery_wake: mpsc::Sender<()>,
+    delivery_wake: mpsc::Sender<Wake>,
     delivery_faults: DeliveryFaults,
     live: live::LivePreview,
     collector_run_id: Vec<u8>,
@@ -62,6 +67,7 @@ pub(crate) struct CollectorLoop {
     input: InputAggregator,
     identities: input_identity::InputIdentities,
     last_reconcile: timelens_observer::PollInterval,
+    _suspend_notices: Option<suspend::Notices>,
     // Fields drop in declaration order. These three come last, in the reverse of
     // the order they were created, so that the observer's COM apartment is the
     // last thing released, as it was when they were locals of one function.
@@ -139,6 +145,7 @@ impl CollectorLoop {
             input: InputAggregator::default(),
             identities,
             last_reconcile: timelens_observer::PollInterval::new(RECONCILE_INTERVAL),
+            _suspend_notices: suspend::Notices::listen(),
         };
         collector.publish(now, mono)?;
         Ok(collector)
@@ -160,6 +167,7 @@ impl CollectorLoop {
             self.last_now = now;
             self.publish(now, mono)?;
             self.count_input(now, mono)?;
+            self.split_long_run(now, mono)?;
         }
     }
 
@@ -187,8 +195,35 @@ impl CollectorLoop {
                 },
             )?;
         }
-        let _ = self.delivery_wake.send(());
+        let _ = self.delivery_wake.send(Wake::Now);
         Ok(())
+    }
+
+    /// Goes on as a new run, without a gap, once the current one has piled up
+    /// undelivered. A full spool can only drop whole runs, so this decides how
+    /// much of the oldest history it drops at a time.
+    fn split_long_run(&mut self, now: i64, mono: u64) -> Result<()> {
+        let length = lock(&self.spool)?.run_length(&self.collector_run_id);
+        if !should_split(length, self.input.is_empty()) {
+            return Ok(());
+        }
+        let offset = local_time_facts(now)?.timezone_offset_minutes;
+        let ended = self.filter.split_system_interval(now, mono, offset);
+        self.queue(&[ended], Snapshot::Current)?;
+        // The new run has to begin when the old one ended even with nothing open.
+        let opening = system_interval("active", now, mono)?;
+        queue_restart_snapshot(
+            &self.spool,
+            &mut self.collector_run_id,
+            &mut self.next_sequence,
+            Some(opening),
+            now,
+            mono,
+            CurrentSnapshot {
+                windows: &self.filter.windows,
+                tray: &self.filter.tray,
+            },
+        )
     }
 
     /// Whether the core asked the collector to stop, and whether that is because
@@ -210,18 +245,16 @@ impl CollectorLoop {
     /// leaves the next run to record a collector restart gap.
     fn stop(mut self, shutdown: bool) -> Result<()> {
         self.drain_input()?;
+        let missed = self.input_monitor.settle(self.last_now);
         // Nothing after this point is counted, so release the input hooks now.
         drop(self.input_monitor);
         let (now, mono) = self.observer.timestamp();
         // The final batch still belongs to this run, so it must not go backwards.
-        let now = now.max(self.last_now);
-        let mut events = self.input.take_completed(
-            now,
-            mono,
-            LocalTimeFacts {
-                minute_started_at_utc_ms: i64::MAX,
-                ..local_time_facts(now)?
-            },
+        let (now, mut events) = self.input.seal(now.max(self.last_now), mono)?;
+        events.extend(
+            missed
+                .into_iter()
+                .map(|missed| missed_input_gap(missed, now, mono)),
         );
         events.extend(self.filter.windows.iter().map(|w| CollectorEvent {
             observed_at_utc_ms: now,
@@ -266,6 +299,8 @@ impl CollectorLoop {
             },
         )?;
         save_tray_state(&self.spool, &[])?;
+        // However long the core has been away, this is the last chance to reach it.
+        let _ = self.delivery_wake.send(Wake::Now);
         let stopping = Instant::now();
         while stopping.elapsed() < STOP_DRAIN_TIMEOUT && !lock(&self.spool)?.is_empty() {
             thread::sleep(Duration::from_millis(50));
@@ -323,6 +358,9 @@ impl CollectorLoop {
                 .min(tick);
         let monitor = &self.monitor;
         let changes = event_wait::until(deadline, |remaining| monitor.wait_for_events(remaining));
+        if changes.desktop_switched {
+            self.input_monitor.interrupted();
+        }
         self.filter.refresh(&self.data_directory);
         if changes.reconcile || self.last_reconcile.is_due(Instant::now()) {
             self.raw = self.observer.reconcile_transitions()?.current;
@@ -350,16 +388,8 @@ impl CollectorLoop {
         );
         // Input counted so far is sealed into the old run first, at the last time
         // that run reported.
-        let last_now = self.last_now;
         self.drain_input()?;
-        let mut sealed = self.input.take_completed(
-            last_now,
-            mono,
-            LocalTimeFacts {
-                minute_started_at_utc_ms: i64::MAX,
-                ..local_time_facts(last_now)?
-            },
-        );
+        let (last_now, mut sealed) = self.input.seal(self.last_now, mono)?;
         // End the old run where it last observed, even with no input pending,
         // so the core does not count the rest of that run as unobserved.
         sealed.push(self.filter.current_system_interval(
@@ -382,17 +412,27 @@ impl CollectorLoop {
     /// overflow gap, and feeds the live preview.
     fn count_input(&mut self, now: i64, mono: u64) -> Result<()> {
         let local = local_time_facts(now)?;
+        let mut missed = Vec::new();
+        if std::mem::take(&mut self.filter.resumed) {
+            missed = self.input_monitor.resume(now);
+        }
         self.drain_input()?;
         self.identities.settled();
         if self.input.take_new_overflow() {
-            let gap = CollectorEvent {
-                observed_at_utc_ms: now,
-                monotonic_ms: mono,
-                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
-                    started_at_utc_ms: local.minute_started_at_utc_ms,
-                    reason: MonitoringGapReason::InputOverflow as i32,
-                })),
-            };
+            let started = local.minute_started_at_utc_ms;
+            let gap = input_gap(started, now, mono, MonitoringGapReason::InputOverflow);
+            self.queue(&[gap], Snapshot::Current)?;
+        }
+        if self.filter.blocked {
+            // Nothing is counted now, so there is nothing more to miss.
+            missed.extend(self.input_monitor.settle(now));
+            self.input_monitor.interrupted();
+        } else {
+            missed.extend(self.input_monitor.check_hooks(now));
+        }
+        for missed in missed {
+            eprintln!("an input hook had stopped working; a new one has taken over");
+            let gap = missed_input_gap(missed, now, mono);
             self.queue(&[gap], Snapshot::Current)?;
         }
         let completed = self.input.take_completed(now, mono, local);
@@ -470,6 +510,18 @@ fn is_shutdown_request(contents: &[u8]) -> bool {
     contents.trim_ascii() == COLLECTOR_STOP_SHUTDOWN
 }
 
+/// Whether a run ends here. Input still being counted may be of an application
+/// whose window has closed, which the next run then knows nothing of: should this
+/// run be dropped, the core would reject the next one for it. A minute without
+/// such input comes soon; only a run that got none for very long goes on without.
+fn should_split(length: RunLength, input_counted: bool) -> bool {
+    match length {
+        RunLength::Short => false,
+        RunLength::Long => input_counted,
+        RunLength::Overlong => true,
+    }
+}
+
 /// A zero-length system interval of `kind` at `now`.
 fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
     Ok(CollectorEvent {
@@ -489,6 +541,14 @@ fn system_interval(kind: &str, now: i64, mono: u64) -> Result<CollectorEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_run_ends_between_minutes_of_input_unless_there_are_none() {
+        assert!(!should_split(RunLength::Short, true));
+        assert!(!should_split(RunLength::Long, false));
+        assert!(should_split(RunLength::Long, true));
+        assert!(should_split(RunLength::Overlong, false));
+    }
 
     #[test]
     fn only_a_shutdown_request_is_a_system_end() {
