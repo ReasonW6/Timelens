@@ -1861,25 +1861,79 @@ mod tests {
                 ended_at_utc_ms: None,
             })),
         };
+        // The time between two runs is missing of both classes.
+        let restarted = ["activity", "input"]
+            .map(|data_class| (data_class.to_owned(), start, start + 60_000))
+            .to_vec();
         for (run, at, reason, restarts) in [
-            (1, start, MonitoringGapReason::InputOverflow, 0),
-            (2, start + 60_000, MonitoringGapReason::InputInterrupted, 1),
-            (3, start + 120_000, MonitoringGapReason::BufferOverflow, 1),
+            (1, start, MonitoringGapReason::InputOverflow, vec![]),
+            (
+                2,
+                start + 60_000,
+                MonitoringGapReason::InputInterrupted,
+                restarted.clone(),
+            ),
+            (
+                3,
+                start + 120_000,
+                MonitoringGapReason::BufferOverflow,
+                restarted,
+            ),
         ] {
             storage
                 .ingest()
                 .event_batch(&event_batch(run, 1, vec![gap(at, reason)]))
                 .unwrap();
-            let found: i64 = storage
-                .connection
-                .query_row(
-                    "SELECT COUNT(*) FROM data_availability WHERE reason = 'collector_restart'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(found, restarts, "{reason:?}");
+            assert_eq!(restart_gaps(&storage), restarts, "{reason:?}");
         }
+    }
+
+    /// The gaps recorded as restarts: class, start and end.
+    fn restart_gaps(storage: &Storage) -> Vec<(String, i64, i64)> {
+        storage
+            .connection
+            .prepare(
+                "SELECT data_class, started_utc_ms, ended_utc_ms FROM data_availability
+                 WHERE reason = 'collector_restart' ORDER BY data_class, started_utc_ms",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_session_unknown_since_a_restart_is_one_gap_of_each_class_with_it() {
+        use MonitoringGapReason::{InputOverflow, SessionUnknown};
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let start = 1_700_000_000_000;
+        // The new run begins at 60 seconds and first reports at 90: the time taken
+        // for the restart overlaps what that report covers.
+        for (run, sequence, from, at, reason) in [
+            (1, 1, start, start, InputOverflow),
+            (2, 1, start + 60_000, start + 90_000, SessionUnknown),
+            (2, 2, start + 90_000, start + 120_000, SessionUnknown),
+        ] {
+            let gap = CollectorEvent {
+                observed_at_utc_ms: at,
+                monotonic_ms: 0,
+                body: Some(collector_event::Body::MonitoringGap(MonitoringGap {
+                    started_at_utc_ms: from,
+                    reason: reason as i32,
+                    ended_at_utc_ms: None,
+                })),
+            };
+            storage
+                .ingest()
+                .event_batch(&event_batch(run, sequence, vec![gap]))
+                .unwrap();
+        }
+        assert_eq!(
+            restart_gaps(&storage),
+            ["activity", "input"].map(|class| (class.to_owned(), start, start + 120_000))
+        );
     }
 
     #[test]
