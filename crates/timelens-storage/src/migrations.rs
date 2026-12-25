@@ -511,6 +511,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
             ('social', 3, 3), ('tools', 4, 4);
     ",
     },
+    Migration {
+        version: 18,
+        sql: include_str!("timeline-index-schema.sql"),
+    },
 ];
 
 /// Open the database writable and bring it up to the last of `migrations`. One
@@ -657,6 +661,7 @@ mod tests {
         database::DATABASE_FILE,
         faults::{fail_after, fail_at, failed},
         keys::{KEY_FILE, load_key, load_or_create_key},
+        unix_time_ms,
     };
     #[test]
     fn a_torn_migration_backup_does_not_block_an_intact_database() {
@@ -778,8 +783,8 @@ mod tests {
                 "SELECT COUNT(*) FROM sqlite_schema
                  WHERE type = 'index' AND name IN (
                     'one_open_state_per_window_instance',
-                    'window_instances_timeline', 'window_states_timeline',
-                    'tray_intervals_timeline', 'application_metadata_latest'
+                    'window_instances_by_end', 'window_states_by_end',
+                    'tray_intervals_by_end', 'application_metadata_latest'
                  )",
                 [],
                 |row| row.get(0),
@@ -906,5 +911,214 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 4242);
+    }
+
+    /// A dataset as schema 17 left it: an editor closed and a browser still open,
+    /// with input, a tray interval, system intervals and a cleanup.
+    fn dataset_17(directory: &Path) -> Zeroizing<Vec<u8>> {
+        let key = load_or_create_key(&directory.join(KEY_FILE)).unwrap();
+        let connection = migrate_database(
+            &directory.join(DATABASE_FILE),
+            &directory.join(BACKUP_FILE),
+            &key,
+            &MIGRATIONS[..17],
+        )
+        .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO collector_runs VALUES
+                    (x'00000000000000000000000000000001', 1000000, 1100000, 100000, 4),
+                    (x'00000000000000000000000000000002', 1200000, 1260000, 60000, 3);
+                 INSERT INTO collector_batches VALUES
+                    (x'00000000000000000000000000000001', 1, 4, 4, 5000000, 1),
+                    (x'00000000000000000000000000000002', 1, 3, 3, 7000000, 2);
+                 INSERT INTO applications VALUES
+                    ('path:c:\\old\\editor.exe', 1, 1000000, 1100000),
+                    ('path:c:\\old\\browser.exe', 1, 1200000, 1260000);
+                 INSERT INTO window_instances VALUES
+                    (1, x'00000000000000000000000000000001', 5, 6, 7,
+                     'path:c:\\old\\editor.exe', 1000000, 0, 1, 1100000, 100000, 4),
+                    (2, x'00000000000000000000000000000002', 8, 9, 7,
+                     'path:c:\\old\\browser.exe', 1200000, 0, 1, NULL, NULL, NULL);
+                 INSERT INTO window_state_intervals VALUES
+                    (1, 1, 1000000, 0, x'00000000000000000000000000000001', 1,
+                     1040000, 40000, 1, 1, 1, NULL),
+                    (2, 1, 1040000, 40000, x'00000000000000000000000000000001', 2,
+                     1100000, 100000, 0, 0, 1, NULL),
+                    (3, 2, 1200000, 0, x'00000000000000000000000000000002', 1,
+                     NULL, NULL, 1, 1, 1, NULL);
+                 INSERT INTO tray_background_intervals VALUES
+                    (1, 'path:c:\\old\\editor.exe', 6, 7, 1100000, 100000,
+                     x'00000000000000000000000000000001', 3, 1120000, 120000, NULL, NULL);
+                 INSERT INTO input_minute_buckets VALUES
+                    (1, 1020000, 0, '1970-01-01', 'path:c:\\old\\editor.exe', 7, 1, 0, 2);
+                 INSERT INTO system_intervals VALUES (1, 'locked', 1110000, 1130000, 20000, 0);
+                 INSERT INTO data_availability VALUES
+                    (1, 'activity', 'monitoring_gap', 1100000, 1200000, 'collector_restart', NULL, NULL),
+                    (2, 'input', 'cleaned', 900000, 1000000, 'retention_time', 3, 0);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        key
+    }
+
+    /// That nothing of [`dataset_17`] changed in meaning.
+    fn assert_upgraded_from_17(storage: &Storage) {
+        assert_eq!(storage.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let view = storage.timeline().between(1_000_000, 1_250_000).unwrap();
+        assert_eq!(
+            view.applications
+                .iter()
+                .map(|app| (
+                    app.display_name.as_str(),
+                    app.opened_ms,
+                    app.displayed_ms,
+                    app.focused_ms,
+                    app.window_count,
+                    app.keyboard_count,
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("browser", 50_000, 50_000, 50_000, 1, 0),
+                ("editor", 120_000, 40_000, 40_000, 1, 7),
+            ]
+        );
+        assert_eq!((view.keyboard_count, view.left_click_count), (7, 1));
+        assert_eq!(view.monitoring_gaps.len(), 1);
+        let (covered, gaps) = storage.timeline().coverage(1_000_000, 1_250_000).unwrap();
+        assert_eq!((covered, gaps.len()), (150_000, 2));
+        assert_eq!(
+            storage
+                .timeline()
+                .system_totals(1_000_000, 1_250_000)
+                .unwrap()["locked"],
+            20_000
+        );
+        // What was open when it stopped no longer grows with the clock.
+        let later = storage.timeline().between(1_000_000, 9_000_000).unwrap();
+        assert_eq!(later.applications[0].focused_ms, 150_000);
+        storage.maintenance().verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn upgrade_to_indexes_by_end_keeps_the_statistics() {
+        let directory = tempfile::tempdir().unwrap();
+        dataset_17(directory.path());
+        let upgraded = Storage::open(directory.path()).unwrap();
+        assert_upgraded_from_17(&upgraded);
+        let old_indexes: i64 = upgraded
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name IN (
+                    'window_instances_timeline', 'window_states_timeline',
+                    'tray_intervals_timeline')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_indexes, 0);
+        // Cleanups go on from the last batch stored.
+        let clock: i64 = upgraded
+            .connection
+            .query_row(
+                "SELECT retention_clock_utc_ms FROM storage_checks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(clock, 7_000_000);
+        drop(upgraded);
+        // Opening it again upgrades nothing more.
+        assert_upgraded_from_17(&Storage::open(directory.path()).unwrap());
+    }
+
+    #[test]
+    fn an_upgrade_does_not_take_a_batch_from_a_clock_ahead_for_the_last_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = dataset_17(directory.path());
+        let connection =
+            open_encrypted(&directory.path().join(DATABASE_FILE), &key, false).unwrap();
+        connection
+            .execute(
+                "UPDATE collector_batches SET persisted_utc_ms = 9000000000000
+                 WHERE first_sequence = 1 AND persisted_utc_ms = 7000000",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let upgraded = Storage::open(directory.path()).unwrap();
+        let clock: i64 = upgraded
+            .connection
+            .query_row(
+                "SELECT retention_clock_utc_ms FROM storage_checks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let now = unix_time_ms();
+        assert!((now - 60_000..=now).contains(&clock), "{clock}");
+    }
+
+    #[test]
+    fn an_upgrade_to_indexes_by_end_cut_short_anywhere_finishes_next_time() {
+        // While the safety copy is made.
+        for point in ["chunk_copied", "side_file_written", "replace_file"] {
+            let directory = tempfile::tempdir().unwrap();
+            let key = dataset_17(directory.path());
+            fail_at(point);
+            assert!(Storage::open(directory.path()).is_err(), "{point}");
+            assert!(failed(), "{point}");
+            let database_path = directory.path().join(DATABASE_FILE);
+            assert_eq!(inspect_database(&database_path, &key).unwrap(), 17);
+            assert_upgraded_from_17(&Storage::open(directory.path()).unwrap());
+        }
+        // Before the upgrade is committed, and after it, with the copy still there.
+        for committed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            dataset_17(directory.path());
+            let database_path = directory.path().join(DATABASE_FILE);
+            let backup_path = directory.path().join(BACKUP_FILE);
+            fs::copy(&database_path, directory.path().join("copy")).unwrap();
+            if committed {
+                drop(Storage::open(directory.path()).unwrap());
+            }
+            fs::rename(directory.path().join("copy"), &backup_path).unwrap();
+            assert_upgraded_from_17(&Storage::open(directory.path()).unwrap());
+            assert!(!backup_path.exists());
+        }
+        // Half written, the database is put back from the copy.
+        let directory = tempfile::tempdir().unwrap();
+        dataset_17(directory.path());
+        let database_path = directory.path().join(DATABASE_FILE);
+        fs::copy(&database_path, directory.path().join(BACKUP_FILE)).unwrap();
+        let bytes = fs::read(&database_path).unwrap();
+        fs::write(&database_path, &bytes[..bytes.len() / 2]).unwrap();
+        assert_upgraded_from_17(&Storage::open(directory.path()).unwrap());
+    }
+
+    #[test]
+    fn a_failed_upgrade_to_indexes_by_end_leaves_schema_17_as_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = dataset_17(directory.path());
+        let database_path = directory.path().join(DATABASE_FILE);
+        // An index of the name the migration ends with stops it late.
+        let connection = open_encrypted(&database_path, &key, false).unwrap();
+        connection
+            .execute_batch(
+                "CREATE INDEX window_states_by_instance ON window_state_intervals(focused);",
+            )
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            Storage::open(directory.path()),
+            Err(StorageError::MigrationRolledBack(_))
+        ));
+        assert_eq!(inspect_database(&database_path, &key).unwrap(), 17);
+        let connection = open_encrypted(&database_path, &key, false).unwrap();
+        connection
+            .execute_batch("DROP INDEX window_states_by_instance;")
+            .unwrap();
+        drop(connection);
+        assert_upgraded_from_17(&Storage::open(directory.path()).unwrap());
     }
 }

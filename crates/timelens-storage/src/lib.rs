@@ -16,12 +16,14 @@ mod portable;
 mod recovery;
 mod refusal;
 mod relocation;
+mod retention_clock;
 mod snapshot_container;
 mod snapshots;
 mod staging;
 mod timeline;
 mod timeline_cache;
 mod timeline_series;
+mod timeline_totals;
 mod views;
 pub use categories::{
     ApplicationCategory, CATEGORY_COLORS, CATEGORY_NAME_LIMIT, Category, CategoryChoice,
@@ -43,7 +45,7 @@ pub use views::{
 pub use coverage::CoverageGap;
 pub use database::Quarantine;
 pub use ingest::WindowBatchOutcome;
-pub use maintenance::{ClearReport, RetentionPolicy, RetentionReport};
+pub use maintenance::{ClearReport, RetainedDays, RetentionPolicy, RetentionReport};
 pub use snapshots::{
     SnapshotDeletion, SnapshotDisplay, SnapshotImage, SnapshotMissingReason, SnapshotPolicy,
     SnapshotSlot, SnapshotStoreRequest, SnapshotTrigger,
@@ -129,6 +131,8 @@ pub struct Storage {
     timeline_cache: std::cell::RefCell<timeline_cache::TimelineCache>,
     /// No image key or file is left over from a deletion; retention skips cleanup.
     snapshot_files_settled: std::cell::Cell<bool>,
+    /// How the clock behaved since the app started, for routine cleanups.
+    clock_watch: std::cell::Cell<retention_clock::Watch>,
     connection: GuardedConnection,
     data_directory: PathBuf,
     control_directory: PathBuf,
@@ -163,6 +167,7 @@ impl Storage {
         let storage = Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
+            clock_watch: Default::default(),
             connection: connection.into(),
             data_directory: data_directory.to_owned(),
             control_directory: data_directory.to_owned(),
@@ -205,6 +210,7 @@ impl Storage {
         Ok(Self {
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
+            clock_watch: Default::default(),
             cipher_version: cipher_version(&connection)?,
             connection: connection.into(),
             data_directory: data_directory.to_owned(),

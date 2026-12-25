@@ -652,8 +652,11 @@ impl Storage {
         )?)
     }
 
+    /// Remove the days past their time by `clock_utc_ms`, the time the cleanup goes
+    /// by, then the oldest while there are more bytes than allowed.
     pub(crate) fn apply_snapshot_day_retention(
         &self,
+        clock_utc_ms: i64,
         now_utc_ms: i64,
     ) -> Result<SnapshotRetentionOutcome> {
         // Finish what an earlier deletion or open left behind. A reader holding
@@ -662,16 +665,16 @@ impl Storage {
             eprintln!("snapshot cleanup postponed: {error}");
         }
         let policy = self.snapshots().policy()?;
-        let today = local_day(now_utc_ms)?;
+        let clock_day = local_day(clock_utc_ms)?;
         let cutoff = policy
             .retention_days
             .map(|days| {
-                today
+                clock_day
                     .checked_sub_days(Days::new(u64::from(days - 1)))
                     .ok_or_else(|| invalid("snapshot retention date is out of range"))
             })
             .transpose()?;
-        let today = today.to_string();
+        let today = local_day(now_utc_ms)?.to_string();
         let days = self
             .connection
             .prepare("SELECT local_day FROM snapshot_containers UNION SELECT d.local_day FROM snapshot_slot_days d JOIN snapshot_slots s USING(slot_id) WHERE s.result='success' ORDER BY 1")?
@@ -681,8 +684,9 @@ impl Storage {
         for day in days {
             let expired = cutoff.is_some_and(|cutoff| day < cutoff.to_string());
             // Capacity never removes the current day, or each new capture would
-            // wipe the day it was just stored in; it becomes eligible tomorrow.
-            if expired || (day < today && self.snapshot_live_bytes()? > policy.max_bytes) {
+            // wipe the day it was just stored in; it becomes eligible tomorrow. A
+            // later day, left by a clock that was ahead, counts like an earlier one.
+            if expired || (day != today && self.snapshot_live_bytes()? > policy.max_bytes) {
                 let removed =
                     self.clean_snapshot_day(&day, SnapshotMissingReason::RetentionCleaned)?;
                 outcome.snapshot_items += removed.snapshot_items;
@@ -1163,6 +1167,32 @@ pub(crate) mod tests {
         for name in storage.snapshot_container_files().unwrap() {
             fs::remove_file(storage.snapshot_directory().join(name)).unwrap();
         }
+        // Migration 18 replaced indexes, so take it back as a whole.
+        storage
+            .connection
+            .execute_batch(
+                "DROP INDEX window_instances_by_end;
+                 DROP INDEX window_instances_by_start;
+                 DROP INDEX window_states_by_end;
+                 DROP INDEX window_states_by_instance;
+                 DROP INDEX tray_intervals_by_end;
+                 DROP INDEX system_intervals_by_end;
+                 DROP INDEX data_availability_by_start;
+                 DROP INDEX data_availability_by_end;
+                 ALTER TABLE storage_checks DROP COLUMN retention_doubted_utc_ms;
+                 ALTER TABLE storage_checks DROP COLUMN retention_clock_utc_ms;
+                 CREATE INDEX window_instances_timeline
+                    ON window_instances(opened_utc_ms, closed_utc_ms, application_identity);
+                 CREATE INDEX window_states_timeline
+                    ON window_state_intervals(
+                        started_utc_ms, ended_utc_ms, window_instance_id
+                    );
+                 CREATE INDEX tray_intervals_timeline
+                    ON tray_background_intervals(
+                        started_utc_ms, ended_utc_ms, application_identity
+                    );",
+            )
+            .unwrap();
         storage.connection.execute_batch("DROP TABLE snapshot_slot_days; DROP TABLE snapshot_container_records; DROP TABLE snapshot_containers; DROP TABLE deleted_application_stretches; DROP TABLE application_category_assignments; DROP TABLE application_category_folders; DROP TABLE application_categories; PRAGMA user_version=12;").unwrap();
         // Schema 12 still held the AI tables and stored usage reports that later
         // migrations drop.
@@ -1274,7 +1304,7 @@ pub(crate) mod tests {
         let mut policy = storage.snapshots().policy().unwrap();
         policy.retention_days = Some(2);
         storage.snapshots().set_policy(policy, now).unwrap();
-        let result = storage.apply_snapshot_day_retention(now).unwrap();
+        let result = storage.apply_snapshot_day_retention(now, now).unwrap();
         assert_eq!(result.snapshot_items, 2);
         assert!(storage.snapshots().load_image(first).is_err());
         assert!(storage.snapshots().load_image(last).is_err());
@@ -1319,13 +1349,51 @@ pub(crate) mod tests {
             .single()
             .unwrap()
             .timestamp_millis();
-        let outcome = storage.apply_snapshot_day_retention(now).unwrap();
+        let outcome = storage.apply_snapshot_day_retention(now, now).unwrap();
         assert_eq!(outcome.snapshot_items, 2);
         assert!(storage.snapshots().load_image(old).is_err());
         assert!(storage.snapshots().load_image(old_last).is_err());
         assert_eq!(storage.snapshots().load_image(new).unwrap().webp, a.webp);
         assert_eq!(files(&storage).len(), 1);
         assert!(storage.snapshot_live_bytes().unwrap() <= policy.max_bytes);
+    }
+
+    #[test]
+    fn capacity_goes_by_the_real_day_while_the_cleanup_clock_lags_or_was_ahead() {
+        let at = |day| {
+            Local
+                .with_ymd_and_hms(2023, 11, day, 12, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        // The cleanup is still a day behind; the clock was a week ahead and is not.
+        for (clock, now) in [(at(14), at(15)), (at(9), at(9))] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Storage::open(directory.path()).unwrap();
+            let mut ids = Vec::new();
+            for (day, color) in [("2023-11-14", 10), ("2023-11-15", 11)] {
+                let request = request(at(14) + i64::from(color), color);
+                ids.push(store_on_day(&storage, &request, day));
+            }
+            let mut policy = storage.snapshots().policy().unwrap();
+            policy.retention_days = None;
+            storage.snapshots().set_policy(policy, now).unwrap();
+            let live = storage.snapshot_live_bytes().unwrap();
+            // Just too small for both, and so below what a user can choose.
+            storage
+                .connection
+                .execute_batch(&format!(
+                    "PRAGMA ignore_check_constraints = ON;
+                     UPDATE snapshot_policy SET max_snapshot_bytes = {};",
+                    live - 1
+                ))
+                .unwrap();
+            let outcome = storage.apply_snapshot_day_retention(clock, now).unwrap();
+            assert_eq!(outcome.snapshot_items, 1);
+            assert!(storage.snapshots().load_image(ids[0]).is_err());
+            assert!(storage.snapshots().load_image(ids[1]).is_ok());
+        }
     }
 
     #[test]
@@ -1456,7 +1524,7 @@ pub(crate) mod tests {
         policy.retention_days = None;
         policy.max_bytes = 1024 * 1024;
         storage.snapshots().set_policy(policy, now).unwrap();
-        let outcome = storage.apply_snapshot_day_retention(now).unwrap();
+        let outcome = storage.apply_snapshot_day_retention(now, now).unwrap();
         assert_eq!(outcome.snapshot_items, 1);
         assert!(storage.snapshots().load_image(older).is_err());
         for (id, image) in today.into_iter().zip([morning, noon]) {
@@ -1507,7 +1575,7 @@ pub(crate) mod tests {
                 .is_err()
         );
         reopened
-            .apply_snapshot_day_retention(a.captured_at_utc_ms + 3000)
+            .apply_snapshot_day_retention(a.captured_at_utc_ms + 3000, a.captured_at_utc_ms + 3000)
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), truncated);
     }
@@ -1772,7 +1840,7 @@ pub(crate) mod tests {
         let opened = Storage::open(directory.path()).unwrap();
         assert!(opened.snapshots().load_image(id).is_err());
         opened
-            .apply_snapshot_day_retention(a.captured_at_utc_ms)
+            .apply_snapshot_day_retention(a.captured_at_utc_ms, a.captured_at_utc_ms)
             .unwrap();
         assert_eq!(fs::read(&originals[0].0).unwrap(), corrupt);
         drop(opened);
@@ -1845,7 +1913,7 @@ pub(crate) mod tests {
         let mut policy = opened.snapshots().policy().unwrap();
         policy.retention_days = Some(1);
         opened.snapshots().set_policy(policy, now).unwrap();
-        let outcome = opened.apply_snapshot_day_retention(now).unwrap();
+        let outcome = opened.apply_snapshot_day_retention(now, now).unwrap();
         assert_eq!(outcome.snapshot_items, 2);
         assert!(originals.iter().all(|(path, _)| !path.exists()));
         assert_eq!(opened.snapshot_live_bytes().unwrap(), 0);

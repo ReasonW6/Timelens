@@ -76,6 +76,9 @@ impl Storage {
             target.focused_intervals.append(&mut app.focused_intervals);
             target.segments.append(&mut app.segments);
             target.windows.append(&mut app.windows);
+            target.live.opened |= app.live.opened;
+            target.live.displayed |= app.live.displayed;
+            target.live.focused |= app.live.focused;
             target.keyboard_count = target.keyboard_count.saturating_add(app.keyboard_count);
             target.left_click_count = target.left_click_count.saturating_add(app.left_click_count);
             target.middle_click_count = target
@@ -88,6 +91,37 @@ impl Storage {
         Ok(merged)
     }
 }
+/// What a deletion took of one class of data, over all the identities it covers.
+#[derive(Default)]
+struct Deleted {
+    range: Option<(i64, i64)>,
+    items: u64,
+}
+
+impl Deleted {
+    fn span(&mut self, (start, end): (Option<i64>, Option<i64>)) {
+        let (Some(start), Some(end)) = (start, end) else {
+            return;
+        };
+        self.range = Some(self.range.map_or((start, end), |(first, last)| {
+            (first.min(start), last.max(end))
+        }));
+    }
+
+    /// Disclose it, as long as anything went.
+    fn record(self, tx: &Transaction<'_>, data_class: &str) -> Result<()> {
+        if let (Some((start, end)), 1..) = (self.range, self.items) {
+            tx.execute(
+                "INSERT INTO data_availability(
+                    data_class, status, started_utc_ms, ended_utc_ms, reason, item_count
+                 ) VALUES (?1, 'cleaned', ?2, ?3, 'user_deleted', ?4)",
+                params![data_class, start, end, self.items as i64],
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Cut back to `start..end` (?1, ?2) the rows of `table` that `owner` picks
 /// and that cross exactly one edge, moving monotonic time by as much. A row
 /// still open crosses the end.
@@ -374,24 +408,52 @@ impl Applications<'_> {
         let tx =
             Transaction::new_unchecked(&self.storage.connection, TransactionBehavior::Immediate)?;
         let mut rows = 0;
-        for member in members {
-            let range=tx.query_row("SELECT MIN(opened_utc_ms),MAX(COALESCE(closed_utc_ms,?2)) FROM window_instances WHERE application_identity=?1",params![member,now],|r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))?;
-            rows+=tx.execute("DELETE FROM window_state_intervals WHERE window_instance_id IN (SELECT instance_id FROM window_instances WHERE application_identity=?)",[&member])? as u64;
-            for (table, column) in [
-                ("window_instances", "application_identity"),
-                ("tray_background_intervals", "application_identity"),
-                ("input_minute_buckets", "focused_application_identity"),
-                ("application_metadata_revisions", "application_identity"),
-                ("application_category_assignments", "application_identity"),
-                ("applications", "identity"),
+        // What is recorded as deleted: from when until when, and how many items.
+        let mut activity = Deleted::default();
+        let mut input = Deleted::default();
+        for member in &members {
+            let execute =
+                |sql: &str| -> rusqlite::Result<u64> { Ok(tx.execute(sql, [member])? as u64) };
+            for (table, began, ended) in [
+                ("window_instances", "opened_utc_ms", "closed_utc_ms"),
+                (
+                    "tray_background_intervals",
+                    "started_utc_ms",
+                    "ended_utc_ms",
+                ),
             ] {
-                rows +=
-                    tx.execute(&format!("DELETE FROM {table} WHERE {column}=?"), [&member])? as u64;
+                activity.span(tx.query_row(
+                    &format!(
+                        "SELECT MIN({began}), MAX({ended}) FROM {table}
+                         WHERE application_identity = ?1"
+                    ),
+                    [member],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?);
             }
-            if let (Some(start), Some(end)) = range {
-                for category in ["activity", "input"] {
-                    tx.execute("INSERT INTO data_availability(data_class,status,started_utc_ms,ended_utc_ms,reason,item_count) VALUES(?,'cleaned',?,?,'user_deleted',?)",params![category,start,end,rows as i64])?;
-                }
+            input.span(tx.query_row(
+                "SELECT MIN(minute_started_utc_ms), MAX(minute_started_utc_ms) + 60000
+                 FROM input_minute_buckets WHERE focused_application_identity = ?1",
+                [member],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?);
+            activity.items += execute(
+                "DELETE FROM window_state_intervals WHERE window_instance_id IN (
+                    SELECT instance_id FROM window_instances WHERE application_identity = ?1)",
+            )?;
+            activity.items +=
+                execute("DELETE FROM window_instances WHERE application_identity = ?1")?;
+            activity.items +=
+                execute("DELETE FROM tray_background_intervals WHERE application_identity = ?1")?;
+            input.items += execute(
+                "DELETE FROM input_minute_buckets WHERE focused_application_identity = ?1",
+            )?;
+            for about in [
+                "DELETE FROM application_metadata_revisions WHERE application_identity = ?1",
+                "DELETE FROM application_category_assignments WHERE application_identity = ?1",
+                "DELETE FROM applications WHERE identity = ?1",
+            ] {
+                rows += execute(about)?;
             }
             // Batches still on their way from the collector, such as the input of
             // the minute in progress, stay deleted as they arrive.
@@ -402,6 +464,9 @@ impl Applications<'_> {
                 )?;
             }
         }
+        rows += activity.items + input.items;
+        activity.record(&tx, "activity")?;
+        input.record(&tx, "input")?;
         tx.commit()?;
         drop(scrub);
         self.storage.scrub_after_user_deletion();
@@ -478,10 +543,12 @@ impl Applications<'_> {
                 params![member, start, end],
             )?;
         }
-        for (category, count) in [("activity", rows), ("input", input_rows)] {
-            if count > 0 {
-                tx.execute("INSERT INTO data_availability(data_class,status,started_utc_ms,ended_utc_ms,reason,item_count) VALUES(?,'cleaned',?,?,'user_deleted',?)",params![category,start,end,count as i64])?;
+        for (category, items) in [("activity", rows), ("input", input_rows)] {
+            Deleted {
+                range: Some((start, end)),
+                items,
             }
+            .record(&tx, category)?;
         }
         tx.commit()?;
         drop(scrub);
@@ -545,6 +612,12 @@ impl Input<'_> {
     }
 }
 
+const SYSTEM_BETWEEN_QUERY: &str = "SELECT kind, started_utc_ms, ended_utc_ms
+     FROM system_intervals WHERE ended_utc_ms > ?1 AND +started_utc_ms < ?2
+     ORDER BY +started_utc_ms";
+const SYSTEM_TOTALS_QUERY: &str = "SELECT kind, started_utc_ms, ended_utc_ms
+     FROM system_intervals WHERE ended_utc_ms > ?1 AND +started_utc_ms < ?2";
+
 impl Timeline<'_> {
     /// When the earliest retained system state or instant began.
     pub fn earliest_system_utc_ms(&self) -> Result<Option<i64>> {
@@ -562,7 +635,7 @@ impl Timeline<'_> {
         start: i64,
         end: i64,
     ) -> Result<Vec<(String, i64, i64)>> {
-        let mut s = self.storage.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE started_utc_ms<?2 AND ended_utc_ms>?1 ORDER BY started_utc_ms")?;
+        let mut s = self.storage.connection.prepare(SYSTEM_BETWEEN_QUERY)?;
         let rows = s.query_map(params![start, end], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -585,7 +658,7 @@ impl Timeline<'_> {
 
     pub fn system_totals(&self, start: i64, end: i64) -> Result<BTreeMap<String, u64>> {
         let mut intervals = BTreeMap::<String, Vec<(i64, i64)>>::new();
-        let mut s=self.storage.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE started_utc_ms<?2 AND ended_utc_ms>?1")?;
+        let mut s = self.storage.connection.prepare(SYSTEM_TOTALS_QUERY)?;
         for row in s.query_map(params![start, end], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -915,7 +988,10 @@ mod tests {
             2
         );
         assert_eq!(opened(&s), Some((4000, 4000)));
-        assert_eq!(s.timeline().coverage(5000, 7000).unwrap().0, 0);
+        // The deletion is disclosed, but that time was observed all the same.
+        let (covered, gaps) = s.timeline().coverage(5000, 7000).unwrap();
+        assert_eq!(covered, 1000);
+        assert!(gaps.iter().any(|gap| gap.reason == "user_deleted"));
         // What lies wholly inside goes.
         s.applications()
             .delete_activity_between(id, 500, 8000)
@@ -1187,7 +1263,14 @@ mod tests {
                 .is_empty()
         );
         assert!(s.collection().policy().unwrap().input.contains(id));
-        assert_eq!(s.timeline().coverage(1000, 6000).unwrap().0, 0);
+        let (covered, gaps) = s.timeline().coverage(1000, 6000).unwrap();
+        assert_eq!(covered, 5000);
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| (gap.data_class.as_str(), gap.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [("activity", "user_deleted")]
+        );
         s.maintenance().verify_integrity().unwrap();
     }
     #[test]
@@ -1221,5 +1304,76 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn deleting_a_history_discloses_each_class_of_what_went() {
+        let (_dir, s) = fixtures::storage();
+        let id = "path:c:\\private\\editor.exe";
+        let disclosed = |s: &Storage| {
+            s.connection
+                .prepare(
+                    "SELECT data_class, started_utc_ms, ended_utc_ms, item_count
+                     FROM data_availability WHERE reason = 'user_deleted'
+                     ORDER BY availability_id",
+                )
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        // Merged with one that has only a tray interval and input, both outside
+        // the time the window was open.
+        let other = "path:c:\\private\\helper.exe";
+        s.connection
+            .execute_batch(&format!(
+                "INSERT INTO applications VALUES ('{other}', 1, 500, 200000);
+                 INSERT INTO tray_background_intervals(
+                    application_identity, process_id, process_started_at_100ns,
+                    started_utc_ms, started_monotonic_ms, start_run_id, start_sequence,
+                    ended_utc_ms, ended_monotonic_ms)
+                    VALUES ('{other}', 1, 1, 500, 500, x'{run}', 90, 9000, 9000);
+                 INSERT INTO input_minute_buckets(
+                    minute_started_utc_ms, timezone_offset_minutes, local_date,
+                    focused_application_identity, keyboard_count, left_click_count,
+                    middle_click_count, right_click_count)
+                    VALUES (60000, 0, '1970-01-01', '{other}', 1, 0, 0, 0),
+                           (120000, 0, '1970-01-01', '{other}', 1, 0, 0, 0);",
+                run = "01".repeat(16)
+            ))
+            .unwrap();
+        s.applications().set_merge(id, other, true).unwrap();
+        s.applications().delete_history(id).unwrap();
+        // A window and its state, and the tray interval; the two minutes.
+        assert_eq!(
+            disclosed(&s),
+            [
+                ("activity".to_owned(), 500, 9000, 3),
+                ("input".to_owned(), 60_000, 180_000, 2),
+            ]
+        );
+        // With nothing left, nothing more is said to have gone.
+        s.applications().delete_history(id).unwrap();
+        assert_eq!(disclosed(&s).len(), 2);
+    }
+
+    #[test]
+    fn system_intervals_are_read_by_when_they_end() {
+        let (_dir, s) = fixtures::storage();
+        for query in [SYSTEM_BETWEEN_QUERY, SYSTEM_TOTALS_QUERY] {
+            fixtures::assert_reads_through(
+                &s,
+                query,
+                &["system_intervals_by_end (ended_utc_ms>?)"],
+            );
+        }
     }
 }

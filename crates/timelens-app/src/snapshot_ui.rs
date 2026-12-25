@@ -575,10 +575,13 @@ fn update_snapshot_policy(actions: &Actions, update: fn(&mut SnapshotPolicy, i32
         true,
         move |storage| {
             let mut policy = storage.snapshots().policy()?;
+            let before = storage.maintenance().retained_days()?;
             update(&mut policy, value);
             storage.snapshots().set_policy(policy, unix_time_ms())?;
             snapshot::wake_scheduler();
-            storage.maintenance().apply_retention(unix_time_ms())?;
+            storage
+                .maintenance()
+                .apply_changed_retention(before, unix_time_ms())?;
             Ok(())
         },
         |result| match result {
