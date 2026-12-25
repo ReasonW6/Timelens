@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    Categories, Refusal, Result, Storage, StorageError, collection::merge_group,
-    timeline::clipped_interval, unix_time_ms,
+    Categories, Refusal, Result, Storage, StorageError, collection::merge_group, timeline::Reach,
+    unix_time_ms,
 };
 
 /// A user label for applications, such as Work.
@@ -50,6 +50,20 @@ pub type FocusSpans = BTreeMap<String, Vec<(i64, i64)>>;
 pub const CATEGORY_COLORS: u32 = 10;
 /// The longest category name, in characters.
 pub const CATEGORY_NAME_LIMIT: usize = 40;
+
+// Read by when they end, as the timeline's states are.
+const FOCUSED_SPANS_QUERY: &str =
+    "SELECT instances.application_identity, states.started_utc_ms, states.ended_utc_ms
+     FROM window_state_intervals AS states
+     CROSS JOIN window_instances AS instances
+       ON instances.instance_id = states.window_instance_id
+     WHERE states.ended_utc_ms > ?1 AND +states.started_utc_ms < ?2 AND states.focused
+     UNION ALL
+     SELECT instances.application_identity, states.started_utc_ms, NULL
+     FROM window_state_intervals AS states
+     CROSS JOIN window_instances AS instances
+       ON instances.instance_id = states.window_instance_id
+     WHERE states.ended_utc_ms IS NULL AND +states.started_utc_ms < ?2 AND states.focused";
 
 /// A folder as rules keep it: backslashes, lowercase, no trailing separator.
 pub fn normalize_folder(folder: &str) -> Option<String> {
@@ -398,21 +412,17 @@ impl Categories<'_> {
         let hidden = self.storage.system_component_identities()?;
         let edges = self.storage.merge_edges()?;
         let mut roots = BTreeMap::<String, String>::new();
-        let mut statement = self.storage.connection.prepare(
-            "SELECT instances.application_identity, states.started_utc_ms,
-                    COALESCE(states.ended_utc_ms, ?2)
-             FROM window_state_intervals AS states
-             JOIN window_instances AS instances
-               ON instances.instance_id = states.window_instance_id
-             WHERE states.focused
-               AND states.started_utc_ms < ?2
-               AND COALESCE(states.ended_utc_ms, ?2) > ?1",
-        )?;
+        let reach = Reach {
+            start,
+            end,
+            observed: self.storage.observed_until()?,
+        };
+        let mut statement = self.storage.connection.prepare(FOCUSED_SPANS_QUERY)?;
         let rows = statement.query_map(params![start, end], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(2)?,
             ))
         })?;
         for row in rows {
@@ -420,7 +430,9 @@ impl Categories<'_> {
             if hidden.contains(&identity) {
                 continue;
             }
-            let (started, ended) = clipped_interval(started, ended, start, end);
+            let Some(((started, ended), _)) = reach.clip(started, ended) else {
+                continue;
+            };
             if ended <= started {
                 continue;
             }
@@ -763,5 +775,18 @@ mod tests {
     fn ids(s: &Storage) -> [i64; 5] {
         let categories = s.categories().list().unwrap();
         std::array::from_fn(|i| categories[i].id)
+    }
+
+    #[test]
+    fn focused_spans_are_read_by_when_they_end() {
+        let (_dir, s) = fixtures::storage();
+        fixtures::assert_reads_through(
+            &s,
+            FOCUSED_SPANS_QUERY,
+            &[
+                "window_states_by_end (ended_utc_ms>?)",
+                "window_states_by_end (ended_utc_ms=?",
+            ],
+        );
     }
 }

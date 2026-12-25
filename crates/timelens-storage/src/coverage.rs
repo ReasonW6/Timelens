@@ -2,7 +2,7 @@
 
 use rusqlite::params;
 
-use super::{Result, Timeline};
+use super::{Result, StorageError, Timeline};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoverageGap {
@@ -12,9 +12,23 @@ pub struct CoverageGap {
     pub reason: String,
 }
 
+const MISSING_DATA_QUERY: &str = "SELECT data_class, started_utc_ms, ended_utc_ms, reason
+     FROM data_availability WHERE ended_utc_ms > ?1 AND +started_utc_ms < ?2";
+const UNOBSERVED_SYSTEM_QUERY: &str = "SELECT kind, started_utc_ms, ended_utc_ms
+     FROM system_intervals
+     WHERE kind IN ('global_pause', 'privacy_exclusion', 'session_disconnected',
+                    'secure_desktop', 'clock_discontinuity')
+       AND ended_utc_ms > ?1 AND +started_utc_ms < ?2";
+
 impl Timeline<'_> {
     /// How much of the range was observed, and every interval with missing data.
+    /// What the user deleted of one application is listed, but the range counts as
+    /// observed: the others' records of that time are all there, and which one it
+    /// was is not kept.
     pub fn coverage(&self, start: i64, end: i64) -> Result<(u64, Vec<CoverageGap>)> {
+        if end <= start {
+            return Err(StorageError::InvalidRequest("coverage range is invalid"));
+        }
         let mut observed = self.storage.connection.prepare("SELECT first_observed_utc_ms,last_observed_utc_ms FROM collector_runs WHERE first_observed_utc_ms<?2 AND last_observed_utc_ms>?1")?;
         let mut intervals = observed
             .query_map(params![start, end], |r| {
@@ -53,7 +67,7 @@ impl Timeline<'_> {
                 reason: "unobserved".into(),
             });
         }
-        let mut gaps = self.storage.connection.prepare("SELECT data_class,started_utc_ms,ended_utc_ms,reason FROM data_availability WHERE started_utc_ms<?2 AND ended_utc_ms>?1")?;
+        let mut gaps = self.storage.connection.prepare(MISSING_DATA_QUERY)?;
         for row in gaps.query_map(params![start, end], |r| {
             Ok(CoverageGap {
                 data_class: r.get(0)?,
@@ -64,7 +78,7 @@ impl Timeline<'_> {
         })? {
             missing.push(row?);
         }
-        let mut system=self.storage.connection.prepare("SELECT kind,started_utc_ms,ended_utc_ms FROM system_intervals WHERE kind IN ('global_pause','privacy_exclusion','session_disconnected','secure_desktop','clock_discontinuity') AND started_utc_ms<?2 AND ended_utc_ms>?1")?;
+        let mut system = self.storage.connection.prepare(UNOBSERVED_SYSTEM_QUERY)?;
         for row in system.query_map(params![start, end], |r| {
             Ok(CoverageGap {
                 data_class: "activity".into(),
@@ -77,7 +91,7 @@ impl Timeline<'_> {
         }
         let uncovered = missing
             .iter()
-            .filter(|g| g.data_class == "activity")
+            .filter(|g| g.data_class == "activity" && g.reason != "user_deleted")
             .map(|g| (g.started_utc_ms, g.ended_utc_ms))
             .collect::<Vec<_>>();
         Ok((
@@ -85,5 +99,37 @@ impl Timeline<'_> {
                 - super::timeline::union_duration_ms(&uncovered).min((end - start) as u64),
             missing,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+
+    #[test]
+    fn a_range_that_ends_before_it_starts_is_turned_down() {
+        let (_dir, s) = fixtures::storage();
+        for end in [2_000, 1_000] {
+            assert!(matches!(
+                s.timeline().coverage(2_000, end),
+                Err(StorageError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_data_is_read_by_when_it_ends() {
+        let (_dir, s) = fixtures::storage();
+        fixtures::assert_reads_through(
+            &s,
+            MISSING_DATA_QUERY,
+            &["data_availability_by_end (ended_utc_ms>?)"],
+        );
+        fixtures::assert_reads_through(
+            &s,
+            UNOBSERVED_SYSTEM_QUERY,
+            &["system_intervals_by_end (ended_utc_ms>?)"],
+        );
     }
 }

@@ -25,6 +25,7 @@ use super::{
         KEY_FILE, KeyInUse, key_in_use, load_key, pending_key_path, random_key, settle_pending_key,
         store_pending_key,
     },
+    retention_clock::Readings,
     snapshot_container::SnapshotWrite,
     staging::remove_file_if_present,
 };
@@ -57,6 +58,27 @@ pub struct ClearReport {
     pub deleted_rows: u64,
     /// Whether the collector went back to recording. The data is gone either way.
     pub collector_resumed: bool,
+}
+
+/// How many days each kind of record is kept; none keeps it for good.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedDays {
+    activity: Option<u32>,
+    snapshots: Option<u32>,
+}
+
+/// The times one cleanup goes by.
+#[derive(Clone, Copy)]
+struct RetentionClock {
+    /// What the clock says.
+    now: i64,
+    /// When activity and input kept for some days are that old, and when snapshots
+    /// are. A routine cleanup may still be catching up with the clock.
+    activity: i64,
+    snapshots: i64,
+    /// Past anything recorded so far. The space limit takes the oldest there is
+    /// whatever the clock says, but nothing after this.
+    latest: i64,
 }
 
 /// What clearing all data empties, children before their parents.
@@ -133,17 +155,56 @@ impl Maintenance<'_> {
 
     /// Apply the retention policies. Space freed by a routine cleanup is left
     /// for reuse until enough of it is free to be worth repacking the database.
+    /// A clock found out of step deletes a day's worth, and a day more each hour,
+    /// until it has kept to its new time for a day; then all that is past its days
+    /// goes at once (see `retention_clock`).
     pub fn apply_retention(&self, now_utc_ms: i64) -> Result<RetentionReport> {
-        self.retention(now_utc_ms, false)
+        let clock = self.storage.retention_clock(now_utc_ms, uptime_ms())?;
+        self.retention(clock, false)
+    }
+
+    /// How long records are kept now, for `apply_changed_retention`.
+    pub fn retained_days(&self) -> Result<RetainedDays> {
+        Ok(RetainedDays {
+            activity: self.retention_policy()?.days,
+            snapshots: self.storage.snapshots().policy()?.retention_days,
+        })
+    }
+
+    /// Apply the retention policies after the user changed them. A kind of record
+    /// now kept for fewer days than `before` goes by the clock as it is, as the user
+    /// was told what goes at once. All else, such as one kept for longer, goes as in
+    /// a routine cleanup: nobody agreed to lose more of it, and the clock may be wrong.
+    pub fn apply_changed_retention(
+        &self,
+        before: RetainedDays,
+        now_utc_ms: i64,
+    ) -> Result<RetentionReport> {
+        let after = self.retained_days()?;
+        let mut clock = self.storage.retention_clock(now_utc_ms, uptime_ms())?;
+        if shortened(before.activity, after.activity) {
+            clock.activity = now_utc_ms;
+        }
+        if shortened(before.snapshots, after.snapshots) {
+            clock.snapshots = now_utc_ms;
+        }
+        self.retention(clock, false)
     }
 
     /// Apply the retention policies and, when anything was removed, repack the
-    /// database to return the freed space, as when the user runs a cleanup.
+    /// database to return the freed space, as when the user runs a cleanup. It goes
+    /// by the clock as it is.
     pub fn apply_retention_and_compact(&self, now_utc_ms: i64) -> Result<RetentionReport> {
-        self.retention(now_utc_ms, true)
+        let clock = RetentionClock {
+            now: now_utc_ms,
+            activity: now_utc_ms,
+            snapshots: now_utc_ms,
+            latest: now_utc_ms,
+        };
+        self.retention(clock, true)
     }
 
-    fn retention(&self, now_utc_ms: i64, repack: bool) -> Result<RetentionReport> {
+    fn retention(&self, clock: RetentionClock, repack: bool) -> Result<RetentionReport> {
         let before_changes = self.storage.connection.total_changes();
         let policy = self.retention_policy()?;
         // Fold the WAL back first so the released-bytes figure does not count log
@@ -154,10 +215,12 @@ impl Maintenance<'_> {
         let mut outcome = CleanupOutcome::default();
         let activity_cutoff = policy
             .days
-            .map(|days| now_utc_ms.saturating_sub(i64::from(days) * 86_400_000));
+            .map(|days| clock.activity.saturating_sub(i64::from(days) * 86_400_000));
         // Every timeline record removed below ends before the latest cutoff used.
         let mut pruned_before = activity_cutoff;
-        let snapshots = self.storage.apply_snapshot_day_retention(now_utc_ms)?;
+        let snapshots = self
+            .storage
+            .apply_snapshot_day_retention(clock.snapshots, clock.now)?;
         outcome.report.snapshot_items = snapshots.snapshot_items;
         outcome.report.released_bytes = snapshots.released_bytes;
         if let Some(cutoff) = activity_cutoff {
@@ -167,7 +230,7 @@ impl Maintenance<'_> {
         // within moments; a day later nothing more will.
         self.storage.connection.execute(
             "DELETE FROM deleted_application_stretches WHERE ended_utc_ms < ?1",
-            params![now_utc_ms.saturating_sub(86_400_000)],
+            params![clock.activity.saturating_sub(86_400_000)],
         )?;
 
         let mut compacted = false;
@@ -180,7 +243,7 @@ impl Maintenance<'_> {
             let Some(oldest) = oldest_detail_timestamp(&self.storage.connection)? else {
                 break;
             };
-            let cutoff = oldest.saturating_add(86_400_000).min(now_utc_ms);
+            let cutoff = oldest.saturating_add(86_400_000).min(clock.latest);
             pruned_before = pruned_before.max(Some(cutoff));
             let removed = self.storage.cleanup_before(cutoff, "retention_space")?;
             if removed.report.activity_items == 0 && removed.report.input_items == 0 {
@@ -383,6 +446,43 @@ impl Maintenance<'_> {
 }
 
 impl Storage {
+    /// The times a routine cleanup goes by, with the clock at `now_utc_ms` and the
+    /// computer on for `uptime_ms`.
+    fn retention_clock(&self, now_utc_ms: i64, uptime_ms: i64) -> Result<RetentionClock> {
+        let stored = self.connection.query_row(
+            "SELECT retention_clock_utc_ms, retention_doubted_utc_ms
+             FROM storage_checks WHERE id = 1",
+            [],
+            |row| {
+                Ok(Readings {
+                    trusted: row.get(0)?,
+                    doubted: row.get(1)?,
+                })
+            },
+        )?;
+        let mut readings = stored;
+        let mut watch = self.clock_watch.get();
+        let expiry = watch.read(&mut readings, now_utc_ms, uptime_ms);
+        if readings != stored {
+            let before = self.connection.total_changes();
+            self.connection.execute(
+                "UPDATE storage_checks
+                 SET retention_clock_utc_ms = ?1, retention_doubted_utc_ms = ?2 WHERE id = 1",
+                params![readings.trusted, readings.doubted],
+            )?;
+            self.timeline_cache
+                .borrow_mut()
+                .unchanged_write(before, self.connection.total_changes());
+        }
+        self.clock_watch.set(watch);
+        Ok(RetentionClock {
+            now: now_utc_ms,
+            activity: expiry,
+            snapshots: expiry,
+            latest: readings.trusted.max(Some(now_utc_ms)).unwrap_or(now_utc_ms),
+        })
+    }
+
     /// The key file, with no earlier change of the key left unfinished: until that
     /// is over, its pending file may hold the only key that opens the database, and
     /// another change would write over it.
@@ -539,16 +639,15 @@ impl Storage {
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         let activity_started = transaction.query_row(
             "SELECT MIN(value) FROM (
-                SELECT ended_utc_ms AS value FROM window_state_intervals
-                 WHERE ended_utc_ms IS NOT NULL AND ended_utc_ms < ?1
+                SELECT MIN(started_utc_ms) AS value FROM window_state_intervals
+                 WHERE ended_utc_ms < ?1
                 UNION ALL
-                SELECT closed_utc_ms FROM window_instances
-                 WHERE closed_utc_ms IS NOT NULL AND closed_utc_ms < ?1
+                SELECT MIN(opened_utc_ms) FROM window_instances WHERE closed_utc_ms < ?1
                 UNION ALL
-                SELECT ended_utc_ms FROM tray_background_intervals
-                 WHERE ended_utc_ms IS NOT NULL AND ended_utc_ms < ?1
+                SELECT MIN(started_utc_ms) FROM tray_background_intervals
+                 WHERE ended_utc_ms < ?1
                 UNION ALL
-                SELECT started_utc_ms FROM system_intervals WHERE ended_utc_ms < ?1
+                SELECT MIN(started_utc_ms) FROM system_intervals WHERE ended_utc_ms < ?1
              )",
             params![cutoff_utc_ms],
             |row| row.get::<_, Option<i64>>(0),
@@ -563,12 +662,12 @@ impl Storage {
         let mut activity_items = 0_u64;
         activity_items += transaction.execute(
             "DELETE FROM window_state_intervals
-             WHERE ended_utc_ms IS NOT NULL AND ended_utc_ms < ?1",
+             WHERE ended_utc_ms < ?1",
             params![cutoff_utc_ms],
         )? as u64;
         activity_items += transaction.execute(
             "DELETE FROM window_instances
-             WHERE closed_utc_ms IS NOT NULL AND closed_utc_ms < ?1
+             WHERE closed_utc_ms < ?1
                AND NOT EXISTS (
                    SELECT 1 FROM window_state_intervals
                    WHERE window_instance_id = window_instances.instance_id
@@ -577,7 +676,7 @@ impl Storage {
         )? as u64;
         activity_items += transaction.execute(
             "DELETE FROM tray_background_intervals
-             WHERE ended_utc_ms IS NOT NULL AND ended_utc_ms < ?1",
+             WHERE ended_utc_ms < ?1",
             params![cutoff_utc_ms],
         )? as u64;
         // Lock, sleep, exclusion and disconnect periods are activity history too.
@@ -632,6 +731,19 @@ impl Storage {
             availability_ids,
         })
     }
+}
+
+/// Whether a kind of record is kept for fewer days than before.
+fn shortened(before: Option<u32>, after: Option<u32>) -> bool {
+    after.is_some_and(|after| before.is_none_or(|before| after < before))
+}
+
+/// Milliseconds since the computer started, those it slept included as far as Windows
+/// can tell (see `retention_clock`).
+fn uptime_ms() -> i64 {
+    // SAFETY: takes nothing and cannot fail.
+    let uptime = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    i64::try_from(uptime).unwrap_or(i64::MAX)
 }
 
 /// Free space that always makes a repack worthwhile.
@@ -733,18 +845,15 @@ fn oldest_detail_timestamp(connection: &Connection) -> Result<Option<i64>> {
     connection
         .query_row(
             "SELECT MIN(value) FROM (
-                SELECT ended_utc_ms AS value FROM window_state_intervals
-                 WHERE ended_utc_ms IS NOT NULL
+                SELECT MIN(ended_utc_ms) AS value FROM window_state_intervals
                 UNION ALL
-                SELECT closed_utc_ms FROM window_instances
-                 WHERE closed_utc_ms IS NOT NULL
+                SELECT MIN(closed_utc_ms) FROM window_instances
                 UNION ALL
-                SELECT ended_utc_ms FROM tray_background_intervals
-                 WHERE ended_utc_ms IS NOT NULL
+                SELECT MIN(ended_utc_ms) FROM tray_background_intervals
                 UNION ALL
-                SELECT minute_started_utc_ms FROM input_minute_buckets
+                SELECT MIN(minute_started_utc_ms) FROM input_minute_buckets
                 UNION ALL
-                SELECT ended_utc_ms FROM system_intervals
+                SELECT MIN(ended_utc_ms) FROM system_intervals
              )",
             [],
             |row| row.get(0),
@@ -798,7 +907,9 @@ mod tests {
         fixtures::{self, event_batch, window_event},
         keys::PENDING_KEY_FILE,
         portable::table_names,
+        snapshot_container::tests::{request, store_on_day},
     };
+    use chrono::{Local, TimeZone};
     use std::fs;
     use timelens_ipc::{
         CollectorEvent, InputMinute, PhysicalKeyCount, WindowTransitionKind, collector_event,
@@ -1530,5 +1641,297 @@ mod tests {
         assert!(report.deleted_rows > 0);
         assert!(!report.collector_resumed);
         assert_eq!(count(&storage, "window_instances"), 0);
+    }
+
+    #[test]
+    fn a_cleanup_is_recorded_from_where_what_it_removed_began() {
+        // The editor window is open from 1000 to 6000.
+        let (_dir, storage) = fixtures::storage();
+        storage
+            .maintenance()
+            .set_retention_policy(RetentionPolicy {
+                days: Some(1),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+        let end = 86_400_000 + 7_000;
+        storage.maintenance().apply_retention(end).unwrap();
+        let cleaned: (i64, i64) = storage
+            .connection
+            .query_row(
+                "SELECT started_utc_ms, ended_utc_ms FROM data_availability
+                 WHERE status = 'cleaned' AND data_class = 'activity'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cleaned, (1_000, 7_000));
+        // So none of the time it took counts as observed with nothing going on.
+        assert_eq!(storage.timeline().coverage(1_000, 6_000).unwrap().0, 0);
+
+        // The same for the states of a window that is still open and stays.
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![
+                    window_event(WindowTransitionKind::Opened, 1_000, 10, true, true),
+                    window_event(WindowTransitionKind::Updated, 6_000, 5_010, true, false),
+                ],
+            ))
+            .unwrap();
+        storage.cleanup_before(7_000, "retention_time").unwrap();
+        let started: i64 = storage
+            .connection
+            .query_row(
+                "SELECT started_utc_ms FROM data_availability WHERE status = 'cleaned'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 1_000);
+    }
+
+    const DAY: i64 = 86_400_000;
+    const FIRST_DAY: i64 = 1_699_999_980_000;
+
+    /// A minute of input on each of thirty days, kept for thirty.
+    fn thirty_days(directory: &Path) -> Storage {
+        let storage = Storage::open(directory).unwrap();
+        storage
+            .maintenance()
+            .set_retention_policy(RetentionPolicy {
+                days: Some(30),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+        for day in 0..30 {
+            storage
+                .connection
+                .execute(
+                    "INSERT INTO input_minute_buckets(
+                        minute_started_utc_ms, timezone_offset_minutes, local_date,
+                        focused_application_identity, keyboard_count, left_click_count,
+                        middle_click_count, right_click_count
+                     ) VALUES (?1, 0, '2023-11-14', NULL, 1, 0, 0, 0)",
+                    params![FIRST_DAY + day * DAY],
+                )
+                .unwrap();
+        }
+        storage
+    }
+
+    fn minutes_left(storage: &Storage) -> i64 {
+        storage
+            .connection
+            .query_row("SELECT COUNT(*) FROM input_minute_buckets", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// The time routine cleanups last went by.
+    fn recorded_clock(storage: &Storage) -> Option<i64> {
+        storage
+            .connection
+            .query_row(
+                "SELECT retention_clock_utc_ms FROM storage_checks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    const HOUR: i64 = 3_600_000;
+
+    /// A routine cleanup with the computer on for `uptime`.
+    fn clean(storage: &Storage, now: i64, uptime: i64) -> RetentionReport {
+        let clock = storage.retention_clock(now, uptime).unwrap();
+        storage.maintenance().retention(clock, false).unwrap()
+    }
+
+    #[test]
+    fn a_clock_set_far_ahead_does_not_delete_everything_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        clean(&storage, now, 0);
+        assert_eq!(minutes_left(&storage), 30);
+        // A year ahead, by mistake: a day goes, and one more each hour.
+        for (hours, left) in [(0, 29), (0, 29), (1, 28), (2, 27)] {
+            clean(&storage, now + 365 * DAY + hours * HOUR, hours * HOUR);
+            assert_eq!(minutes_left(&storage), left);
+        }
+        // Jumping again gives it no more.
+        clean(&storage, now + 400 * DAY, 2 * HOUR);
+        assert_eq!(minutes_left(&storage), 27);
+        // Set right, what is left goes when it is that old.
+        clean(&storage, now + 3 * HOUR, 3 * HOUR);
+        assert_eq!(minutes_left(&storage), 27);
+        assert_eq!(recorded_clock(&storage), Some(now + 3 * HOUR));
+    }
+
+    #[test]
+    fn a_clock_that_held_for_a_day_is_gone_by_after_a_restart_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        clean(&storage, now, 0);
+        // Back after ten days, with the app started anew a day later.
+        let back = now + 10 * DAY;
+        clean(&storage, back, HOUR);
+        assert_eq!(minutes_left(&storage), 29);
+        drop(storage);
+        let storage = Storage::open(directory.path()).unwrap();
+        clean(&storage, back + DAY, HOUR);
+        assert_eq!(minutes_left(&storage), 19);
+        assert_eq!(recorded_clock(&storage), Some(back + DAY));
+    }
+
+    #[test]
+    fn a_cleanup_while_the_clock_is_behind_changes_nothing_for_later_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = thirty_days(directory.path());
+        let now = FIRST_DAY + 30 * DAY;
+        clean(&storage, now, 0);
+        for behind in [now - 365 * DAY, now - DAY] {
+            clean(&storage, behind, 0);
+            storage
+                .maintenance()
+                .apply_retention_and_compact(behind)
+                .unwrap();
+            assert_eq!(minutes_left(&storage), 30);
+            assert_eq!(recorded_clock(&storage), Some(now));
+        }
+        // Set right, it goes by the clock at once.
+        clean(&storage, now + DAY, DAY);
+        assert_eq!(minutes_left(&storage), 29);
+        assert_eq!(recorded_clock(&storage), Some(now + DAY));
+    }
+
+    #[test]
+    fn the_space_limit_holds_whatever_the_clock_says() {
+        // Years behind, and further ahead than a cleanup goes at once.
+        for wrong in [-3 * 365 * DAY, 3 * 365 * DAY] {
+            let directory = tempfile::tempdir().unwrap();
+            let (storage, kept) = fragmented_storage(directory.path());
+            let now = FRAGMENTED_START + 4 * DAY;
+            storage.maintenance().apply_retention(now).unwrap();
+            assert_eq!(minutes_left(&storage), kept);
+            let limit = 1024 * 1024;
+            storage
+                .maintenance()
+                .set_retention_policy(RetentionPolicy {
+                    days: None,
+                    max_bytes: limit,
+                })
+                .unwrap();
+            assert!(storage.live_database_bytes().unwrap() > limit);
+            storage.maintenance().apply_retention(now + wrong).unwrap();
+            assert!(database_files_bytes(storage.database_path()) <= limit);
+        }
+    }
+
+    #[test]
+    fn only_what_is_kept_for_less_goes_by_the_clock_at_once() {
+        // The clock is ten days ahead of the last cleanup: how many days of activity
+        // and snapshots were kept and now are, and the days of each left after it.
+        let day = Some;
+        let month = (day(30), day(30));
+        for (kept, (activity, snapshots), minutes, images) in [
+            (month, (day(20), day(30)), 10, 29),
+            (month, (day(30), day(20)), 29, 10),
+            (month, (day(20), day(20)), 10, 10),
+            ((None, None), (day(20), None), 10, 30),
+            ((None, None), (None, day(20)), 30, 10),
+            // Kept as long, longer or for good, nothing more goes at once.
+            (month, month, 29, 29),
+            (month, (day(31), day(30)), 30, 29),
+            (month, (day(30), day(31)), 29, 30),
+            (month, (None, day(30)), 30, 29),
+            (month, (day(30), None), 29, 30),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = thirty_days(directory.path());
+            // Noon, so that a day of time off moves the local day on by one.
+            let now = Local
+                .with_ymd_and_hms(2023, 12, 14, 12, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis();
+            storage
+                .connection
+                .execute("DELETE FROM input_minute_buckets", [])
+                .unwrap();
+            let today = Local.timestamp_millis_opt(now).unwrap().date_naive();
+            for ago in 0..30_u8 {
+                let at = now - i64::from(ago) * DAY;
+                storage
+                    .connection
+                    .execute(
+                        "INSERT INTO input_minute_buckets(
+                            minute_started_utc_ms, timezone_offset_minutes, local_date,
+                            focused_application_identity, keyboard_count, left_click_count,
+                            middle_click_count, right_click_count
+                         ) VALUES (?1, 0, '2023-11-14', NULL, 1, 0, 0, 0)",
+                        params![at - at.rem_euclid(60_000) - 60_000],
+                    )
+                    .unwrap();
+                let day = today - chrono::Days::new(ago.into());
+                store_on_day(&storage, &request(at, ago), &day.to_string());
+            }
+            let set = |activity: Option<u32>, snapshots: Option<u32>| {
+                storage
+                    .maintenance()
+                    .set_retention_policy(RetentionPolicy {
+                        days: activity,
+                        ..RetentionPolicy::default()
+                    })
+                    .unwrap();
+                let mut policy = storage.snapshots().policy().unwrap();
+                policy.retention_days = snapshots;
+                storage.snapshots().set_policy(policy, now).unwrap();
+            };
+            set(kept.0, kept.1);
+            storage.maintenance().apply_retention(now).unwrap();
+            assert_eq!(minutes_left(&storage), 30);
+            let before = storage.maintenance().retained_days().unwrap();
+            set(activity, snapshots);
+            storage
+                .maintenance()
+                .apply_changed_retention(before, now + 10 * DAY)
+                .unwrap();
+            let left: i64 = storage
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM snapshot_slots WHERE result = 'success'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                (minutes_left(&storage), left),
+                (minutes, images),
+                "{kept:?} to {activity:?} {snapshots:?}"
+            );
+            // What the user asked for says nothing of whether the clock is right.
+            assert_eq!(recorded_clock(&storage), Some(now));
+        }
+    }
+
+    #[test]
+    fn a_window_finds_its_states_through_an_index_when_it_goes() {
+        let (_dir, storage) = fixtures::storage();
+        fixtures::assert_reads_through(
+            &storage,
+            "DELETE FROM window_instances
+             WHERE closed_utc_ms < ?1 AND NOT EXISTS (
+                SELECT 1 FROM window_state_intervals
+                WHERE window_instance_id = window_instances.instance_id)",
+            &["window_instances_by_end", "window_states_by_instance"],
+        );
     }
 }

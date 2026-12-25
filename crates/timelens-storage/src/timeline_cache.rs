@@ -1,10 +1,9 @@
 //! Bounded, memory-only view cache. Durable storage and its encryption are unchanged.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::Arc,
 };
 
-use rusqlite::params;
 use timelens_ipc::{EventBatch, collector_event};
 
 use super::{
@@ -24,19 +23,24 @@ struct Cached {
     /// automatic ones, which regroup applications already shown.
     edges: Vec<(String, String)>,
     projections: HashMap<String, Projection>,
+    /// How far the collector had watched, as [`Storage::observed_until`] says.
+    observed_until: i64,
     next_boundary: i64,
     dirty: BTreeSet<String>,
     /// Input without an application identity changed only the global counts.
     totals_dirty: bool,
 }
 
+/// What of an application goes on past the end of a view: it, its windows by
+/// their index with whether each is displayed and focused, and its segments.
+/// Time passing alone never moves an index: what goes on ends last already.
 #[derive(Default)]
-struct Projection {
-    opened: bool,
-    displayed: bool,
-    focused: bool,
-    windows: HashMap<usize, (bool, bool)>,
-    segments: HashSet<usize>,
+pub(crate) struct Projection {
+    pub(crate) opened: bool,
+    pub(crate) displayed: bool,
+    pub(crate) focused: bool,
+    pub(crate) windows: Vec<(usize, (bool, bool))>,
+    pub(crate) segments: Vec<usize>,
 }
 
 impl TimelineCache {
@@ -104,7 +108,7 @@ impl TimelineCache {
     }
 }
 
-fn sort_applications(applications: &mut [TimelineApplication]) {
+pub(crate) fn sort_applications(applications: &mut [TimelineApplication]) {
     applications.sort_by(|a, b| {
         b.focused_ms
             .cmp(&a.focused_ms)
@@ -114,177 +118,99 @@ fn sort_applications(applications: &mut [TimelineApplication]) {
 }
 
 impl Cached {
-    fn advance(&mut self, end: i64) {
+    /// Whether moving this view on to `end` only lengthens what goes on in it.
+    fn reaches(&self, end: i64, observed_until: i64) -> bool {
+        let was = self.snapshot.range_ended_utc_ms;
+        if end < was || end >= self.next_boundary {
+            return false;
+        }
+        let was_behind = self.observed_until < was;
+        if was_behind && observed_until != self.observed_until {
+            // What the collector sent since may begin anywhere after its last word.
+            return false;
+        }
+        // An end already known to lie ahead, as after the clock went back, does not
+        // stop where the collector did.
+        !(was_behind || observed_until < end) || self.next_boundary == i64::MAX
+    }
+
+    fn advance(&mut self, end: i64, observed_until: i64) {
         let snapshot = Arc::make_mut(&mut self.snapshot);
-        let delta = end.saturating_sub(snapshot.range_ended_utc_ms) as u64;
+        let reached = end.min(observed_until);
+        let delta = super::timeline::duration_ms(
+            snapshot.range_ended_utc_ms.min(self.observed_until),
+            reached,
+        );
+        self.observed_until = observed_until;
+        snapshot.range_ended_utc_ms = end;
+        if delta == 0 {
+            return;
+        }
         for app in &mut snapshot.applications {
             let Some(p) = self.projections.get(&app.identity) else {
                 continue;
             };
-            let opened = if p.opened { delta } else { 0 };
-            let displayed = if p.displayed { delta } else { 0 };
-            app.opened_ms += opened;
-            app.displayed_ms += displayed;
+            app.opened_ms += if p.opened { delta } else { 0 };
+            app.displayed_ms += if p.displayed { delta } else { 0 };
             app.focused_ms += if p.focused { delta } else { 0 };
             app.background_ms = app.opened_ms.saturating_sub(app.displayed_ms);
-            for (&index, &(visible, focused)) in &p.windows {
+            for &(index, (visible, focused)) in &p.windows {
                 let window = &mut app.windows[index];
-                window.ended_utc_ms = end;
+                window.ended_utc_ms = reached;
                 window.opened_ms += delta;
                 window.displayed_ms += if visible { delta } else { 0 };
                 window.focused_ms += if focused { delta } else { 0 };
                 window.background_ms = window.opened_ms.saturating_sub(window.displayed_ms);
             }
             for &index in &p.segments {
-                app.segments[index].ended_utc_ms = end;
+                app.segments[index].ended_utc_ms = reached;
             }
-            app.segments
-                .sort_unstable_by_key(|s| (s.started_utc_ms, s.ended_utc_ms));
         }
-        snapshot.range_ended_utc_ms = end;
         sort_applications(&mut snapshot.applications);
     }
 }
+
+/// When the next thing already recorded begins or ends, at ?1 or later. Each
+/// branch is one step into an index; an interval that begins then also ends no
+/// earlier, so those are found by their end as well.
+const NEXT_BOUNDARY_QUERY: &str = "SELECT MIN(t) FROM (
+    SELECT MIN(opened_utc_ms) AS t FROM window_instances WHERE opened_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(closed_utc_ms) FROM window_instances WHERE closed_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(started_utc_ms) FROM window_state_intervals
+     WHERE ended_utc_ms >= ?1 AND started_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(started_utc_ms) FROM window_state_intervals
+     WHERE ended_utc_ms IS NULL AND started_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(ended_utc_ms) FROM window_state_intervals WHERE ended_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(started_utc_ms) FROM tray_background_intervals
+     WHERE ended_utc_ms >= ?1 AND started_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(started_utc_ms) FROM tray_background_intervals
+     WHERE ended_utc_ms IS NULL AND started_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(ended_utc_ms) FROM tray_background_intervals WHERE ended_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(minute_started_utc_ms) FROM input_minute_buckets
+     WHERE minute_started_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(minute_started_utc_ms) + 60000 FROM input_minute_buckets
+     WHERE minute_started_utc_ms >= ?1 - 60000
+    UNION ALL
+    SELECT MIN(started_utc_ms) FROM data_availability WHERE started_utc_ms >= ?1
+    UNION ALL
+    SELECT MIN(ended_utc_ms) FROM data_availability WHERE ended_utc_ms >= ?1
+ )";
 
 impl Storage {
     fn timeline_next_boundary(&self, end: i64) -> Result<i64> {
         Ok(self
             .connection
-            .query_row(
-                "SELECT MIN(t) FROM (
-                SELECT opened_utc_ms AS t FROM window_instances UNION ALL
-                SELECT closed_utc_ms FROM window_instances UNION ALL
-                SELECT started_utc_ms FROM window_state_intervals UNION ALL
-                SELECT ended_utc_ms FROM window_state_intervals UNION ALL
-                SELECT started_utc_ms FROM tray_background_intervals UNION ALL
-                SELECT ended_utc_ms FROM tray_background_intervals UNION ALL
-                SELECT minute_started_utc_ms FROM input_minute_buckets UNION ALL
-                SELECT minute_started_utc_ms + 60000 FROM input_minute_buckets UNION ALL
-                SELECT started_utc_ms FROM data_availability UNION ALL
-                SELECT ended_utc_ms FROM data_availability
-             ) WHERE t >= ?1",
-                [end],
-                |r| r.get::<_, Option<i64>>(0),
-            )?
+            .query_row(NEXT_BOUNDARY_QUERY, [end], |r| r.get::<_, Option<i64>>(0))?
             .unwrap_or(i64::MAX))
-    }
-
-    fn timeline_projections(
-        &self,
-        snapshot: &TimelineSnapshot,
-        edges: &[(String, String)],
-    ) -> Result<HashMap<String, Projection>> {
-        let start = snapshot.range_started_utc_ms;
-        let end = snapshot.range_ended_utc_ms;
-        let mut roots = HashMap::new();
-        let mut canonical = |id: String| {
-            roots
-                .entry(id.clone())
-                .or_insert_with(|| merge_group(&id, edges).pop_first().unwrap())
-                .clone()
-        };
-        let mut result = HashMap::<String, Projection>::new();
-        let mut instance_indices = HashMap::new();
-        let mut indices = HashMap::<String, usize>::new();
-        let mut windows = self.connection.prepare(
-            "SELECT instance_id, application_identity, closed_utc_ms
-             FROM window_instances WHERE opened_utc_ms < ?2 AND COALESCE(closed_utc_ms, ?2) > ?1
-             ORDER BY MAX(opened_utc_ms, ?1), instance_id",
-        )?;
-        for row in windows.query_map(params![start, end], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-            ))
-        })? {
-            let (instance, identity, closed) = row?;
-            let identity = canonical(identity);
-            let index = indices.entry(identity.clone()).or_default();
-            instance_indices.insert(instance, *index);
-            if closed.is_none_or(|t| t > end) {
-                let p = result.entry(identity).or_default();
-                p.opened = true;
-                p.windows.insert(*index, (false, false));
-            }
-            *index += 1;
-        }
-        let mut states = self.connection.prepare(
-            "SELECT s.window_instance_id, w.application_identity, s.started_utc_ms, s.displayed OR s.focused, s.focused
-             FROM window_state_intervals s JOIN window_instances w ON w.instance_id=s.window_instance_id
-             WHERE s.started_utc_ms < ?2 AND COALESCE(s.ended_utc_ms, ?2 + 1) > ?2"
-        )?;
-        for row in states.query_map(params![start, end], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, bool>(3)?,
-                r.get::<_, bool>(4)?,
-            ))
-        })? {
-            let (instance, identity, began, visible, focused) = row?;
-            let identity = canonical(identity);
-            let p = result.entry(identity.clone()).or_default();
-            p.displayed |= visible;
-            p.focused |= focused;
-            if let Some(index) = instance_indices.get(&instance)
-                && let Some(flags) = p.windows.get_mut(index)
-            {
-                flags.0 |= visible;
-                flags.1 |= focused;
-            }
-            mark_segment(
-                snapshot,
-                &identity,
-                began.max(start),
-                visible,
-                focused,
-                false,
-                p,
-            );
-        }
-        let mut tray = self.connection.prepare(
-            "SELECT application_identity, started_utc_ms FROM tray_background_intervals
-             WHERE started_utc_ms < ?2 AND COALESCE(ended_utc_ms, ?2 + 1) > ?2",
-        )?;
-        for row in tray.query_map(params![start, end], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
-            let (identity, began) = row?;
-            let identity = canonical(identity);
-            let p = result.entry(identity.clone()).or_default();
-            p.opened = true;
-            mark_segment(snapshot, &identity, began.max(start), false, false, true, p);
-        }
-        Ok(result)
-    }
-}
-
-fn mark_segment(
-    snapshot: &TimelineSnapshot,
-    identity: &str,
-    began: i64,
-    displayed: bool,
-    focused: bool,
-    tray: bool,
-    projection: &mut Projection,
-) {
-    if let Some(app) = snapshot
-        .applications
-        .iter()
-        .find(|a| a.identity == identity)
-        && let Some(index) = app.segments.iter().enumerate().find_map(|(i, s)| {
-            (s.started_utc_ms == began
-                && s.ended_utc_ms == snapshot.range_ended_utc_ms
-                && s.displayed == displayed
-                && s.focused == focused
-                && s.inferred_tray == tray
-                && !projection.segments.contains(&i))
-            .then_some(i)
-        })
-    {
-        projection.segments.insert(index);
     }
 }
 
@@ -293,6 +219,7 @@ impl Timeline<'_> {
     /// and extending ongoing intervals. Late batches invalidate their identities.
     pub fn cached(&self, start: i64, end: i64) -> Result<Arc<TimelineSnapshot>> {
         let changes = self.storage.connection.total_changes();
+        let observed_until = self.storage.observed_until()?;
         let cached = {
             let mut cache = self.storage.timeline_cache.borrow_mut();
             if cache.changes != changes {
@@ -304,9 +231,7 @@ impl Timeline<'_> {
                 .entries
                 .iter()
                 .position(|c| {
-                    c.snapshot.range_started_utc_ms == start
-                        && c.snapshot.range_ended_utc_ms <= end
-                        && end < c.next_boundary
+                    c.snapshot.range_started_utc_ms == start && c.reaches(end, observed_until)
                 })
                 .and_then(|i| cache.entries.remove(i))
         };
@@ -322,8 +247,8 @@ impl Timeline<'_> {
             }
             None => None,
         };
-        let mut cached = if let Some((mut cached, edges)) = cached {
-            cached.advance(end);
+        let cached = if let Some((mut cached, edges)) = cached {
+            cached.advance(end, observed_until);
             // With no dirty application the filtered query returns only the totals.
             if !cached.dirty.is_empty() || cached.totals_dirty {
                 let mut roots = BTreeSet::new();
@@ -335,9 +260,12 @@ impl Timeline<'_> {
                 }
                 let filter = serde_json::to_string(&sources)
                     .map_err(|e| StorageError::Integrity(e.to_string()))?;
-                let refreshed =
-                    self.storage
-                        .timeline_snapshot_selected(start, end, Some(&filter))?;
+                let view = self.storage.timeline_view(start, end, Some(&filter))?;
+                let refreshed = view.snapshot;
+                cached
+                    .projections
+                    .retain(|identity, _| !roots.contains(identity));
+                cached.projections.extend(view.projections);
                 let snapshot = Arc::make_mut(&mut cached.snapshot);
                 snapshot
                     .applications
@@ -357,21 +285,17 @@ impl Timeline<'_> {
             cached
         } else {
             // Regrouped applications are read whole again, as a first view is.
-            let snapshot = self.between(start, end)?;
+            let view = self.storage.timeline_view(start, end, None)?;
             Cached {
                 edges: self.storage.merge_edges()?,
-                projections: HashMap::new(),
+                projections: view.projections,
+                observed_until: view.observed_until,
                 next_boundary: self.storage.timeline_next_boundary(end)?,
-                snapshot: Arc::new(snapshot),
+                snapshot: Arc::new(view.snapshot),
                 dirty: BTreeSet::new(),
                 totals_dirty: false,
             }
         };
-        // Sorting can change a segment's index when two windows start together.
-        // Rebuild the tiny live projection without revisiting completed intervals.
-        cached.projections = self
-            .storage
-            .timeline_projections(&cached.snapshot, &cached.edges)?;
         let result = cached.snapshot.clone();
         let mut cache = self.storage.timeline_cache.borrow_mut();
         cache.changes = changes;
@@ -392,6 +316,7 @@ mod tests {
         keys::{KEY_FILE, load_key},
         unix_time_ms,
     };
+    use rusqlite::params;
     use std::{fs, path::PathBuf, time::Instant};
     use timelens_ipc::{
         CollectorEvent, IdentitySource, WindowObservation, WindowTransition, WindowTransitionKind,
@@ -419,6 +344,7 @@ mod tests {
             connection: connection.into(),
             timeline_cache: Default::default(),
             snapshot_files_settled: Default::default(),
+            clock_watch: Default::default(),
             data_directory: directory.clone(),
             control_directory: directory,
             key_file: key_path.into(),
@@ -918,5 +844,215 @@ mod tests {
             vec![tray(timelens_ipc::TrayTransitionKind::Ended, 600)],
         );
         check(&s, -1, 700);
+    }
+
+    #[test]
+    fn the_next_boundary_is_found_through_indexes() {
+        let (_dir, s) = fixture();
+        crate::fixtures::assert_reads_through(
+            &s,
+            NEXT_BOUNDARY_QUERY,
+            &[
+                "window_instances_by_start",
+                "window_instances_by_end",
+                "window_states_by_end",
+                "tray_intervals_by_end",
+                "input_minute_time_app",
+                "data_availability_by_start",
+                "data_availability_by_end",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_collector_that_stops_reporting_freezes_what_is_open_until_it_is_back() {
+        let (_dir, s) = fixture();
+        ingest(
+            &s,
+            1,
+            vec![window(1, "a", 0, WindowTransitionKind::Opened, true, true)],
+        );
+        // Across the moment it is no longer taken to be watching, and after it.
+        for end in [1_000, 89_000, 95_000, 200_000] {
+            let view = check(&s, -1, end);
+            assert_eq!(view.applications[0].focused_ms, end.min(90_000) as u64);
+        }
+        ingest(
+            &s,
+            2,
+            vec![window(
+                1,
+                "a",
+                150_000,
+                WindowTransitionKind::Updated,
+                true,
+                false,
+            )],
+        );
+        let view = check(&s, -1, 210_000);
+        assert_eq!(view.applications[0].focused_ms, 150_000);
+        assert_eq!(view.applications[0].opened_ms, 210_000);
+    }
+
+    #[test]
+    fn what_a_deletion_cut_past_the_last_report_counts_only_from_there() {
+        let (_dir, s) = fixture();
+        ingest(
+            &s,
+            1,
+            vec![
+                window(2, "b", 0, WindowTransitionKind::Opened, true, false),
+                window(1, "a", 60_000, WindowTransitionKind::Opened, true, true),
+            ],
+        );
+        // Deleted while the collector is behind, the open window of the first
+        // begins later than anything it has reported.
+        let a = "path:c:\\apps\\a.exe";
+        s.applications()
+            .delete_activity_between(a, BASE + 50_000, BASE + 300_000)
+            .unwrap();
+        assert_eq!(check(&s, -1, 400_000).applications.len(), 2);
+        ingest(
+            &s,
+            3,
+            vec![window(
+                2,
+                "b",
+                350_000,
+                WindowTransitionKind::Updated,
+                false,
+                false,
+            )],
+        );
+        let view = check(&s, -1, 410_000);
+        let cut = view.applications.iter().find(|app| app.identity == a);
+        assert_eq!(cut.unwrap().focused_ms, 110_000);
+    }
+
+    #[test]
+    fn a_windows_surface_merged_with_an_application_stays_out_of_its_live_view() {
+        let (_dir, s) = fixture();
+        // Recorded as an application by an older collector, and open all along.
+        let mut surface = window(9, "shell", 0, WindowTransitionKind::Opened, true, true);
+        let Some(collector_event::Body::WindowTransition(transition)) = surface.body.as_mut()
+        else {
+            unreachable!()
+        };
+        let observation = transition.window.as_mut().unwrap();
+        observation.executable_path =
+            Some(r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe".into());
+        let hidden = observation.application_identity.clone();
+        ingest(
+            &s,
+            1,
+            vec![
+                surface,
+                window(1, "a", 10, WindowTransitionKind::Opened, true, false),
+            ],
+        );
+        s.applications()
+            .set_merge("path:c:\\apps\\a.exe", &hidden, true)
+            .unwrap();
+        for end in [100, 200, 300] {
+            let view = check(&s, -1, end);
+            assert_eq!(view.applications.len(), 1);
+            assert_eq!(view.applications[0].window_count, 1);
+            assert_eq!(view.applications[0].focused_ms, 0);
+        }
+        let all = s.timeline().all_until(BASE + 300).unwrap();
+        assert_eq!(all.applications.len(), 1);
+        assert_eq!(all.applications[0].window_count, 1);
+        assert_eq!(all.applications[0].focused_ms, 0);
+    }
+
+    /// Every way of reading the same records agrees, whatever happened and in
+    /// whatever order it was looked at.
+    #[test]
+    fn views_agree_over_a_long_random_history() {
+        for seed in 1..=4_u64 {
+            let (_dir, s) = fixture();
+            let mut state = seed;
+            let mut random = |below: i64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) as i64).rem_euclid(below)
+            };
+            let name = |id: u64| ["a", "b", "c"][id as usize % 3];
+            let mut open = BTreeSet::<u64>::new();
+            let (mut run, mut sequence, mut at) = (1_u8, 1_u64, 0_i64);
+            for _ in 0..250 {
+                // Now and then the collector is not heard of for minutes.
+                at += if random(12) == 0 {
+                    200_000 + random(100_000)
+                } else {
+                    random(40_000)
+                };
+                let id = 1 + random(7) as u64;
+                let (visible, focused) = (random(3) > 0, random(3) == 0);
+                let kind = if !open.contains(&id) {
+                    open.insert(id);
+                    WindowTransitionKind::Opened
+                } else if random(4) == 0 {
+                    open.remove(&id);
+                    WindowTransitionKind::Closed
+                } else {
+                    WindowTransitionKind::Updated
+                };
+                if kind == WindowTransitionKind::Opened && random(15) == 0 {
+                    run += 1;
+                    sequence = 1;
+                    open = BTreeSet::from([id]);
+                }
+                s.ingest()
+                    .event_batch(&EventBatch {
+                        collector_run_id: vec![run; 16],
+                        first_sequence: sequence,
+                        events: vec![window(id, name(id), at, kind, visible, focused)],
+                    })
+                    .unwrap();
+                sequence += 1;
+                match random(25) {
+                    0 => {
+                        let app = format!("path:c:\\apps\\{}.exe", name(id));
+                        let start = BASE + (at - random(300_000)).max(0);
+                        s.applications()
+                            .delete_activity_between(&app, start, start + random(200_000))
+                            .unwrap();
+                    }
+                    1 => {
+                        s.maintenance()
+                            .apply_retention_and_compact(BASE + at)
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                let end = at
+                    + if random(5) == 0 {
+                        random(400_000)
+                    } else {
+                        random(3_000)
+                    };
+                check(&s, -1, end.max(1));
+                check(&s, at / 600_000 * 600_000, end.max(at) + 1);
+                let mut all = s.timeline().all_until(BASE + end + 1).unwrap();
+                let mut between = s.timeline().between(1, BASE + end + 1).unwrap();
+                for app in all.applications.iter_mut().chain(&mut between.applications) {
+                    app.segments = Vec::new().into();
+                }
+                assert_eq!(all, between, "seed {seed}");
+                let from = BASE + random(end + 1);
+                let mut totals = s.timeline().totals_between(from, BASE + end + 1).unwrap();
+                let mut between = s.timeline().between(from, BASE + end + 1).unwrap();
+                for app in totals
+                    .applications
+                    .iter_mut()
+                    .chain(&mut between.applications)
+                {
+                    app.segments = Vec::new().into();
+                }
+                assert_eq!(totals, between, "seed {seed}");
+            }
+        }
     }
 }

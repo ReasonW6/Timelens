@@ -1,10 +1,16 @@
 //! Reading recorded activity back as a timeline.
-use std::{collections::BTreeMap, ffi::OsStr, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsStr,
+    path::Path,
+};
 
 use rusqlite::{OptionalExtension, params};
 
 use super::{
-    Result, Storage, StorageError, Timeline, TimelineSeries, database::nonnegative_u64,
+    Result, Storage, StorageError, Timeline, TimelineSeries,
+    database::nonnegative_u64,
+    timeline_cache::{Projection, sort_applications},
     unix_time_ms,
 };
 
@@ -87,6 +93,116 @@ const ICON_SOURCES_QUERY: &str =
          ORDER BY revision_id DESC LIMIT 1)
      WHERE a.identity >= 'aumid:' AND a.identity < 'aumid;'";
 
+/// How long after its last event a run is still taken to be watching. The
+/// collector reports every 30 seconds; the rest is for batches on their way.
+pub(crate) const OBSERVATION_GRACE_MS: i64 = 90_000;
+
+// What overlaps the range ?1..?2: the closed intervals ending after it starts,
+// and the open ones. Both are read by when they end, so a view costs what it
+// shows, not the history before it. The unary `+` keeps the other bound from
+// picking an index led by the start, which would visit all of that history.
+pub(crate) const WINDOWS_QUERY: &str =
+    "SELECT instance_id, application_identity, opened_utc_ms, closed_utc_ms
+     FROM window_instances
+     WHERE closed_utc_ms > ?1 AND +opened_utc_ms < ?2
+       AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))
+     UNION ALL
+     SELECT instance_id, application_identity, opened_utc_ms, NULL
+     FROM window_instances
+     WHERE closed_utc_ms IS NULL AND +opened_utc_ms < ?2
+       AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))";
+
+// The window receiving input is on screen, so focused time is always displayed
+// time even when the collector saw it before the restore.
+pub(crate) const STATES_QUERY: &str =
+    "SELECT states.window_instance_id, instances.application_identity,
+            states.started_utc_ms, states.ended_utc_ms,
+            states.displayed OR states.focused, states.focused
+     FROM window_state_intervals AS states
+     CROSS JOIN window_instances AS instances
+       ON instances.instance_id = states.window_instance_id
+     WHERE states.ended_utc_ms > ?1 AND +states.started_utc_ms < ?2
+       AND (?3 IS NULL OR instances.application_identity IN (SELECT value FROM json_each(?3)))
+     UNION ALL
+     SELECT states.window_instance_id, instances.application_identity,
+            states.started_utc_ms, NULL,
+            states.displayed OR states.focused, states.focused
+     FROM window_state_intervals AS states
+     CROSS JOIN window_instances AS instances
+       ON instances.instance_id = states.window_instance_id
+     WHERE states.ended_utc_ms IS NULL AND +states.started_utc_ms < ?2
+       AND (?3 IS NULL OR instances.application_identity IN (SELECT value FROM json_each(?3)))";
+
+pub(crate) const TRAY_QUERY: &str = "SELECT application_identity, started_utc_ms, ended_utc_ms
+     FROM tray_background_intervals
+     WHERE ended_utc_ms > ?1 AND started_utc_ms < ?2
+       AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))
+     UNION ALL
+     SELECT application_identity, started_utc_ms, NULL
+     FROM tray_background_intervals
+     WHERE ended_utc_ms IS NULL AND started_utc_ms < ?2
+       AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))";
+
+// A bucket spans one minute.
+const APPLICATION_INPUT_QUERY: &str = "SELECT focused_application_identity,
+            SUM(keyboard_count), SUM(left_click_count),
+            SUM(middle_click_count), SUM(right_click_count)
+     FROM input_minute_buckets
+     WHERE minute_started_utc_ms > ?1 - 60000 AND minute_started_utc_ms < ?2
+       AND (?3 IS NULL OR focused_application_identity IN (SELECT value FROM json_each(?3)))
+     GROUP BY focused_application_identity";
+
+const INPUT_TOTALS_QUERY: &str = "SELECT COALESCE(SUM(keyboard_count), 0),
+            COALESCE(SUM(left_click_count), 0),
+            COALESCE(SUM(middle_click_count), 0),
+            COALESCE(SUM(right_click_count), 0)
+     FROM input_minute_buckets
+     WHERE minute_started_utc_ms > ?1 - 60000 AND minute_started_utc_ms < ?2";
+
+const GAPS_QUERY: &str = "SELECT data_class, started_utc_ms, ended_utc_ms, reason
+     FROM data_availability
+     WHERE status = 'monitoring_gap' AND ended_utc_ms > ?1 AND +started_utc_ms < ?2
+     ORDER BY +started_utc_ms";
+
+fn input_counts(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<[u64; 4]> {
+    let mut counts = [0; 4];
+    for (index, count) in counts.iter_mut().enumerate() {
+        *count = nonnegative_u64(row.get(first + index)?);
+    }
+    Ok(counts)
+}
+
+/// A view of a range, and what of it goes on as time passes.
+pub(crate) struct TimelineView {
+    pub(crate) snapshot: TimelineSnapshot,
+    /// By the identity the snapshot lists an application under.
+    pub(crate) projections: HashMap<String, Projection>,
+    pub(crate) observed_until: i64,
+}
+
+/// A range, and how far of it was watched.
+pub(crate) struct Reach {
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+    pub(crate) observed: i64,
+}
+
+impl Reach {
+    /// The part of an interval inside the range, and whether it goes on past the
+    /// end of it. One without an end goes on as far as the collector watched.
+    pub(crate) fn clip(&self, started: i64, ended: Option<i64>) -> Option<((i64, i64), bool)> {
+        let ongoing = ended.is_none_or(|ended| ended > self.end);
+        let reached = ended.unwrap_or_else(|| self.observed.max(started));
+        if reached <= self.start && !(ongoing && started >= self.start) {
+            return None;
+        }
+        Some((
+            clipped_interval(started, reached, self.start, self.end),
+            ongoing,
+        ))
+    }
+}
+
 impl Timeline<'_> {
     pub fn between(
         &self,
@@ -94,7 +210,8 @@ impl Timeline<'_> {
         range_ended_utc_ms: i64,
     ) -> Result<TimelineSnapshot> {
         self.storage
-            .timeline_snapshot_selected(range_started_utc_ms, range_ended_utc_ms, None)
+            .timeline_view(range_started_utc_ms, range_ended_utc_ms, None)
+            .map(|view| view.snapshot)
     }
 
     /// When the earliest retained application window opened, if any.
@@ -144,190 +261,189 @@ impl Storage {
         Ok(hidden)
     }
 
-    pub(crate) fn timeline_snapshot_selected(
+    /// How far the collector is known to have watched: a little past its last
+    /// event, as it reports at least every 30 seconds. What is still open counts
+    /// up to here and no further, so a collector that stopped does not go on
+    /// making up activity. Without any run nothing is open.
+    pub(crate) fn observed_until(&self) -> Result<i64> {
+        // Starting a run ends everything earlier ones left open, so all that is
+        // open belongs to the latest one.
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT last_observed_utc_ms FROM collector_runs ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map_or(i64::MAX, |last| last.saturating_add(OBSERVATION_GRACE_MS)))
+    }
+
+    /// The activity within a range. `source_filter` is a JSON array of the only
+    /// identities to read; the totals of the whole range come with any filter.
+    pub(crate) fn timeline_view(
         &self,
         range_started_utc_ms: i64,
         range_ended_utc_ms: i64,
         source_filter: Option<&str>,
-    ) -> Result<TimelineSnapshot> {
+    ) -> Result<TimelineView> {
         if range_started_utc_ms <= 0 || range_ended_utc_ms <= range_started_utc_ms {
             return Err(StorageError::InvalidRequest("timeline range is invalid"));
         }
+        let observed_until = self.observed_until()?;
+        let reach = Reach {
+            start: range_started_utc_ms,
+            end: range_ended_utc_ms,
+            observed: observed_until,
+        };
+        let range = params![range_started_utc_ms, range_ended_utc_ms, source_filter];
         let mut applications = BTreeMap::<String, WorkingApplication>::new();
         {
-            let mut statement = self.connection.prepare(
-                "SELECT instance_id, application_identity, opened_utc_ms,
-                        COALESCE(closed_utc_ms, ?2)
-                 FROM window_instances
-                 WHERE opened_utc_ms < ?2
-                   AND COALESCE(closed_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))
-                 ORDER BY opened_utc_ms, instance_id",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )?;
+            let mut statement = self.connection.prepare(WINDOWS_QUERY)?;
+            let rows = statement.query_map(range, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
             for row in rows {
-                let (instance_id, identity, opened, ended) = row?;
-                let interval =
-                    clipped_interval(opened, ended, range_started_utc_ms, range_ended_utc_ms);
+                let (instance_id, identity, opened, closed) = row?;
+                let Some((interval, ongoing)) = reach.clip(opened, closed) else {
+                    continue;
+                };
                 let application = applications.entry(identity).or_default();
                 application.open_intervals.push(interval);
+                application.live.opened |= ongoing;
                 application.windows.insert(
                     instance_id,
                     WorkingWindow {
                         opened_utc_ms: interval.0,
                         ended_utc_ms: interval.1,
+                        ongoing,
                         ..WorkingWindow::default()
                     },
                 );
             }
         }
         {
-            // The window receiving input is on screen, so focused time is always
-            // displayed time even when the collector saw it before the restore.
-            let mut statement = self.connection.prepare(
-                "SELECT states.window_instance_id, instances.application_identity,
-                        states.started_utc_ms, COALESCE(states.ended_utc_ms, ?2),
-                        states.displayed OR states.focused, states.focused
-                 FROM window_state_intervals AS states
-                 JOIN window_instances AS instances
-                   ON instances.instance_id = states.window_instance_id
-                 WHERE states.started_utc_ms < ?2
-                   AND COALESCE(states.ended_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR instances.application_identity IN (SELECT value FROM json_each(?3)))",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, bool>(5)?,
-                    ))
-                },
-            )?;
+            let mut statement = self.connection.prepare(STATES_QUERY)?;
+            let rows = statement.query_map(range, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            })?;
             for row in rows {
                 let (instance_id, identity, started, ended, displayed, focused) = row?;
-                let interval =
-                    clipped_interval(started, ended, range_started_utc_ms, range_ended_utc_ms);
+                let Some((interval, ongoing)) = reach.clip(started, ended) else {
+                    continue;
+                };
                 let application = applications.entry(identity).or_default();
                 if displayed {
                     application.displayed_intervals.push(interval);
+                    application.live.displayed |= ongoing;
                 }
                 if focused {
                     application.focused_intervals.push(interval);
+                    application.live.focused |= ongoing;
                 }
-                application.segments.push(TimelineSegment {
-                    started_utc_ms: interval.0,
-                    ended_utc_ms: interval.1,
-                    displayed,
-                    focused,
-                    inferred_tray: false,
+                application.segments.push(WorkingSegment {
+                    segment: TimelineSegment {
+                        started_utc_ms: interval.0,
+                        ended_utc_ms: interval.1,
+                        displayed,
+                        focused,
+                        inferred_tray: false,
+                    },
+                    ongoing,
                 });
                 if let Some(window) = application.windows.get_mut(&instance_id) {
                     if displayed {
                         window.displayed_intervals.push(interval);
+                        window.displayed |= ongoing;
                     }
                     if focused {
                         window.focused_intervals.push(interval);
+                        window.focused |= ongoing;
                     }
                 }
             }
         }
         {
-            let mut statement = self.connection.prepare(
-                "SELECT application_identity, started_utc_ms,
-                        COALESCE(ended_utc_ms, ?2)
-                 FROM tray_background_intervals
-                 WHERE started_utc_ms < ?2
-                   AND COALESCE(ended_utc_ms, ?2) > ?1
-                   AND (?3 IS NULL OR application_identity IN (SELECT value FROM json_each(?3)))",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
+            let mut statement = self.connection.prepare(TRAY_QUERY)?;
+            let rows = statement.query_map(range, |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
             for row in rows {
                 let (identity, started, ended) = row?;
-                let interval =
-                    clipped_interval(started, ended, range_started_utc_ms, range_ended_utc_ms);
-                let application = applications.entry(identity).or_default();
-                application.open_intervals.push(interval);
-                application.segments.push(TimelineSegment {
-                    started_utc_ms: interval.0,
-                    ended_utc_ms: interval.1,
-                    displayed: false,
-                    focused: false,
-                    inferred_tray: true,
-                });
-            }
-        }
-        {
-            let mut statement = self.connection.prepare(
-                "SELECT focused_application_identity,
-                        SUM(keyboard_count), SUM(left_click_count),
-                        SUM(middle_click_count), SUM(right_click_count)
-                 FROM input_minute_buckets
-                 WHERE minute_started_utc_ms < ?2
-                   AND minute_started_utc_ms + 60000 > ?1
-                   AND (?3 IS NULL OR focused_application_identity IN (SELECT value FROM json_each(?3)))
-                 GROUP BY focused_application_identity",
-            )?;
-            let rows = statement.query_map(
-                params![range_started_utc_ms, range_ended_utc_ms, source_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (Some(identity), keyboard, left, middle, right) = row? else {
+                let Some((interval, ongoing)) = reach.clip(started, ended) else {
                     continue;
                 };
                 let application = applications.entry(identity).or_default();
-                application.keyboard_count = nonnegative_u64(keyboard);
-                application.left_click_count = nonnegative_u64(left);
-                application.middle_click_count = nonnegative_u64(middle);
-                application.right_click_count = nonnegative_u64(right);
+                application.open_intervals.push(interval);
+                application.live.opened |= ongoing;
+                application.segments.push(WorkingSegment {
+                    segment: TimelineSegment {
+                        started_utc_ms: interval.0,
+                        ended_utc_ms: interval.1,
+                        displayed: false,
+                        focused: false,
+                        inferred_tray: true,
+                    },
+                    ongoing,
+                });
             }
+        }
+        for (identity, [keyboard, left, middle, right]) in
+            self.application_input(range_started_utc_ms, range_ended_utc_ms, source_filter)?
+        {
+            let application = applications.entry(identity).or_default();
+            application.keyboard_count = keyboard;
+            application.left_click_count = left;
+            application.middle_click_count = middle;
+            application.right_click_count = right;
         }
 
         let hidden = self.system_component_identities()?;
         applications.retain(|identity, _| !hidden.contains(identity));
         let mut timeline_applications = Vec::with_capacity(applications.len());
+        let mut projections = HashMap::with_capacity(applications.len());
         for (identity, mut working) in self.merge_working_applications(applications)? {
-            working
+            let mut live = std::mem::take(&mut working.live);
+            working.segments.sort_unstable_by_key(|working| {
+                (working.segment.started_utc_ms, working.segment.ended_utc_ms)
+            });
+            live.segments = working
                 .segments
-                .sort_unstable_by_key(|segment| (segment.started_utc_ms, segment.ended_utc_ms));
+                .iter()
+                .enumerate()
+                .filter_map(|(index, working)| working.ongoing.then_some(index))
+                .collect();
             let opened_ms = union_duration_ms(&working.open_intervals);
             let displayed_ms = union_duration_ms(&working.displayed_intervals);
             let focused_ms = union_duration_ms(&working.focused_intervals);
             let mut windows = working.windows.into_iter().collect::<Vec<_>>();
             windows
                 .sort_unstable_by_key(|(instance_id, window)| (window.opened_utc_ms, *instance_id));
+            live.windows = windows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, window))| {
+                    window
+                        .ongoing
+                        .then_some((index, (window.displayed, window.focused)))
+                })
+                .collect();
             let windows = windows
                 .into_iter()
                 .enumerate()
@@ -346,6 +462,7 @@ impl Storage {
                     }
                 })
                 .collect::<Vec<_>>();
+            projections.insert(identity.clone(), live);
             timeline_applications.push(TimelineApplication {
                 display_name: self.application_display_name(&identity)?,
                 identity,
@@ -359,42 +476,62 @@ impl Storage {
                 middle_click_count: working.middle_click_count,
                 right_click_count: working.right_click_count,
                 windows: windows.into(),
-                segments: working.segments.into(),
+                segments: working
+                    .segments
+                    .into_iter()
+                    .map(|working| working.segment)
+                    .collect(),
             });
         }
-        timeline_applications.sort_by(|left, right| {
-            right
-                .focused_ms
-                .cmp(&left.focused_ms)
-                .then_with(|| right.opened_ms.cmp(&left.opened_ms))
-                .then_with(|| left.display_name.cmp(&right.display_name))
-        });
+        Ok(TimelineView {
+            snapshot: self.snapshot_of(
+                range_started_utc_ms,
+                range_ended_utc_ms,
+                timeline_applications,
+            )?,
+            projections,
+            observed_until,
+        })
+    }
 
-        let input_totals = self.connection.query_row(
-            "SELECT COALESCE(SUM(keyboard_count), 0),
-                    COALESCE(SUM(left_click_count), 0),
-                    COALESCE(SUM(middle_click_count), 0),
-                    COALESCE(SUM(right_click_count), 0)
-             FROM input_minute_buckets
-             WHERE minute_started_utc_ms < ?2
-               AND minute_started_utc_ms + 60000 > ?1",
+    /// Input by the application it went to: keyboard, left, middle and right.
+    pub(crate) fn application_input(
+        &self,
+        range_started_utc_ms: i64,
+        range_ended_utc_ms: i64,
+        source_filter: Option<&str>,
+    ) -> Result<Vec<(String, [u64; 4])>> {
+        let mut statement = self.connection.prepare(APPLICATION_INPUT_QUERY)?;
+        let rows = statement.query_map(
+            params![range_started_utc_ms, range_ended_utc_ms, source_filter],
+            |row| Ok((row.get::<_, Option<String>>(0)?, input_counts(row, 1)?)),
+        )?;
+        let mut applications = Vec::new();
+        for row in rows {
+            if let (Some(identity), counts) = row? {
+                applications.push((identity, counts));
+            }
+        }
+        Ok(applications)
+    }
+
+    /// `applications` in the order views list them, with what belongs to the
+    /// range rather than to any of them.
+    pub(crate) fn snapshot_of(
+        &self,
+        range_started_utc_ms: i64,
+        range_ended_utc_ms: i64,
+        mut applications: Vec<TimelineApplication>,
+    ) -> Result<TimelineSnapshot> {
+        sort_applications(&mut applications);
+        let [keyboard, left, middle, right] = self.connection.query_row(
+            INPUT_TOTALS_QUERY,
             params![range_started_utc_ms, range_ended_utc_ms],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
+            |row| input_counts(row, 0),
         )?;
-        let mut gap_statement = self.connection.prepare(
-            "SELECT data_class, started_utc_ms, ended_utc_ms, reason
-             FROM data_availability
-             WHERE status = 'monitoring_gap' AND started_utc_ms < ?2 AND ended_utc_ms > ?1
-             ORDER BY started_utc_ms",
-        )?;
-        let gaps = gap_statement
+        let monitoring_gaps = self
+            .connection
+            .prepare(GAPS_QUERY)?
             .query_map(params![range_started_utc_ms, range_ended_utc_ms], |row| {
                 Ok(TimelineGap {
                     data_class: row.get(0)?,
@@ -403,18 +540,17 @@ impl Storage {
                     reason: row.get(3)?,
                 })
             })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TimelineSnapshot {
             range_started_utc_ms,
             range_ended_utc_ms,
-            applications: timeline_applications,
-            keyboard_count: nonnegative_u64(input_totals.0),
-            left_click_count: nonnegative_u64(input_totals.1),
-            middle_click_count: nonnegative_u64(input_totals.2),
-            right_click_count: nonnegative_u64(input_totals.3),
+            applications,
+            keyboard_count: keyboard,
+            left_click_count: left,
+            middle_click_count: middle,
+            right_click_count: right,
             recent_input_minutes: self.input().stored_minutes_near(unix_time_ms())?,
-            monitoring_gaps: gaps,
+            monitoring_gaps,
         })
     }
 
@@ -467,7 +603,9 @@ pub(crate) struct WorkingApplication {
     pub(crate) displayed_intervals: Vec<(i64, i64)>,
     pub(crate) focused_intervals: Vec<(i64, i64)>,
     pub(crate) windows: BTreeMap<i64, WorkingWindow>,
-    pub(crate) segments: Vec<TimelineSegment>,
+    pub(crate) segments: Vec<WorkingSegment>,
+    /// Whether it goes on; the rows are told once all of them are in order.
+    pub(crate) live: Projection,
     pub(crate) keyboard_count: u64,
     pub(crate) left_click_count: u64,
     pub(crate) middle_click_count: u64,
@@ -480,6 +618,15 @@ pub(crate) struct WorkingWindow {
     pub(crate) ended_utc_ms: i64,
     pub(crate) displayed_intervals: Vec<(i64, i64)>,
     pub(crate) focused_intervals: Vec<(i64, i64)>,
+    /// Whether it goes on past the range, and is displayed and focused then.
+    pub(crate) ongoing: bool,
+    pub(crate) displayed: bool,
+    pub(crate) focused: bool,
+}
+
+pub(crate) struct WorkingSegment {
+    pub(crate) segment: TimelineSegment,
+    pub(crate) ongoing: bool,
 }
 
 pub(crate) fn clipped_interval(
@@ -527,7 +674,7 @@ pub(crate) fn union_duration_ms(intervals: &[(i64, i64)]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{event_batch, window_event};
+    use crate::fixtures::{assert_reads_through, event_batch, window_event};
     use timelens_ipc::{
         CollectorEvent, IdentitySource, TrayTransition, TrayTransitionKind, WindowTransitionKind,
         collector_event,
@@ -577,20 +724,102 @@ mod tests {
     }
 
     #[test]
-    fn icon_sources_are_read_through_indexes_without_scanning_history() {
+    fn views_are_read_through_indexes_without_scanning_history() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(directory.path()).unwrap();
-        let plan = storage
-            .connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {ICON_SOURCES_QUERY}"))
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
+        for (query, indexes) in [
+            (ICON_SOURCES_QUERY, &["application_metadata_latest"][..]),
+            // Both what ended within the range and what is still open.
+            (
+                WINDOWS_QUERY,
+                &[
+                    "window_instances_by_end (closed_utc_ms>?)",
+                    "window_instances_by_end (closed_utc_ms=?",
+                ],
+            ),
+            (
+                STATES_QUERY,
+                &[
+                    "window_states_by_end (ended_utc_ms>?)",
+                    "window_states_by_end (ended_utc_ms=?",
+                ],
+            ),
+            (
+                TRAY_QUERY,
+                &[
+                    "tray_intervals_by_end (ended_utc_ms>?)",
+                    "tray_intervals_by_end (ended_utc_ms=?",
+                ],
+            ),
+            (
+                APPLICATION_INPUT_QUERY,
+                &["input_minute_time_app (minute_started_utc_ms>? AND minute_started_utc_ms<?)"],
+            ),
+            (
+                INPUT_TOTALS_QUERY,
+                &["input_minute_time_app (minute_started_utc_ms>? AND minute_started_utc_ms<?)"],
+            ),
+            (GAPS_QUERY, &["data_availability_by_end (ended_utc_ms>?)"]),
+        ] {
+            assert_reads_through(&storage, query, indexes);
+        }
+    }
+
+    #[test]
+    fn what_is_open_counts_no_further_than_the_collector_watched() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let base = 1_700_000_200_000;
+        let event =
+            |kind, offset: i64| window_event(kind, base + offset, offset as u64 + 10, true, true);
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                1,
+                vec![event(WindowTransitionKind::Opened, 0)],
+            ))
             .unwrap();
-        assert!(
-            plan.iter().all(|step| !step.starts_with("SCAN")),
-            "{plan:?}"
+        let focused = |started, ended| {
+            storage
+                .timeline()
+                .between(base + started, base + ended)
+                .unwrap()
+                .applications
+                .first()
+                .map(|app| (app.opened_ms, app.displayed_ms, app.focused_ms))
+        };
+        // Up to now while its reports come in, and no more once they stop.
+        assert_eq!(focused(0, 60_000), Some((60_000, 60_000, 60_000)));
+        assert_eq!(focused(0, 3_600_000), Some((90_000, 90_000, 90_000)));
+        let view = storage.timeline().between(base, base + 3_600_000).unwrap();
+        assert_eq!(
+            view.applications[0].windows[0].ended_utc_ms,
+            base + OBSERVATION_GRACE_MS
+        );
+        // Later than that nothing is known, so nothing is shown.
+        assert_eq!(focused(600_000, 3_600_000), None);
+        assert_eq!(
+            storage
+                .categories()
+                .focused_spans(base, base + 3_600_000)
+                .unwrap()
+                .into_values()
+                .collect::<Vec<_>>(),
+            [vec![(base, base + OBSERVATION_GRACE_MS)]]
+        );
+        // Its reports arriving late after all fill that time in.
+        storage
+            .ingest()
+            .event_batch(&event_batch(
+                1,
+                2,
+                vec![event(WindowTransitionKind::Closed, 1_800_000)],
+            ))
+            .unwrap();
+        assert_eq!(
+            focused(0, 3_600_000),
+            Some((1_800_000, 1_800_000, 1_800_000))
         );
     }
 

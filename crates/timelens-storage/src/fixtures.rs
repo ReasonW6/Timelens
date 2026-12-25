@@ -45,6 +45,35 @@ pub(crate) fn storage() -> (tempfile::TempDir, Storage) {
     (dir, storage)
 }
 
+/// Fails unless `sql` finds its rows through indexes, `through` among them,
+/// without a pass over any table or whole index. The identities a query is
+/// narrowed to come from a JSON array, which is read whole.
+pub(crate) fn assert_reads_through(storage: &Storage, sql: &str, through: &[&str]) {
+    // The plan does not depend on the parameters, so they stay unbound.
+    let plan = storage
+        .connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .raw_query()
+        .mapped(|row| row.get::<_, String>(3))
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter().all(|step| !step.starts_with("SCAN")
+            || step.starts_with("SCAN json_each")
+            || step.starts_with("SCAN (subquery")
+            || step == "SCAN CONSTANT ROW"),
+        "{sql}\n{plan:#?}"
+    );
+    for index in through {
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH") && step.contains(index)),
+            "{index} is not searched by {sql}\n{plan:#?}"
+        );
+    }
+}
+
 pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
