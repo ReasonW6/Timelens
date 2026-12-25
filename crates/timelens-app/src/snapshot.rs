@@ -1,16 +1,21 @@
-use crate::{i18n::tr, storage_lock::lock_storage};
+use crate::{
+    heavy_task,
+    i18n::tr,
+    snapshot_scale::{Shrinker, lay_over},
+    storage_lock::lock_storage,
+};
 use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::{Arc, Condvar, Mutex, TryLockError},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
-use image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops::FilterType};
+use anyhow::{Context, Result, bail};
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use timelens_ipc::COLLECTOR_RESET_PAUSED_FILE;
 use timelens_observer::{WindowObservation, WindowObserver};
 use timelens_storage::{
@@ -39,10 +44,10 @@ use windows::{
                 IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
             },
             Gdi::{
-                BI_RGB, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
-                GetDIBits, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-                MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+                BI_RGB, BITMAP, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+                GdiFlush, GetDC, GetObjectW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL,
+                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::FileSystem::GetDiskFreeSpaceExW,
@@ -55,11 +60,11 @@ use windows::{
                 CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
                 DESKTOP_SWITCHDESKTOP, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
             },
-            WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+            WindowsProgramming::{QueryInterruptTimePrecise, QueryUnbiasedInterruptTimePrecise},
         },
         UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetCursorPos,
-            GetIconInfo, GetSystemMetrics, ICONINFO, SM_REMOTESESSION,
+            GetIconInfo, GetSystemMetrics, HICON, ICONINFO, SM_REMOTESESSION,
         },
     },
     core::{Interface, PCWSTR, PWSTR},
@@ -67,7 +72,14 @@ use windows::{
 
 const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_SNAPSHOT_DIMENSION: u32 = 1280;
-static HEAVY_TASK_GATE: Mutex<()> = Mutex::new(());
+/// How late a slot's image may still be taken and be that slot's own. Later it
+/// would be a catch-up image, which a slot never gets.
+const SLOT_GRACE: Duration = Duration::from_secs(5);
+/// Missed slots that are recorded at most, the newest ones: over a month of one
+/// a minute. Only a clock set years ahead goes past it.
+const MISSED_SLOTS: i64 = 50_000;
+/// How many of them are written while holding the storage lock once.
+const MISSED_SLOTS_AT_ONCE: usize = 500;
 static SCHEDULER_WAKE: SchedulerWake = SchedulerWake {
     revision: Mutex::new(0),
     changed: Condvar::new(),
@@ -170,7 +182,7 @@ pub fn spawn_scheduler(storage: Arc<Mutex<Storage>>, data_directory: PathBuf) {
 }
 
 pub fn capture_now(storage: &Arc<Mutex<Storage>>, data_directory: &Path) -> Result<CaptureSummary> {
-    run_heavy_task(|| {
+    heavy_task::run(|| {
         let policy = lock_storage(storage)?.snapshots().policy()?;
         let mut observer = WindowObserver::new().context("failed to initialize window observer")?;
         capture_slot(
@@ -179,16 +191,10 @@ pub fn capture_now(storage: &Arc<Mutex<Storage>>, data_directory: &Path) -> Resu
             &policy,
             unix_time_ms(),
             SnapshotTrigger::Manual,
+            None,
             &mut observer,
         )
     })
-}
-
-pub fn run_heavy_task<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _guard = HEAVY_TASK_GATE
-        .lock()
-        .map_err(|_| anyhow!("heavy-task gate poisoned"))?;
-    operation()
 }
 
 /// The pixels of a preview, which unlike an image may cross threads.
@@ -226,11 +232,70 @@ pub(crate) fn decode_thumbnail(webp: &[u8]) -> Result<slint::SharedPixelBuffer<s
     ))
 }
 
-fn try_run_heavy_task<T>(operation: impl FnOnce() -> Result<T>) -> Option<Result<T>> {
-    match HEAVY_TASK_GATE.try_lock() {
-        Ok(_guard) => Some(operation()),
-        Err(TryLockError::WouldBlock) => None,
-        Err(TryLockError::Poisoned(_)) => Some(Err(anyhow!("heavy-task gate poisoned"))),
+/// How far clocks may drift apart, or the wall clock be corrected, without
+/// meaning anything.
+const CLOCK_SLACK_MS: i64 = 5_000;
+/// How long after waking a clock put forward is taken for the hardware clock
+/// being put right, in time awake.
+const JUST_WOKE_MS: i64 = 5 * 60_000;
+
+/// The clocks at one moment, in milliseconds. Between two moments they tell
+/// sleep and a changed wall clock apart, which the wall clock alone cannot.
+///
+/// They tell whether the computer slept, not reliably for how long: on waking
+/// Windows takes that from the hardware clock and moves the wall clock and the
+/// interrupt time on by the same amount, so a wrong hardware clock moves both.
+/// Both ways are mended once the clock is put right: if it was ahead,
+/// `Scheduler::take_back_sleep` takes back what never came, and if it was
+/// behind, `Scheduler::skip_to` records what is missing. Not covered is a
+/// hardware clock so far behind that no sleep shows at all, or one put right
+/// later than `JUST_WOKE_MS`.
+#[derive(Clone, Copy, Debug)]
+struct Clocks {
+    wall_utc_ms: i64,
+    /// Goes on in sleep, and no change of the wall clock moves it.
+    interrupt_ms: i64,
+    /// Stands still in sleep.
+    awake_ms: i64,
+}
+
+impl Clocks {
+    fn now() -> Self {
+        // SAFETY: Neither takes an argument; they return the interrupt times.
+        let (interrupt, awake) = unsafe {
+            (
+                QueryInterruptTimePrecise(),
+                QueryUnbiasedInterruptTimePrecise(),
+            )
+        };
+        Self {
+            wall_utc_ms: unix_time_ms(),
+            interrupt_ms: (interrupt / 10_000) as i64,
+            awake_ms: (awake / 10_000) as i64,
+        }
+    }
+
+    fn slept_since(&self, before: &Self) -> bool {
+        (self.interrupt_ms - before.interrupt_ms) - (self.awake_ms - before.awake_ms)
+            > CLOCK_SLACK_MS
+    }
+
+    fn put_back_since(&self, before: &Self) -> bool {
+        (self.interrupt_ms - before.interrupt_ms)
+            .saturating_sub(self.wall_utc_ms.saturating_sub(before.wall_utc_ms))
+            > CLOCK_SLACK_MS
+    }
+
+    /// What the wall clock would say had it not been put forward since.
+    fn wall_by(&self, before: &Self) -> i64 {
+        let passed = before
+            .wall_utc_ms
+            .saturating_add(self.interrupt_ms - before.interrupt_ms);
+        if self.wall_utc_ms.saturating_sub(passed) > CLOCK_SLACK_MS {
+            passed
+        } else {
+            self.wall_utc_ms
+        }
     }
 }
 
@@ -240,8 +305,12 @@ struct Scheduler {
     observer: Option<WindowObserver>,
     schedule_key: Option<(i64, u32, bool)>,
     next_slot_utc_ms: i64,
-    last_wall_utc_ms: i64,
-    last_awake_100ns: u64,
+    last: Clocks,
+    /// The latest sleep with omissions recorded: when it began, and its last slot.
+    slept: Option<(i64, i64)>,
+    skipping: Option<Skipping>,
+    /// `SLOT_GRACE`, shorter in tests.
+    grace: Duration,
 }
 
 impl Scheduler {
@@ -255,67 +324,175 @@ impl Scheduler {
             observer: None,
             schedule_key: None,
             next_slot_utc_ms: 0,
-            last_wall_utc_ms: unix_time_ms(),
-            last_awake_100ns: unbiased_interrupt_time_100ns(),
+            last: Clocks::now(),
+            slept: None,
+            skipping: None,
+            grace: SLOT_GRACE,
         }
     }
 
     fn tick(&mut self) -> Result<()> {
-        let now = unix_time_ms();
+        self.tick_by(Clocks::now)
+    }
+
+    fn tick_by(&mut self, mut clocks: impl FnMut() -> Clocks) -> Result<()> {
+        // A long task may hold the storage for minutes. What went by until now
+        // may have been sleep; that wait is not.
+        let asked = clocks();
         let policy = lock_storage(&self.storage)?.snapshots().policy()?;
+        self.tick_at(&policy, asked, clocks())
+    }
+
+    /// One look at the schedule: `asked` before waiting for the storage, `now`
+    /// once it was there.
+    fn tick_at(&mut self, policy: &SnapshotPolicy, asked: Clocks, now: Clocks) -> Result<()> {
+        let last = std::mem::replace(&mut self.last, now);
+        if asked.slept_since(&last) || now.slept_since(&asked) {
+            self.skipping = Some(Skipping::JustWoke {
+                slept_from_utc_ms: last.wall_utc_ms,
+                woke_awake_ms: asked.awake_ms,
+            });
+        } else if now.put_back_since(&last) {
+            self.skipping
+                .take_if(|skipping| matches!(skipping, Skipping::JustWoke { .. }));
+        }
+        self.take_back_sleep(now.wall_utc_ms)?;
         if !policy.enabled {
             self.schedule_key = None;
-            self.last_wall_utc_ms = now;
-            self.last_awake_100ns = unbiased_interrupt_time_100ns();
             return Ok(());
         }
 
-        let key = (
-            policy.cycle_started_utc_ms,
-            policy.interval_minutes,
-            policy.capture_all_displays,
-        );
+        let key = schedule_key(policy);
         let interval_ms = i64::from(policy.interval_minutes) * 60_000;
-        if self.schedule_key != Some(key) {
+        let anew = next_boundary(policy.cycle_started_utc_ms, interval_ms, now.wall_utc_ms);
+        // A slot further off than one interval was planned by a clock that has
+        // since been set back.
+        if self.schedule_key != Some(key)
+            || self.next_slot_utc_ms > now.wall_utc_ms.saturating_add(interval_ms)
+        {
             self.schedule_key = Some(key);
-            self.next_slot_utc_ms = next_boundary(policy.cycle_started_utc_ms, interval_ms, now);
-            self.last_wall_utc_ms = now;
-            self.last_awake_100ns = unbiased_interrupt_time_100ns();
+            self.next_slot_utc_ms = anew;
             return Ok(());
         }
-        if now < self.next_slot_utc_ms {
-            self.last_wall_utc_ms = now;
-            self.last_awake_100ns = unbiased_interrupt_time_100ns();
-            return Ok(());
+        // Only slots whose time went by are due. Those a clock put forward
+        // skipped never came, and may yet, once it is put right; `skip_to`
+        // knows the exceptions.
+        let reached = now.wall_by(&last);
+        let put_forward = reached != now.wall_utc_ms;
+        if reached < self.next_slot_utc_ms {
+            return if put_forward {
+                self.skip_to(anew, policy, &last, &now)
+            } else {
+                Ok(())
+            };
         }
 
-        let awake_now_100ns = unbiased_interrupt_time_100ns();
-        let awake_elapsed = awake_now_100ns
-            .saturating_sub(self.last_awake_100ns)
-            .saturating_div(10_000)
-            .min(i64::MAX as u64) as i64;
-        let wall_elapsed = now.saturating_sub(self.last_wall_utc_ms);
-        let resumed_from_sleep = sleep_detected(wall_elapsed, awake_elapsed);
         let latest_due = self.next_slot_utc_ms.saturating_add(
-            now.saturating_sub(self.next_slot_utc_ms)
+            reached
+                .saturating_sub(self.next_slot_utc_ms)
                 .div_euclid(interval_ms)
                 .saturating_mul(interval_ms),
         );
+        let slept = Slept {
+            from_utc_ms: last.wall_utc_ms,
+            until_utc_ms: asked.wall_by(&last),
+            before: asked.slept_since(&last),
+            after: now.slept_since(&asked),
+        };
         // Whatever happens to these slots, the schedule moves on: retrying the
         // same slot would capture the screen again every second.
-        let outcome = self.run_due_slots(&policy, latest_due, resumed_from_sleep, now);
+        let outcome = self.run_due_slots(policy, latest_due, &slept, now.wall_utc_ms);
         self.next_slot_utc_ms = latest_due.saturating_add(interval_ms);
-        self.last_wall_utc_ms = now;
-        self.last_awake_100ns = awake_now_100ns;
-        outcome
+        if put_forward {
+            outcome.and(self.skip_to(anew, policy, &last, &now))
+        } else {
+            outcome
+        }
     }
 
-    /// Records the slots missed in sleep and captures (or records) the latest one.
+    /// Goes on from the slot `next` after the clock was put forward. What it
+    /// skipped is recorded only where the computer is known to have slept.
+    /// It happened between the looks `last` and `now`, which can be a whole
+    /// interval apart.
+    fn skip_to(
+        &mut self,
+        next: i64,
+        policy: &SnapshotPolicy,
+        last: &Clocks,
+        now: &Clocks,
+    ) -> Result<()> {
+        let first = std::mem::replace(&mut self.next_slot_utc_ms, next);
+        let (after, until) = match self.skipping {
+            Some(Skipping::JustWoke {
+                slept_from_utc_ms,
+                woke_awake_ms,
+            }) if last.awake_ms - woke_awake_ms <= JUST_WOKE_MS => (
+                slept_from_utc_ms,
+                // By the clock now put right, awake since then.
+                now.wall_utc_ms - (now.awake_ms - woke_awake_ms),
+            ),
+            Some(Skipping::TakenBack {
+                after_utc_ms,
+                until_utc_ms,
+            }) => (after_utc_ms, until_utc_ms),
+            _ => return Ok(()),
+        };
+        let mut skipped = missed_slots(
+            first,
+            next.min(until.saturating_add(1)),
+            i64::from(policy.interval_minutes) * 60_000,
+        );
+        skipped.retain(|slot| *slot > after);
+        let Some(last) = skipped.last() else {
+            return Ok(());
+        };
+        if lock_storage(&self.storage)?.is_quarantined() {
+            return Ok(());
+        }
+        // Should this clock be the wrong one, they can be taken back again.
+        self.slept = Some((after, *last));
+        self.record_missed_slots(
+            &skipped,
+            policy.capture_all_displays,
+            SnapshotMissingReason::Sleep,
+        )
+    }
+
+    /// Takes back omissions of the latest sleep whose time has not come after
+    /// all: the clock was wrong on waking and has since been put right. A clock
+    /// set to before that sleep began is itself wrong and takes nothing back.
+    fn take_back_sleep(&mut self, now: i64) -> Result<()> {
+        let Some((from, last)) = self.slept else {
+            return Ok(());
+        };
+        if now < from || last <= now {
+            return Ok(());
+        }
+        {
+            let storage = lock_storage(&self.storage)?;
+            if storage.is_quarantined() {
+                return Ok(());
+            }
+            storage.snapshots().forget_sleep_omissions(now, last)?;
+        }
+        // Only now, so that a failure is tried again.
+        self.slept = None;
+        self.skipping = Some(Skipping::TakenBack {
+            after_utc_ms: now,
+            until_utc_ms: last,
+        });
+        // Those slots are still to come, so plan anew.
+        self.schedule_key = None;
+        Ok(())
+    }
+
+    /// Records the slots whose time has passed and captures (or records) the
+    /// latest one.
     fn run_due_slots(
         &mut self,
         policy: &SnapshotPolicy,
         latest_due: i64,
-        resumed_from_sleep: bool,
+        stretch: &Slept,
         now: i64,
     ) -> Result<()> {
         let interval_ms = i64::from(policy.interval_minutes) * 60_000;
@@ -324,56 +501,96 @@ impl Scheduler {
         if lock_storage(&self.storage)?.is_quarantined() {
             return Ok(());
         }
-        while self.next_slot_utc_ms < latest_due {
-            self.record_sleep_slot(self.next_slot_utc_ms, policy.capture_all_displays)?;
-            self.next_slot_utc_ms = self.next_slot_utc_ms.saturating_add(interval_ms);
-        }
-        if resumed_from_sleep && latest_due < now.saturating_sub(5_000) {
-            self.record_sleep_slot(latest_due, policy.capture_all_displays)?;
-        } else {
-            let captured = try_run_heavy_task(|| {
-                if self.observer.is_none() {
-                    self.observer = Some(
-                        WindowObserver::new().context("failed to initialize window observer")?,
-                    );
-                }
-                let observer = self.observer.as_mut().expect("observer is initialized");
-                capture_slot(
-                    &self.storage,
-                    &self.data_directory,
-                    policy,
-                    latest_due,
-                    SnapshotTrigger::Scheduled,
-                    observer,
-                )?;
-                Ok(())
-            });
-            match captured {
-                Some(Ok(())) => {}
-                Some(Err(error)) => {
-                    eprintln!("scheduled snapshot slot failed: {error:#}");
-                    record_session_missing(
-                        &self.storage,
-                        latest_due,
-                        SnapshotTrigger::Scheduled,
-                        SnapshotMissingReason::CaptureFailed,
-                    )?;
-                }
-                None => {
-                    eprintln!("scheduled snapshot slot skipped while another heavy task ran");
-                    record_session_missing(
-                        &self.storage,
-                        latest_due,
-                        SnapshotTrigger::Scheduled,
-                        SnapshotMissingReason::CaptureFailed,
-                    )?;
-                }
+        let not_after = latest_due.saturating_add(self.grace.as_millis() as i64);
+        let late = now > not_after;
+        let missed = missed_slots(
+            self.next_slot_utc_ms,
+            if late {
+                latest_due.saturating_add(interval_ms)
+            } else {
+                latest_due
+            },
+            interval_ms,
+        );
+        // Slots are in order, so those of either stretch are too.
+        let (before, after) =
+            missed.split_at(missed.partition_point(|slot| *slot <= stretch.until_utc_ms));
+        for (slots, slept) in [(before, stretch.before), (after, stretch.after)] {
+            let reason = if slept {
+                SnapshotMissingReason::Sleep
+            } else {
+                SnapshotMissingReason::CaptureFailed
+            };
+            self.record_missed_slots(slots, policy.capture_all_displays, reason)?;
+            if reason == SnapshotMissingReason::Sleep
+                && let Some(last) = slots.last()
+            {
+                self.slept = Some((stretch.from_utc_ms, *last));
             }
         }
+        if late {
+            return Ok(());
+        }
+        // Another heavy task gets a moment to end, as most do.
+        let patience = Duration::from_millis(not_after.saturating_sub(now).max(0) as u64);
+        let captured = heavy_task::TURN
+            .take_within(patience)
+            .map(|_turn| self.capture_due(policy, latest_due, not_after));
+        match captured {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(error)) => eprintln!("scheduled snapshot slot failed: {error:#}"),
+            None => eprintln!("scheduled snapshot slot skipped while another heavy task ran"),
+        }
+        record_session_missing(
+            &self.storage,
+            latest_due,
+            SnapshotTrigger::Scheduled,
+            SnapshotMissingReason::CaptureFailed,
+        )?;
         Ok(())
     }
 
-    fn record_sleep_slot(&self, slot_utc_ms: i64, all_displays: bool) -> Result<()> {
+    /// Captures the slot that is due, in the turn taken for it.
+    fn capture_due(
+        &mut self,
+        planned: &SnapshotPolicy,
+        slot_utc_ms: i64,
+        not_after: i64,
+    ) -> Result<()> {
+        // Turned off, planned anew or replaced with the dataset while waiting:
+        // the slot is no longer one of the schedule's.
+        let policy = lock_storage(&self.storage)?.snapshots().policy()?;
+        if !policy.enabled || schedule_key(&policy) != schedule_key(planned) {
+            return Ok(());
+        }
+        if self.observer.is_none() {
+            self.observer =
+                Some(WindowObserver::new().context("failed to initialize window observer")?);
+        }
+        let observer = self.observer.as_mut().expect("observer is initialized");
+        capture_slot(
+            &self.storage,
+            &self.data_directory,
+            &policy,
+            slot_utc_ms,
+            SnapshotTrigger::Scheduled,
+            Some(not_after),
+            observer,
+        )?;
+        Ok(())
+    }
+
+    /// Records slots that went by without an image. The displays are those there
+    /// now.
+    fn record_missed_slots(
+        &self,
+        slots: &[i64],
+        all_displays: bool,
+        reason: SnapshotMissingReason,
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
         let targets = if all_displays {
             enumerate_outputs().unwrap_or_default()
         } else {
@@ -384,15 +601,66 @@ impl Scheduler {
         } else {
             targets.iter().map(OutputTarget::display).collect()
         };
-        record_missing(
-            &self.storage,
-            slot_utc_ms,
-            SnapshotTrigger::Scheduled,
-            &displays,
-            SnapshotMissingReason::Sleep,
-        )?;
+        for slots in slots.chunks(MISSED_SLOTS_AT_ONCE) {
+            lock_storage(&self.storage)?
+                .snapshots()
+                .record_missing_slots(slots, &displays, SnapshotTrigger::Scheduled, reason)?;
+        }
         Ok(())
     }
+}
+
+/// Why slots skipped by a clock put forward may have been slept through.
+#[derive(Clone, Copy)]
+enum Skipping {
+    /// The hardware clock may have been behind on waking, and with it all that
+    /// tells how long the sleep was.
+    JustWoke {
+        slept_from_utc_ms: i64,
+        woke_awake_ms: i64,
+    },
+    /// The omissions of a sleep, up to and including the last, were taken back
+    /// when the clock was put back. It may have been right before.
+    TakenBack {
+        after_utc_ms: i64,
+        until_utc_ms: i64,
+    },
+}
+
+/// Whether the computer slept before the storage was asked for, and while
+/// waiting for it.
+struct Slept {
+    from_utc_ms: i64,
+    until_utc_ms: i64,
+    before: bool,
+    after: bool,
+}
+
+/// What the slots are planned by; another key plans them anew.
+fn schedule_key(policy: &SnapshotPolicy) -> (i64, u32, bool) {
+    (
+        policy.cycle_started_utc_ms,
+        policy.interval_minutes,
+        policy.capture_all_displays,
+    )
+}
+
+/// The slots from `first` up to `end`, one an interval, however old: cleaning up
+/// takes images away but keeps what says that one is missing.
+fn missed_slots(first: i64, end: i64, interval_ms: i64) -> Vec<i64> {
+    let mut first = first;
+    let count = end
+        .saturating_sub(first)
+        .max(0)
+        .saturating_add(interval_ms - 1)
+        .div_euclid(interval_ms);
+    if count > MISSED_SLOTS {
+        eprintln!("snapshot slots before the newest {MISSED_SLOTS} missed ones are not recorded");
+        first = first.saturating_add((count - MISSED_SLOTS).saturating_mul(interval_ms));
+    }
+    (first..end)
+        .step_by(usize::try_from(interval_ms).unwrap_or(usize::MAX))
+        .collect()
 }
 
 /// How long the scheduler waits after `failures` failed ticks in a row: one
@@ -411,6 +679,7 @@ fn capture_slot(
     policy: &SnapshotPolicy,
     slot_utc_ms: i64,
     trigger: SnapshotTrigger,
+    not_after: Option<i64>,
     observer: &mut WindowObserver,
 ) -> Result<CaptureSummary> {
     let (data_directory, control_directory, paused) = {
@@ -470,6 +739,16 @@ fn capture_slot(
     }
     let exclusions = lock_storage(storage)?.snapshots().exclusions()?;
     let captured_at = unix_time_ms().max(slot_utc_ms);
+    // Waiting for the turn or the storage took too long: an image now would no
+    // longer be the slot's own.
+    if not_after.is_some_and(|limit| captured_at > limit) {
+        return record_session_missing(
+            storage,
+            slot_utc_ms,
+            trigger,
+            SnapshotMissingReason::CaptureFailed,
+        );
+    }
     let mut summary = CaptureSummary {
         slot_utc_ms,
         ..CaptureSummary::default()
@@ -737,21 +1016,24 @@ fn select_display_index(
         .or_else(|| (!displays.is_empty()).then_some(0))
 }
 
-/// The display's pixels, with the pointer drawn in.
+/// The display's image, bounded in size, with the pointer drawn in.
 fn grab_output(target: &OutputTarget) -> Result<RgbaImage> {
+    let desktop = &target.desc.DesktopCoordinates;
     let mut image = match duplicate_frame(target)? {
         Some(image) => image,
         // A still desktop may present nothing after the pointer-only first frame;
         // copy the same area through GDI instead.
-        None => copy_screen_area(&target.desc.DesktopCoordinates)?,
+        None => copy_screen_area(desktop)?,
     };
-    overlay_cursor(&mut image, &target.desc.DesktopCoordinates)?;
+    // An image without the pointer is still the slot's image.
+    if let Err(error) = overlay_cursor(&mut image, desktop) {
+        eprintln!("snapshot taken without the pointer: {error:#}");
+    }
     Ok(image)
 }
 
-/// The grabbed pixels, bounded in size and encoded for storage.
+/// The image encoded for storage.
 fn encode_output(image: RgbaImage) -> Result<CapturedFrame> {
-    let image = bound_image(image, MAX_SNAPSHOT_DIMENSION);
     let (width, height) = image.dimensions();
     let (channel_low, channel_high) = image
         .as_raw()
@@ -776,7 +1058,8 @@ fn encode_output(image: RgbaImage) -> Result<CapturedFrame> {
     })
 }
 
-/// The output's image through desktop duplication, unrotated, or `None` when no
+/// The output's image through desktop duplication, bounded and turned the way it
+/// is seen, or `None` when no
 /// frame presenting the desktop arrives in time.
 fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
     let (device, context) = create_device(&target.adapter)?;
@@ -826,20 +1109,17 @@ fn duplicate_frame(target: &OutputTarget) -> Result<Option<RgbaImage>> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `staging` is a CPU-readable staging texture created above, and `mapped` is a live out value.
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
-        let converted = copy_mapped_rgba_rotated(&source_desc, &mapped, target.desc.Rotation);
+        let image = shrink_mapped(&source_desc, &mapped);
         // SAFETY: `staging` was mapped above and is unmapped once, after the copy that read it.
         unsafe { context.Unmap(&staging, 0) };
-        let (width, height) =
-            rotated_dimensions(source_desc.Width, source_desc.Height, target.desc.Rotation);
-        RgbaImage::from_raw(width, height, converted?)
-            .context("captured desktop buffer has inconsistent dimensions")
+        Ok(rotate_image(image?, target.desc.Rotation))
     })();
     // SAFETY: The frame acquired above is released once, after its texture is no longer used.
     let released = unsafe { duplication.ReleaseFrame() };
     result.and_then(|image| released.map(|_| Some(image)).map_err(Into::into))
 }
 
-/// Copy a desktop area, in physical pixels, through GDI.
+/// Copy a desktop area, given in physical pixels, through GDI, bounded in size.
 fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     if width <= 0 || height <= 0 {
@@ -860,6 +1140,8 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
         }
         // SAFETY: `memory` and `bitmap` are live; the previous object is selected back below.
         let old = unsafe { SelectObject(memory, HGDIOBJ(bitmap.0)) };
+        // Copied in one go, so what moves meanwhile is not torn; only reading
+        // it out goes in bands.
         // SAFETY: Both DCs are live, and the copied rectangle is the bitmap's own size.
         let copied = unsafe {
             BitBlt(
@@ -874,38 +1156,12 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
                 SRCCOPY | CAPTUREBLT,
             )
         };
+        let image = copied
+            .map_err(anyhow::Error::from)
+            .and_then(|()| shrink_dc(memory, width, height));
         // SAFETY: Puts back the object that the earlier SelectObject returned.
         unsafe { SelectObject(memory, old) };
-        copied?;
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB.0;
-        let mut pixels = vec![0_u8; width as usize * height as usize * 4];
-        // SAFETY: `memory` and `bitmap` are live; `info` describes 32-bit top-down rows of `width`, so `pixels` holds exactly `height` rows.
-        let lines = unsafe {
-            GetDIBits(
-                memory,
-                bitmap,
-                0,
-                height as u32,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        };
-        if lines != height {
-            bail!("failed to read the screen copy");
-        }
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        RgbaImage::from_raw(width as u32, height as u32, pixels)
-            .context("screen copy has inconsistent dimensions")
+        image
     })();
     // SAFETY: Each GDI object created above is released once here, whether or not the copy succeeded.
     unsafe {
@@ -914,6 +1170,107 @@ fn copy_screen_area(rect: &RECT) -> Result<RgbaImage> {
         ReleaseDC(None, screen);
     }
     result
+}
+
+/// Rows of a screen copy read at once.
+const ROWS_AT_ONCE: i32 = 64;
+
+/// The top-left `width` by `height` pixels of a DC, bounded in size.
+fn shrink_dc(source: HDC, width: i32, height: i32) -> Result<RgbaImage> {
+    let band = Dib::new(width, height.min(ROWS_AT_ONCE))?;
+    let mut shrinker = Shrinker::new(width as u32, height as u32, MAX_SNAPSHOT_DIMENSION);
+    let mut rgb = Vec::with_capacity(width as usize * 3);
+    for top in (0..height).step_by(ROWS_AT_ONCE as usize) {
+        let rows = ROWS_AT_ONCE.min(height - top);
+        // SAFETY: Both DCs are live for the call, and the band has room for `rows` rows of `width`.
+        unsafe { BitBlt(band.dc, 0, 0, width, rows, Some(source), 0, top, SRCCOPY) }?;
+        for row in band
+            .pixels()
+            .chunks_exact(width as usize * 4)
+            .take(rows as usize)
+        {
+            rgb.clear();
+            rgb.extend(
+                row.chunks_exact(4)
+                    .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]),
+            );
+            shrinker.push(&rgb);
+        }
+    }
+    shrinker.finish()
+}
+
+/// A bitmap of 32-bit BGR rows from the top, in memory both GDI and this
+/// process reach, with a DC to draw on it.
+struct Dib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    bytes: usize,
+}
+
+impl Dib {
+    fn new(width: i32, height: i32) -> Result<Self> {
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        // SAFETY: A null DC asks for one compatible with the screen; it is deleted on drop or on the error path below.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            bail!("failed to create a drawing context");
+        }
+        let mut bits = null_mut();
+        // SAFETY: `info` outlives the call and `bits` is a live out pointer; the DIB memory belongs to the bitmap, which is deleted on drop.
+        let created = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let bitmap = match created {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                // SAFETY: `dc` was created above and is deleted once on this error path.
+                let _ = unsafe { DeleteDC(dc) };
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            dc,
+            bitmap,
+            // SAFETY: `dc` and `bitmap` are live; the previous object is selected back on drop.
+            old: unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) },
+            bits: bits.cast(),
+            bytes: width as usize * height as usize * 4,
+        })
+    }
+
+    /// Makes every pixel the same grey.
+    fn fill(&mut self, grey: u8) {
+        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have batched.
+        let _ = unsafe { GdiFlush() };
+        // SAFETY: CreateDIBSection gave `bits`, which the bitmap owns until this is dropped: at 32 bits a pixel, `bytes` bytes without padding. `&mut self` keeps every slice over them away.
+        unsafe { std::ptr::write_bytes(self.bits, grey, self.bytes) };
+    }
+
+    /// What has been drawn so far.
+    fn pixels(&self) -> &[u8] {
+        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have batched, so the memory holds it before it is read.
+        let _ = unsafe { GdiFlush() };
+        // SAFETY: The `bytes` bytes the bitmap owns until this is dropped; GDI has finished writing them, and callers draw again only once they are done with the slice.
+        unsafe { std::slice::from_raw_parts(self.bits, self.bytes) }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once.
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
 }
 
 fn create_device(adapter: &IDXGIAdapter) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -952,10 +1309,11 @@ fn duplicate_output(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGI
     unsafe { output1.DuplicateOutput(device) }.map_err(Into::into)
 }
 
-fn copy_mapped_rgba(
+/// The mapped desktop, bounded in size, read row by row.
+fn shrink_mapped(
     desc: &D3D11_TEXTURE2D_DESC,
     mapped: &D3D11_MAPPED_SUBRESOURCE,
-) -> Result<Vec<u8>> {
+) -> Result<RgbaImage> {
     let bytes_per_pixel = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
         4
     } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
@@ -967,8 +1325,8 @@ fn copy_mapped_rgba(
     if mapped.pData.is_null() || (mapped.RowPitch as usize) < row_bytes {
         bail!("desktop duplication returned an invalid mapped surface");
     }
-    let pixel_count = desc.Width as usize * desc.Height as usize;
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let mut shrinker = Shrinker::new(desc.Width, desc.Height, MAX_SNAPSHOT_DIMENSION);
+    let mut rgb = Vec::with_capacity(desc.Width as usize * 3);
     for y in 0..desc.Height as usize {
         // SAFETY: `pData` is non-null and each mapped row holds at least `row_bytes` (both checked above); rows `0..Height` lie inside the mapped subresource, which stays mapped until the caller unmaps it.
         let row = unsafe {
@@ -977,90 +1335,24 @@ fn copy_mapped_rgba(
                 row_bytes,
             )
         };
-        if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-            for pixel in row.chunks_exact(4) {
-                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-            }
+        rgb.clear();
+        if bytes_per_pixel == 4 {
+            rgb.extend(
+                row.chunks_exact(4)
+                    .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]),
+            );
         } else {
-            for pixel in row.chunks_exact(8) {
-                for channel in 0..3 {
-                    let bits = u16::from_le_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
-                    rgba.push(tone_map_scrgb(half_to_f32(bits)));
-                }
-                rgba.push(255);
-            }
+            rgb.extend(row.chunks_exact(8).flat_map(|pixel| {
+                [0, 2, 4].map(|at| {
+                    tone_map_scrgb(half_to_f32(u16::from_le_bytes([pixel[at], pixel[at + 1]])))
+                })
+            }));
         }
+        shrinker.push(&rgb);
     }
-    Ok(rgba)
+    shrinker.finish()
 }
 
-fn rotated_dimensions(width: u32, height: u32, rotation: DXGI_MODE_ROTATION) -> (u32, u32) {
-    if rotation == DXGI_MODE_ROTATION_ROTATE90 || rotation == DXGI_MODE_ROTATION_ROTATE270 {
-        (height, width)
-    } else {
-        (width, height)
-    }
-}
-
-/// Convert the mapped pixels directly into the rotated output, retaining one
-/// full RGBA buffer instead of an unrotated buffer and another rotated copy.
-fn copy_mapped_rgba_rotated(
-    desc: &D3D11_TEXTURE2D_DESC,
-    mapped: &D3D11_MAPPED_SUBRESOURCE,
-    rotation: DXGI_MODE_ROTATION,
-) -> Result<Vec<u8>> {
-    if rotation == DXGI_MODE_ROTATION_IDENTITY || rotation == DXGI_MODE_ROTATION(0) {
-        return copy_mapped_rgba(desc, mapped);
-    }
-    let stride = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
-        4
-    } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        8
-    } else {
-        bail!("unsupported desktop duplication format {}", desc.Format.0);
-    };
-    let (width, height) = (desc.Width as usize, desc.Height as usize);
-    if mapped.pData.is_null() || (mapped.RowPitch as usize) < width * stride {
-        bail!("desktop duplication returned an invalid mapped surface");
-    }
-    let (output_width, _) = rotated_dimensions(desc.Width, desc.Height, rotation);
-    let mut rgba = vec![0; width * height * 4];
-    for y in 0..height {
-        // SAFETY: `pData` is non-null and each mapped row holds at least `width * stride` bytes (both checked above); rows `0..height` lie inside the mapped subresource, which stays mapped until the caller unmaps it.
-        let row = unsafe {
-            std::slice::from_raw_parts(
-                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                width * stride,
-            )
-        };
-        for (x, pixel) in row.chunks_exact(stride).enumerate() {
-            let color = if stride == 4 {
-                [pixel[2], pixel[1], pixel[0], 255]
-            } else {
-                let channel = |index: usize| {
-                    tone_map_scrgb(half_to_f32(u16::from_le_bytes([
-                        pixel[index * 2],
-                        pixel[index * 2 + 1],
-                    ])))
-                };
-                [channel(0), channel(1), channel(2), 255]
-            };
-            let (to_x, to_y) = if rotation == DXGI_MODE_ROTATION_ROTATE90 {
-                (height - 1 - y, x)
-            } else if rotation == DXGI_MODE_ROTATION_ROTATE180 {
-                (width - 1 - x, height - 1 - y)
-            } else {
-                debug_assert_eq!(rotation, DXGI_MODE_ROTATION_ROTATE270);
-                (y, width - 1 - x)
-            };
-            let offset = (to_y * output_width as usize + to_x) * 4;
-            rgba[offset..offset + 4].copy_from_slice(&color);
-        }
-    }
-    Ok(rgba)
-}
-
-#[cfg(test)]
 fn rotate_image(image: RgbaImage, rotation: DXGI_MODE_ROTATION) -> RgbaImage {
     if rotation == DXGI_MODE_ROTATION_ROTATE90 {
         image::imageops::rotate90(&image)
@@ -1074,106 +1366,112 @@ fn rotate_image(image: RgbaImage, rotation: DXGI_MODE_ROTATION) -> RgbaImage {
     }
 }
 
-fn bound_image(image: RgbaImage, maximum: u32) -> RgbaImage {
-    let (width, height) = image.dimensions();
-    if width <= maximum && height <= maximum {
-        return image;
-    }
-    let scale = maximum as f64 / f64::from(width.max(height));
-    let new_width = (f64::from(width) * scale).round().max(1.0) as u32;
-    let new_height = (f64::from(height) * scale).round().max(1.0) as u32;
-    image::imageops::resize(&image, new_width, new_height, FilterType::Triangle)
-}
-
-fn overlay_cursor(image: &mut RgbaImage, desktop_rect: &RECT) -> Result<()> {
+/// Draws the pointer where it is, as large as the image shows the desktop.
+fn overlay_cursor(image: &mut RgbaImage, desktop: &RECT) -> Result<()> {
     let mut cursor = CURSORINFO {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: `cursor.cbSize` is set and `cursor` is a live out value.
     unsafe { GetCursorInfo(&mut cursor) }?;
+    let at = cursor.ptScreenPos;
     if cursor.flags != CURSOR_SHOWING
-        || cursor.ptScreenPos.x < desktop_rect.left
-        || cursor.ptScreenPos.x >= desktop_rect.right
-        || cursor.ptScreenPos.y < desktop_rect.top
-        || cursor.ptScreenPos.y >= desktop_rect.bottom
+        || !(desktop.left..desktop.right).contains(&at.x)
+        || !(desktop.top..desktop.bottom).contains(&at.y)
     {
         return Ok(());
     }
-
-    let width = image.width();
-    let height = image.height();
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
-    info.bmiHeader.biWidth = width as i32;
-    info.bmiHeader.biHeight = -(height as i32);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB.0;
-    // SAFETY: A null DC asks for one compatible with the screen; it is deleted below.
-    let dc = unsafe { CreateCompatibleDC(None) };
-    if dc.is_invalid() {
-        bail!("failed to create cursor composition context");
-    }
-    let mut bits = null_mut();
-    // SAFETY: `info` outlives the call and `bits` is a live out pointer; the DIB memory belongs to `bitmap`, which is deleted below.
-    let bitmap = match unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }
-    {
-        Ok(bitmap) => bitmap,
-        Err(error) => {
-            // SAFETY: `dc` was created above and is deleted once on this error path.
-            let _ = unsafe { DeleteDC(dc) };
-            return Err(error.into());
+    let drawn = draw_cursor(cursor.hCursor.into())?;
+    let scale = f64::from(image.width()) / f64::from(desktop.right - desktop.left);
+    let scaled = |length: i32| f64::from(length) * scale;
+    let size = |length: u32| (f64::from(length) * scale).round().max(1.0) as u32;
+    let (width, height) = drawn.on_black.dimensions();
+    let shrink = |image: &RgbaImage| -> Result<RgbaImage> {
+        let mut shrinker = Shrinker::to(width, height, size(width), size(height));
+        let mut rgb = Vec::with_capacity(width as usize * 3);
+        for row in image.rows() {
+            rgb.clear();
+            rgb.extend(row.flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+            shrinker.push(&rgb);
         }
+        shrinker.finish()
     };
-    // SAFETY: `dc` and `bitmap` are live; the previous object is selected back below.
-    let old = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
-    let byte_count = width as usize * height as usize * 4;
-    // SAFETY: CreateDIBSection succeeded, so `bits` points at the DIB's pixels, owned
-    // by `bitmap` until it is deleted below. At 32 bits per pixel every row is
-    // already DWORD-aligned, so the top-down DIB is exactly `width * height * 4`
-    // bytes with no row padding. Nothing has drawn into it yet, and this slice is
-    // last used before DrawIconEx writes the same memory through `dc`.
-    let dib = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, byte_count) };
-    for (source, destination) in image.as_raw().chunks_exact(4).zip(dib.chunks_exact_mut(4)) {
-        destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
-    }
-    let mut icon_info = ICONINFO::default();
-    // SAFETY: The cursor handle is passed by value and `icon_info` is a live out value whose bitmaps are deleted below.
-    let draw_result =
-        unsafe { GetIconInfo(cursor.hCursor.into(), &mut icon_info) }.and_then(|_| {
-            let x = cursor.ptScreenPos.x - desktop_rect.left - icon_info.xHotspot as i32;
-            let y = cursor.ptScreenPos.y - desktop_rect.top - icon_info.yHotspot as i32;
-            // SAFETY: `dc` holds the selected DIB, and the cursor handle is passed by value.
-            unsafe { DrawIconEx(dc, x, y, cursor.hCursor.into(), 0, 0, 0, None, DI_NORMAL) }
-        });
-    if !icon_info.hbmMask.is_invalid() {
-        // SAFETY: GetIconInfo created this mask bitmap for the caller, which deletes it once.
-        let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmMask.0)) };
-    }
-    if !icon_info.hbmColor.is_invalid() {
-        // SAFETY: GetIconInfo created this colour bitmap for the caller, which deletes it once.
-        let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbmColor.0)) };
-    }
-    if draw_result.is_ok() {
-        // SAFETY: Takes no arguments; it only makes GDI finish drawing it may have
-        // batched, so the DIB's memory holds the cursor before it is read below.
-        let _ = unsafe { GdiFlush() };
-        // SAFETY: The same `byte_count` bytes as above, still owned by `bitmap`, which
-        // is deleted only after this read. GDI has finished writing (flushed above),
-        // and no mutable reference to the memory is alive any more.
-        let dib = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_count) };
-        for (source, destination) in dib.chunks_exact(4).zip(image.as_mut().chunks_exact_mut(4)) {
-            destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+    lay_over(
+        image,
+        &shrink(&drawn.on_black)?,
+        &shrink(&drawn.on_white)?,
+        scaled(at.x - desktop.left - drawn.hotspot.x).round() as i64,
+        scaled(at.y - desktop.top - drawn.hotspot.y).round() as i64,
+    );
+    Ok(())
+}
+
+/// A pointer drawn on black and on white, which together tell how it covers any
+/// background, and the point in it that points.
+struct DrawnCursor {
+    on_black: RgbaImage,
+    on_white: RgbaImage,
+    hotspot: POINT,
+}
+
+/// Pointers are far smaller; a larger answer is not one.
+const MAX_CURSOR_SIDE: i32 = 1024;
+
+fn draw_cursor(cursor: HICON) -> Result<DrawnCursor> {
+    let mut icon = ICONINFO::default();
+    // SAFETY: The cursor handle is passed by value and `icon` is a live out value whose bitmaps are deleted below.
+    unsafe { GetIconInfo(cursor, &mut icon) }?;
+    let mut shape = BITMAP::default();
+    // A pointer without colours has its two masks in one bitmap, one above the other.
+    let colored = !icon.hbmColor.is_invalid();
+    let bitmap = if colored { icon.hbmColor } else { icon.hbmMask };
+    // SAFETY: `bitmap` is live until it is deleted below, and the pointer and size describe the same live BITMAP.
+    let described = unsafe {
+        GetObjectW(
+            HGDIOBJ(bitmap.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut shape).cast()),
+        )
+    };
+    for bitmap in [icon.hbmMask, icon.hbmColor] {
+        if !bitmap.is_invalid() {
+            // SAFETY: GetIconInfo created the bitmap for the caller, which deletes it once.
+            let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
         }
     }
-    // SAFETY: Restores the DC's original object, then deletes the bitmap and DC once; no slice over the DIB outlives this point.
-    unsafe {
-        SelectObject(dc, old);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(dc);
+    let width = shape.bmWidth;
+    let height = if colored {
+        shape.bmHeight
+    } else {
+        shape.bmHeight / 2
+    };
+    let sides = 1..=MAX_CURSOR_SIDE;
+    if described == 0 || !sides.contains(&width) || !sides.contains(&height) {
+        bail!("the pointer has no usable size ({width}x{height})");
     }
-    draw_result.map_err(Into::into)
+    Ok(DrawnCursor {
+        on_black: draw_icon_on(cursor, width, height, 0)?,
+        on_white: draw_icon_on(cursor, width, height, 255)?,
+        hotspot: POINT {
+            x: icon.xHotspot as i32,
+            y: icon.yHotspot as i32,
+        },
+    })
+}
+
+/// The icon drawn at its own size on a background of one grey.
+fn draw_icon_on(icon: HICON, width: i32, height: i32, background: u8) -> Result<RgbaImage> {
+    let mut canvas = Dib::new(width, height)?;
+    canvas.fill(background);
+    // SAFETY: `canvas` holds a live DC, and the icon handle is passed by value.
+    unsafe { DrawIconEx(canvas.dc, 0, 0, icon, width, height, 0, None, DI_NORMAL) }?;
+    let pixels = canvas
+        .pixels()
+        .chunks_exact(4)
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
+        .collect();
+    RgbaImage::from_raw(width as u32, height as u32, pixels)
+        .context("the drawn pointer has inconsistent dimensions")
 }
 
 fn session_missing_reason() -> Option<SnapshotMissingReason> {
@@ -1338,10 +1636,9 @@ fn intersection_area(first: &RECT, second: &RECT) -> i64 {
     }
 }
 
+/// The first slot after `now`. A cycle that starts later, as after the clock was
+/// set back, is counted backwards from its start.
 fn next_boundary(cycle_started_utc_ms: i64, interval_ms: i64, now_utc_ms: i64) -> i64 {
-    if now_utc_ms < cycle_started_utc_ms {
-        return cycle_started_utc_ms;
-    }
     cycle_started_utc_ms.saturating_add(
         now_utc_ms
             .saturating_sub(cycle_started_utc_ms)
@@ -1349,15 +1646,6 @@ fn next_boundary(cycle_started_utc_ms: i64, interval_ms: i64, now_utc_ms: i64) -
             .saturating_add(1)
             .saturating_mul(interval_ms),
     )
-}
-
-fn unbiased_interrupt_time_100ns() -> u64 {
-    // SAFETY: Takes no arguments and returns the unbiased interrupt time.
-    unsafe { QueryUnbiasedInterruptTimePrecise() }
-}
-
-fn sleep_detected(wall_elapsed_ms: i64, awake_elapsed_ms: i64) -> bool {
-    wall_elapsed_ms.saturating_sub(awake_elapsed_ms) > 5_000
 }
 
 fn half_to_f32(bits: u16) -> f32 {
@@ -1405,9 +1693,14 @@ fn unix_time_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::{
+        Foundation::COLORREF,
+        Graphics::Gdi::SetPixelV,
+        UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW},
+    };
 
     #[test]
-    fn fused_rotation_matches_the_previous_pixels_for_bgra_and_hdr() {
+    fn a_mapped_desktop_is_read_in_both_formats_without_its_row_padding() {
         for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
             let stride = if format == DXGI_FORMAT_B8G8R8A8_UNORM {
                 4
@@ -1415,17 +1708,17 @@ mod tests {
                 8
             };
             let row_pitch = 3 * stride + 8;
-            let mut source = vec![0u8; row_pitch * 2];
-            for y in 0..2 {
-                for x in 0..3 {
-                    let pixel =
-                        &mut source[y * row_pitch + x * stride..y * row_pitch + (x + 1) * stride];
+            let mut source = vec![0xEE_u8; row_pitch * 2];
+            for (y, row) in source.chunks_exact_mut(row_pitch).enumerate() {
+                for (x, pixel) in row.chunks_exact_mut(stride).take(3).enumerate() {
                     if stride == 4 {
                         pixel.copy_from_slice(&[x as u8 * 40, y as u8 * 70, 200, 23]);
                     } else {
-                        for (index, value) in [0u16, 0x3800, 0x3c00, 0x3c00].into_iter().enumerate()
+                        for (channel, value) in
+                            [0_u16, 0x3800, 0x3c00, 0x3c00].into_iter().enumerate()
                         {
-                            pixel[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                            pixel[channel * 2..channel * 2 + 2]
+                                .copy_from_slice(&value.to_le_bytes());
                         }
                     }
                 }
@@ -1441,43 +1734,524 @@ mod tests {
                 RowPitch: row_pitch as u32,
                 ..Default::default()
             };
-            let original = copy_mapped_rgba(&desc, &mapped).unwrap();
-            for rotation in [
-                DXGI_MODE_ROTATION_IDENTITY,
-                DXGI_MODE_ROTATION_ROTATE90,
-                DXGI_MODE_ROTATION_ROTATE180,
-                DXGI_MODE_ROTATION_ROTATE270,
+            let expected = RgbaImage::from_fn(3, 2, |x, y| {
+                image::Rgba(if stride == 4 {
+                    [200, y as u8 * 70, x as u8 * 40, 255]
+                } else {
+                    [0, tone_map_scrgb(0.5), tone_map_scrgb(1.0), 255]
+                })
+            });
+            let image = shrink_mapped(&desc, &mapped).unwrap();
+            assert_eq!(image, expected);
+            assert_eq!(
+                rotate_image(image.clone(), DXGI_MODE_ROTATION_IDENTITY),
+                expected
+            );
+            // Where the top left corner goes, turning clockwise.
+            for (rotation, size, corner) in [
+                (DXGI_MODE_ROTATION_ROTATE90, (2, 3), (1, 0)),
+                (DXGI_MODE_ROTATION_ROTATE180, (3, 2), (2, 1)),
+                (DXGI_MODE_ROTATION_ROTATE270, (2, 3), (0, 2)),
             ] {
-                let reference = rotate_image(
-                    RgbaImage::from_raw(3, 2, original.clone()).unwrap(),
-                    rotation,
-                );
-                let (width, height) = rotated_dimensions(3, 2, rotation);
-                let actual = RgbaImage::from_raw(
-                    width,
-                    height,
-                    copy_mapped_rgba_rotated(&desc, &mapped, rotation).unwrap(),
-                )
+                let mut marked = image.clone();
+                marked.put_pixel(0, 0, image::Rgba([1, 2, 3, 255]));
+                let turned = rotate_image(marked, rotation);
+                assert_eq!(turned.dimensions(), size);
+                assert_eq!(turned.get_pixel(corner.0, corner.1).0, [1, 2, 3, 255]);
+            }
+            let short = D3D11_MAPPED_SUBRESOURCE {
+                RowPitch: 3 * stride as u32 - 1,
+                ..mapped
+            };
+            assert!(shrink_mapped(&desc, &short).is_err());
+        }
+    }
+
+    #[test]
+    fn a_screen_copy_is_read_whole_and_the_right_way_up() {
+        // Taller than two bands, the last one short.
+        let (width, height) = (5, 2 * ROWS_AT_ONCE + 3);
+        let source = Dib::new(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                // SAFETY: `source` holds a live DC; the point lies on its bitmap.
+                unsafe {
+                    SetPixelV(
+                        source.dc,
+                        x,
+                        y,
+                        COLORREF(y as u32 | (x as u32 * 50) << 8 | 7 << 16),
+                    )
+                }
                 .unwrap();
-                assert_eq!(actual, reference);
-                let old = bound_image(reference, 2);
-                let new = bound_image(actual, 2);
-                assert_eq!(new, old);
-                let encode = |pixels: &RgbaImage| {
-                    let mut webp = Vec::new();
-                    image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
-                        .write_image(
-                            pixels.as_raw(),
-                            pixels.width(),
-                            pixels.height(),
-                            ExtendedColorType::Rgba8,
-                        )
-                        .unwrap();
-                    webp
-                };
-                assert_eq!(encode(&new), encode(&old));
             }
         }
+        let image = shrink_dc(source.dc, width, height).unwrap();
+        assert_eq!(
+            image,
+            RgbaImage::from_fn(width as u32, height as u32, |x, y| image::Rgba([
+                y as u8,
+                x as u8 * 50,
+                7,
+                255
+            ]))
+        );
+    }
+
+    #[test]
+    fn the_system_pointer_is_drawn_and_leaves_its_surroundings_clear() {
+        // SAFETY: Loads a predefined shared cursor, which is never destroyed.
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+        let drawn = draw_cursor(arrow.into()).unwrap();
+        assert_eq!(drawn.on_black.dimensions(), drawn.on_white.dimensions());
+        let clear = |black: &image::Rgba<u8>, white: &image::Rgba<u8>| {
+            black.0[..3] == [0; 3] && white.0[..3] == [255; 3]
+        };
+        let pairs = || drawn.on_black.pixels().zip(drawn.on_white.pixels());
+        assert!(pairs().any(|(black, white)| !clear(black, white)));
+        assert!(pairs().any(|(black, white)| clear(black, white)));
+    }
+
+    #[test]
+    fn missed_slots_are_all_there_and_never_run_away() {
+        let minute = 60_000;
+        assert_eq!(
+            missed_slots(minute, 4 * minute, minute),
+            [minute, 2 * minute, 3 * minute]
+        );
+        assert!(missed_slots(minute, minute, minute).is_empty());
+        // Longer than images are kept by default, and still every slot.
+        let days = 24 * 60 * minute;
+        assert_eq!(
+            missed_slots(minute, minute + 9 * days, minute).len(),
+            12_960
+        );
+        let ahead = 365 * 70 * days;
+        let slots = missed_slots(minute, ahead, minute);
+        assert_eq!(slots.len() as i64, MISSED_SLOTS);
+        assert_eq!(*slots.last().unwrap(), ahead - minute);
+        assert_eq!(slots[0] % minute, 0);
+    }
+
+    #[test]
+    fn a_long_sleep_records_every_slot_without_reading_displays_each_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let scheduler = Scheduler::new(Arc::clone(&storage), directory.path().to_path_buf());
+        let slots = missed_slots(60_000, 60_000 * 1_401, 60_000);
+        assert_eq!(slots.len(), 1_400);
+        // Recorded once, however often it is tried.
+        for _ in 0..2 {
+            scheduler
+                .record_missed_slots(&slots, false, SnapshotMissingReason::Sleep)
+                .unwrap();
+        }
+        let storage = storage.lock().unwrap();
+        assert_eq!(
+            storage.snapshots().count_slots(0, i64::MAX).unwrap(),
+            (0, 1_400)
+        );
+    }
+
+    /// A slot a minute falls 40 seconds after it.
+    const START: i64 = 1_700_000_000_001;
+    const HOUR: i64 = 3_600_000;
+
+    /// What one look finds after so many seconds in turn: awake, asleep, then
+    /// waiting for the storage awake and asleep, and how far the wall clock was
+    /// put forward (or back) before the storage was asked for.
+    struct Went {
+        what: &'static str,
+        awake: i64,
+        asleep: i64,
+        waiting: i64,
+        asleep_waiting: i64,
+        put_forward: i64,
+        /// The reasons recorded, for one slot a minute.
+        sleep: usize,
+        failed: usize,
+    }
+
+    #[test]
+    fn every_way_time_goes_by_is_told_apart() {
+        const DAY: i64 = 86_400;
+        let none = Went {
+            what: "",
+            awake: 0,
+            asleep: 0,
+            waiting: 0,
+            asleep_waiting: 0,
+            put_forward: 0,
+            sleep: 0,
+            failed: 0,
+        };
+        for went in [
+            Went {
+                what: "asleep",
+                asleep: 300,
+                sleep: 5,
+                ..none
+            },
+            Went {
+                what: "awake but kept waiting",
+                waiting: 300,
+                failed: 5,
+                ..none
+            },
+            Went {
+                what: "awake and late for another cause",
+                awake: 300,
+                failed: 5,
+                ..none
+            },
+            Went {
+                what: "asleep, then kept waiting",
+                asleep: 180,
+                waiting: 120,
+                sleep: 3,
+                failed: 2,
+                ..none
+            },
+            Went {
+                what: "asleep while waiting",
+                waiting: 120,
+                asleep_waiting: 180,
+                sleep: 5,
+                ..none
+            },
+            Went {
+                what: "clock put forward",
+                awake: 1,
+                put_forward: DAY,
+                ..none
+            },
+            Went {
+                what: "clock put back",
+                awake: 1,
+                put_forward: -DAY,
+                ..none
+            },
+            Went {
+                what: "clock corrected a little in sleep",
+                asleep: 300,
+                put_forward: 3,
+                sleep: 5,
+                ..none
+            },
+            Went {
+                what: "asleep, and the clock put forward",
+                asleep: 300,
+                put_forward: DAY,
+                sleep: 5 + 1_440,
+                ..none
+            },
+            Went {
+                what: "asleep, and the clock put back a little",
+                asleep: 300,
+                put_forward: -60,
+                sleep: 4,
+                ..none
+            },
+            Went {
+                what: "clock put forward, then kept waiting",
+                waiting: 300,
+                put_forward: DAY,
+                failed: 5,
+                ..none
+            },
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+            let (mut scheduler, policy) = minute_scheduler(&storage);
+            let start = Clocks {
+                wall_utc_ms: START,
+                interrupt_ms: 50_000_000,
+                awake_ms: 40_000_000,
+            };
+            scheduler.last = start;
+            scheduler.next_slot_utc_ms = START + 40_000;
+            let after = |from: Clocks, awake: i64, asleep: i64| Clocks {
+                wall_utc_ms: from.wall_utc_ms + (awake + asleep) * 1_000,
+                interrupt_ms: from.interrupt_ms + (awake + asleep) * 1_000,
+                awake_ms: from.awake_ms + awake * 1_000,
+            };
+            let mut asked = after(start, went.awake, went.asleep);
+            asked.wall_utc_ms += went.put_forward * 1_000;
+            let now = after(asked, went.waiting, went.asleep_waiting);
+            scheduler.tick_at(&policy, asked, now).unwrap();
+
+            let reasons = missing_reasons(&storage, i64::MAX - 1);
+            let count = |reason| reasons.iter().filter(|r| **r == Some(reason)).count();
+            assert_eq!(
+                (
+                    count(SnapshotMissingReason::Sleep),
+                    count(SnapshotMissingReason::CaptureFailed),
+                    reasons.len()
+                ),
+                (went.sleep, went.failed, went.sleep + went.failed),
+                "{}",
+                went.what
+            );
+            // Nothing is recorded ahead of the clock, and the next slot is near.
+            let next = scheduler.next_slot_utc_ms;
+            assert!(next > now.wall_utc_ms, "{}", went.what);
+            assert!(next <= now.wall_utc_ms + 60_000, "{}", went.what);
+            assert_eq!(
+                missing_reasons(&storage, now.wall_utc_ms).len(),
+                reasons.len(),
+                "{}",
+                went.what
+            );
+        }
+    }
+
+    /// A scheduler with one slot a minute, and its policy.
+    fn minute_scheduler(storage: &Arc<Mutex<Storage>>) -> (Scheduler, SnapshotPolicy) {
+        let policy = {
+            let storage = storage.lock().unwrap();
+            let mut policy = storage.snapshots().policy().unwrap();
+            policy.interval_minutes = 1;
+            storage.snapshots().set_policy(policy, 1).unwrap();
+            storage.snapshots().policy().unwrap()
+        };
+        let mut scheduler = Scheduler::new(Arc::clone(storage), PathBuf::new());
+        scheduler.schedule_key = Some(schedule_key(&policy));
+        (scheduler, policy)
+    }
+
+    /// Why each slot up to `end` has no image.
+    fn missing_reasons(
+        storage: &Arc<Mutex<Storage>>,
+        end: i64,
+    ) -> Vec<Option<SnapshotMissingReason>> {
+        let storage = storage.lock().unwrap();
+        let slots = storage.snapshots().list_slots(1, end, 2_000).unwrap();
+        assert!(slots.iter().all(|slot| !slot.success));
+        slots.iter().map(|slot| slot.missing_reason).collect()
+    }
+
+    #[test]
+    fn a_clock_wrong_on_waking_takes_its_omissions_back_once_put_right() {
+        // Asleep for five minutes, but the hardware clock says over an hour,
+        // or one minute too many.
+        for minutes in [65, 6] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+            let (mut scheduler, policy) = minute_scheduler(&storage);
+            let start = Clocks {
+                wall_utc_ms: START,
+                interrupt_ms: 50_000_000,
+                awake_ms: 40_000_000,
+            };
+            scheduler.last = start;
+            scheduler.next_slot_utc_ms = START + 40_000;
+            let woken = Clocks {
+                wall_utc_ms: START + minutes * 60_000,
+                interrupt_ms: start.interrupt_ms + minutes * 60_000,
+                awake_ms: start.awake_ms,
+            };
+            scheduler.tick_at(&policy, woken, woken).unwrap();
+            assert_eq!(
+                missing_reasons(&storage, i64::MAX - 1),
+                asleep(minutes as usize)
+            );
+
+            // Set to long before the sleep, the clock is no better.
+            let later = |wall_utc_ms, seconds: i64| Clocks {
+                wall_utc_ms,
+                interrupt_ms: woken.interrupt_ms + seconds * 1_000,
+                awake_ms: woken.awake_ms + seconds * 1_000,
+            };
+            if minutes == 65 {
+                let wrong = later(1_000_000_000_000, 1);
+                scheduler.tick_at(&policy, wrong, wrong).unwrap();
+            }
+            assert_eq!(
+                missing_reasons(&storage, i64::MAX - 1),
+                asleep(minutes as usize)
+            );
+
+            let right = later(START + 5 * 60_000, 2);
+            scheduler.tick_at(&policy, right, right).unwrap();
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(5));
+            assert!(scheduler.next_slot_utc_ms > right.wall_utc_ms);
+            assert!(scheduler.next_slot_utc_ms <= right.wall_utc_ms + 60_000);
+        }
+    }
+
+    /// A scheduler that slept for an hour by the clock, from `START` on, and the
+    /// clocks so many seconds after it woke.
+    fn slept_for_an_hour(
+        storage: &Arc<Mutex<Storage>>,
+    ) -> (Scheduler, SnapshotPolicy, impl Fn(i64, i64) -> Clocks) {
+        let (mut scheduler, policy) = minute_scheduler(storage);
+        let start = Clocks {
+            wall_utc_ms: START,
+            interrupt_ms: 50_000_000,
+            awake_ms: 40_000_000,
+        };
+        scheduler.last = start;
+        scheduler.next_slot_utc_ms = START + 40_000;
+        let clocks = move |wall_utc_ms, awake: i64| Clocks {
+            wall_utc_ms,
+            interrupt_ms: start.interrupt_ms + HOUR + awake * 1_000,
+            awake_ms: start.awake_ms + awake * 1_000,
+        };
+        let woken = clocks(START + HOUR, 0);
+        scheduler.tick_at(&policy, woken, woken).unwrap();
+        assert_eq!(missing_reasons(storage, i64::MAX - 1), asleep(60));
+        (scheduler, policy, clocks)
+    }
+
+    fn asleep(count: usize) -> Vec<Option<SnapshotMissingReason>> {
+        vec![Some(SnapshotMissingReason::Sleep); count]
+    }
+
+    #[test]
+    fn a_clock_behind_on_waking_has_the_rest_of_the_sleep_recorded_once_put_right() {
+        // Put right soon after waking, just within the time for it (five slots
+        // had come by then), and long after.
+        for (before, awake, recorded) in [(9, 10, 480), (290, 330, 475), (599, 600, 60)] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+            let (mut scheduler, policy, clocks) = slept_for_an_hour(&storage);
+            // Eight hours in truth.
+            scheduler.last = clocks(START + HOUR + before * 1_000, before);
+            scheduler.next_slot_utc_ms = START + HOUR + (awake + 20) / 60 * 60_000 + 40_000;
+            let right = clocks(START + 8 * HOUR + awake * 1_000, awake);
+            scheduler.tick_at(&policy, right, right).unwrap();
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(recorded));
+            assert!(scheduler.next_slot_utc_ms > right.wall_utc_ms);
+            assert!(scheduler.next_slot_utc_ms <= right.wall_utc_ms + 60_000);
+        }
+    }
+
+    #[test]
+    fn a_clock_put_back_into_a_sleep_and_forward_again_loses_none_of_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, policy, clocks) = slept_for_an_hour(&storage);
+        // More than once, and long after waking.
+        for awake in [600, 1_200] {
+            let back = clocks(START + HOUR / 2, awake);
+            scheduler.tick_at(&policy, back, back).unwrap();
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(30));
+            let again = clocks(START + HOUR + awake * 1_000 + 1_000, awake + 1);
+            scheduler.tick_at(&policy, again, again).unwrap();
+            // The minutes awake since waking are no sleep.
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(60));
+        }
+    }
+
+    #[test]
+    fn a_clock_put_back_and_forward_after_waking_makes_no_more_sleep() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, policy, clocks) = slept_for_an_hour(&storage);
+        let back = clocks(START - HOUR, 130);
+        scheduler.tick_at(&policy, back, back).unwrap();
+        let again = clocks(START + HOUR + 131_000, 131);
+        scheduler.tick_at(&policy, again, again).unwrap();
+        assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(60));
+    }
+
+    #[test]
+    fn the_clocks_are_read_before_and_after_waiting_for_the_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, _) = minute_scheduler(&storage);
+        let start = Clocks {
+            wall_utc_ms: START,
+            interrupt_ms: 50_000_000,
+            awake_ms: 40_000_000,
+        };
+        scheduler.last = start;
+        scheduler.next_slot_utc_ms = START + 40_000;
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let long_task = thread::spawn({
+            let storage = Arc::clone(&storage);
+            move || {
+                let _storage = storage.lock().unwrap();
+                holding.send(()).unwrap();
+                // Given up on should the clocks be read only after the wait.
+                let _ = released.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        held.recv().unwrap();
+        // Three minutes asleep, then two awake while the long task goes on.
+        let mut reads = 0;
+        let busy = Arc::clone(&storage);
+        scheduler
+            .tick_by(|| {
+                reads += 1;
+                assert_eq!(busy.try_lock().is_err(), reads == 1, "read {reads}");
+                let waited = if reads == 1 { 0 } else { 2 * 60_000 };
+                if reads == 1 {
+                    release.send(()).unwrap();
+                }
+                Clocks {
+                    wall_utc_ms: START + 3 * 60_000 + waited,
+                    interrupt_ms: start.interrupt_ms + 3 * 60_000 + waited,
+                    awake_ms: start.awake_ms + waited,
+                }
+            })
+            .unwrap();
+        long_task.join().unwrap();
+        assert_eq!(reads, 2);
+        let reasons = missing_reasons(&storage, i64::MAX - 1);
+        let count = |reason| reasons.iter().filter(|r| **r == Some(reason)).count();
+        assert_eq!(count(SnapshotMissingReason::Sleep), 3);
+        assert_eq!(count(SnapshotMissingReason::CaptureFailed), 2);
+    }
+
+    #[test]
+    fn waiting_for_the_storage_makes_the_slot_late_and_is_not_counted_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, _) = minute_scheduler(&storage);
+        scheduler.next_slot_utc_ms = unix_time_ms();
+        scheduler.grace = Duration::from_millis(200);
+        let (holding, held) = std::sync::mpsc::channel();
+        let long_task = thread::spawn({
+            let storage = Arc::clone(&storage);
+            move || {
+                let _storage = storage.lock().unwrap();
+                holding.send(()).unwrap();
+                thread::sleep(Duration::from_millis(600));
+                Clocks::now()
+            }
+        });
+        held.recv().unwrap();
+        scheduler.tick().unwrap();
+        let released = long_task.join().unwrap();
+        // The next look counts from when the storage was there.
+        assert!(scheduler.last.interrupt_ms >= released.interrupt_ms);
+        assert!(scheduler.last.wall_utc_ms >= released.wall_utc_ms);
+        assert_eq!(
+            missing_reasons(&storage, i64::MAX - 1),
+            [Some(SnapshotMissingReason::CaptureFailed)]
+        );
+    }
+
+    #[test]
+    fn a_slot_is_given_up_once_scheduled_snapshots_are_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, planned) = minute_scheduler(&storage);
+        let mut off = planned;
+        off.enabled = false;
+        storage
+            .lock()
+            .unwrap()
+            .snapshots()
+            .set_policy(off, 2)
+            .unwrap();
+        scheduler
+            .capture_due(&planned, unix_time_ms(), i64::MAX)
+            .unwrap();
+        assert!(scheduler.observer.is_none());
+        assert!(missing_reasons(&storage, i64::MAX - 1).is_empty());
     }
 
     #[test]
@@ -1560,22 +2334,7 @@ mod tests {
         assert_eq!(next_boundary(1_000, 300_000, 1_000), 301_000);
         assert_eq!(next_boundary(1_000, 300_000, 300_999), 301_000);
         assert_eq!(next_boundary(1_000, 300_000, 301_000), 601_000);
-    }
-
-    #[test]
-    fn sleep_detection_uses_unbiased_awake_time() {
-        assert!(!sleep_detected(500, 490));
-        assert!(!sleep_detected(5_500, 500));
-        assert!(sleep_detected(5_501, 500));
-        assert!(sleep_detected(60_000, 500));
-    }
-
-    #[test]
-    fn heavy_task_gate_prevents_scheduled_overlap() {
-        let guard = HEAVY_TASK_GATE.lock().unwrap();
-        assert!(try_run_heavy_task(|| Ok(7_u8)).is_none());
-        drop(guard);
-        assert_eq!(run_heavy_task(|| Ok(7_u8)).unwrap(), 7);
+        assert_eq!(next_boundary(3_001_000, 300_000, 1_500), 301_000);
     }
 
     #[test]

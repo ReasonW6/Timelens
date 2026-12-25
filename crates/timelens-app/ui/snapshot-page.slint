@@ -147,6 +147,9 @@ export component SnapshotPage inherits VerticalLayout {
                     return reject;
                 }
             }
+            // The grid is made anew each time the page opens, and what it shows
+            // first is no change: say it once it is laid out.
+            Timer { interval: 1ms; triggered => { snapshot-grid.report-visible(); self.running = false; } }
             snapshot-grid := ListView {
                 vertical-stretch: 1;
                 // As many columns of about 128px as fit, clear of the scroll

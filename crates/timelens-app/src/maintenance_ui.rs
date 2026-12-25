@@ -9,6 +9,7 @@ use timelens_storage::{Refusal, StorageError};
 
 use crate::background::Actions;
 use crate::i18n::{tr, trn};
+use crate::storage_errors::error_text;
 use crate::{AppWindow, SettingsState, data_ui, format_bytes, unix_time_ms};
 
 /// The data settings' retention, cleanup and clear-all actions.
@@ -51,7 +52,7 @@ fn install_retention_callback(window: &AppWindow, actions: &Actions) {
                         )
                     })
                 },
-                |result| result.unwrap_or_else(|error| tr!("空间上限保存失败：{}", error)),
+                |result| result.map_err(|error| tr!("空间上限保存失败：{}", error_text(&error))),
             );
         });
     }
@@ -74,7 +75,7 @@ fn install_retention_callback(window: &AppWindow, actions: &Actions) {
                     report.input_items
                 ))
             },
-            |result| result.unwrap_or_else(|error| tr!("保留策略失败：{}", error)),
+            |result| result.map_err(|error| tr!("保留策略失败：{}", error_text(&error))),
         );
     });
 }
@@ -94,14 +95,14 @@ fn install_cleanup_callback(window: &AppWindow, actions: &Actions) {
                     .apply_retention_and_compact(unix_time_ms())?)
             },
             |result| match result {
-                Ok(report) => tr!(
+                Ok(report) => Ok(tr!(
                     "清理完成：快照 {} 项、活动 {} 项、输入 {} 项、释放 {}",
                     report.snapshot_items,
                     report.activity_items,
                     report.input_items,
                     format_bytes(report.released_bytes)
-                ),
-                Err(error) => tr!("清理失败：{}", error),
+                )),
+                Err(error) => Err(tr!("清理失败：{}", error_text(&error))),
             },
         );
     });
@@ -111,7 +112,7 @@ fn clear_failure(error: &anyhow::Error) -> String {
     match error.downcast_ref() {
         // The data is gone, so this one did not fail to clear it.
         Some(StorageError::Refused(Refusal::KeyChangeFailed)) => error.to_string(),
-        _ => tr!("清空失败：{}", error),
+        _ => tr!("清空失败：{}", error_text(error)),
     }
 }
 
@@ -139,12 +140,16 @@ fn install_clear_callback(window: &AppWindow, actions: &Actions) {
                     report.deleted_rows
                 );
                 Ok(if report.collector_resumed {
-                    cleared
+                    Ok(cleared)
                 } else {
-                    tr!("{}，但采集器未能恢复记录，请重新启动 Timelens", cleared)
+                    // Cleared, yet nothing is recorded until the user acts.
+                    Err(tr!(
+                        "{}，但采集器未能恢复记录，请重新启动 Timelens",
+                        cleared
+                    ))
                 })
             },
-            |result| result.unwrap_or_else(|error| clear_failure(&error)),
+            |result| result.unwrap_or_else(|error| Err(clear_failure(&error))),
         );
     });
 }

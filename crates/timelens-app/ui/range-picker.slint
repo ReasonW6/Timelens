@@ -23,7 +23,9 @@ export component QuickRange inherits Rectangle {
 }
 
 // A month to pick a day from. Days after today, or before the earliest the
-// caller allows, are not offered.
+// caller allows, are not offered. From the keyboard the days are one stop: the
+// arrow keys go from day to day, also into the next month, Page Up and Page Down
+// from month to month.
 component MonthGrid inherits VerticalLayout {
     in property <int> today-ymd;
     in property <int> earliest-ymd: 0;
@@ -55,6 +57,40 @@ component MonthGrid inherits VerticalLayout {
         root.view-m += offset;
         if root.view-m < 1 { root.view-m = 12; root.view-y -= 1; }
         if root.view-m > 12 { root.view-m = 1; root.view-y += 1; }
+    }
+    // The day the keyboard is on, as yyyymmdd, and whether it has yet to get the
+    // focus: its cell may only just be appearing.
+    private property <int> cursor: 0;
+    private property <bool> cursor-moved: false;
+    private property <int> view-ym: root.view-y * 100 + root.view-m;
+    // The one day Tab stops at.
+    private property <int> tab-ymd: floor(root.cursor / 100) == root.view-ym ? root.cursor
+        : floor(root.chosen-ymd / 100) == root.view-ym ? root.chosen-ymd
+        : root.offered(root.view-ym * 100 + 1);
+    // The nearest day that can be picked.
+    pure function offered(ymd: int) -> int { return max(root.earliest-ymd, min(root.today-ymd, ymd)); }
+    function go-to(ymd: int) {
+        root.view-y = floor(ymd / 10000);
+        root.view-m = Math.mod(floor(ymd / 100), 100);
+        root.cursor = ymd;
+        root.cursor-moved = true;
+    }
+    // Moves the keyboard by days, at most a week, unless that leaves what can be picked.
+    function go-days(from: int, offset: int) {
+        let day = Math.mod(from, 100) + offset;
+        let previous-y = root.view-m == 1 ? root.view-y - 1 : root.view-y;
+        let previous-m = root.view-m == 1 ? 12 : root.view-m - 1;
+        let next-ym = root.view-m == 12 ? (root.view-y + 1) * 100 + 1 : root.view-ym + 1;
+        let ymd = day < 1 ? (previous-y * 100 + previous-m) * 100 + root.month-days(previous-y, previous-m) + day
+            : day > root.days ? next-ym * 100 + day - root.days
+            : root.view-ym * 100 + day;
+        if root.offered(ymd) == ymd { root.go-to(ymd); }
+    }
+    // Moves the keyboard to the same day of another month, or the nearest to it.
+    function go-month(from: int, offset: int) {
+        if (offset < 0 && !root.can-previous-month) || (offset > 0 && !root.can-next-month) { return; }
+        root.move-month(offset);
+        root.go-to(root.offered(root.view-ym * 100 + min(root.days, Math.mod(from, 100))));
     }
     spacing: 6px;
     HorizontalLayout {
@@ -96,6 +132,12 @@ component MonthGrid inherits VerticalLayout {
                     color: day-cell.chosen ? Theme.on-primary : day-cell.off ? Theme.ink-4 : Theme.ink;
                     font-size: 13px; font-weight: day-cell.chosen ? 600 : 400;
                 }
+                // Not at once; see ConfirmationDialog in theme.slint.
+                Timer {
+                    interval: 1ms;
+                    running: root.cursor-moved && day-cell.ymd == root.cursor;
+                    triggered => { root.cursor-moved = false; day-key.focus(); }
+                }
                 day-touch := TouchArea {
                     enabled: !day-cell.off;
                     mouse-cursor: pointer;
@@ -104,7 +146,19 @@ component MonthGrid inherits VerticalLayout {
                 day-key := FocusScope {
                     width: 0px;
                     enabled: !day-cell.off;
-                    key-pressed(event) => { if event.text == " " || event.text == "\n" { day-button.pick(); return accept; } return reject; }
+                    focus-on-tab-navigation: day-cell.ymd == root.tab-ymd;
+                    key-pressed(event) => {
+                        if event.text == " " || event.text == "\n" { day-button.pick(); return accept; }
+                        if event.text == Key.LeftArrow { root.go-days(root.tab-ymd, -1); return accept; }
+                        if event.text == Key.RightArrow { root.go-days(root.tab-ymd, 1); return accept; }
+                        if event.text == Key.UpArrow { root.go-days(root.tab-ymd, -7); return accept; }
+                        if event.text == Key.DownArrow { root.go-days(root.tab-ymd, 7); return accept; }
+                        if event.text == Key.Home { root.go-to(root.offered(root.view-ym * 100 + 1)); return accept; }
+                        if event.text == Key.End { root.go-to(root.offered(root.view-ym * 100 + root.days)); return accept; }
+                        if event.text == Key.PageUp { root.go-month(root.tab-ymd, -1); return accept; }
+                        if event.text == Key.PageDown { root.go-month(root.tab-ymd, 1); return accept; }
+                        return reject;
+                    }
                 }
             }
         }

@@ -19,7 +19,7 @@ use super::{
     database::{row_u64, to_sql_u64},
     faults::fault,
     keys::{load_key, random_key},
-    snapshots::{SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash},
+    snapshots::{SESSION_DISPLAY, SnapshotDeletion, SnapshotRetentionOutcome, snapshot_pixel_hash},
 };
 
 pub(crate) const MAGIC: &[u8; 8] = b"TLSDAY\0\x01";
@@ -347,6 +347,17 @@ impl Storage {
                 hash,
             )?;
         }
+        // What was put down to sleep makes way, for this display or for none in
+        // particular; nothing else is there, see `stored_slot_id`.
+        tx.execute(
+            "DELETE FROM snapshot_slots WHERE slot_started_utc_ms=? AND display_key IN (?,?) AND trigger=? AND result='missing' AND missing_reason='sleep'",
+            params![
+                request.slot_started_utc_ms,
+                request.display.key,
+                SESSION_DISPLAY,
+                request.trigger.as_str()
+            ],
+        )?;
         tx.execute("INSERT INTO snapshot_slots (
             slot_started_utc_ms,captured_at_utc_ms,display_key,display_x,display_y,display_width,display_height,
             orientation_degrees,pixel_width,pixel_height,blob_id,trigger,capture_method,result,missing_reason,timeline_started_utc_ms,timeline_ended_utc_ms)

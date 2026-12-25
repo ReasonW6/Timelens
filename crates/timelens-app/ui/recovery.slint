@@ -1,5 +1,6 @@
 import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Theme, Action, Label, Note, SectionTitle, Rule } from "theme.slint";
+import { RecoveryAction } from "actions.slint";
 
 component RecoveryField inherits LineEdit {
     min-height: 36px;
@@ -30,7 +31,7 @@ export component RecoveryWindow inherits Window {
     in-out property<bool> upgrade:false;
     in-out property<bool> busy:false;
     in-out property<bool> ready:false;
-    callback action(int);
+    callback action(RecoveryAction);
 
     private property <bool> other-methods-open: false;
 
@@ -73,7 +74,7 @@ export component RecoveryWindow inherits Window {
                 }
 
                 if root.upgrade : HorizontalLayout {
-                    Action { width: 144px; text: @tr("升级并打开"); accent: true; enabled: !root.busy; clicked => { root.action(0); } }
+                    Action { width: 144px; text: @tr("升级并打开"); accent: true; enabled: !root.busy; clicked => { root.action(RecoveryAction.upgrade); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
 
@@ -100,7 +101,7 @@ export component RecoveryWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             RecoveryField { text <=> root.archive; placeholder-text: @tr("选择备份 ZIP 文件"); enabled: !root.busy; accessible-label: @tr("便携 ZIP 备份路径"); }
-                            Action { width: 88px; text: @tr("浏览"); enabled: !root.busy; clicked => { root.action(6); } }
+                            Action { width: 88px; text: @tr("浏览"); enabled: !root.busy; clicked => { root.action(RecoveryAction.choose-archive); } }
                         }
                     }
                     VerticalLayout {
@@ -115,7 +116,7 @@ export component RecoveryWindow inherits Window {
                         }
                     }
                     HorizontalLayout {
-                        Action { width: 232px; text: @tr("校验并恢复备份到新目录"); accent: true; enabled: !root.busy && root.archive != ""; clicked => { root.action(1); } }
+                        Action { width: 232px; text: @tr("校验并恢复备份到新目录"); accent: true; enabled: !root.busy && root.archive != ""; clicked => { root.action(RecoveryAction.restore-backup); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     Rule { }
@@ -128,17 +129,17 @@ export component RecoveryWindow inherits Window {
                         Note { text: @tr("可以尝试从可读取的记录建立新数据集。无法恢复的记录会明确标记为缺失；采集和快照保持暂停，供你先检查排除规则。"); }
                         HorizontalLayout {
                             spacing: 8px;
-                            Action { width: 224px; text: @tr("尝试恢复可读取的记录"); enabled: !root.busy; clicked => { root.action(3); } }
+                            Action { width: 224px; text: @tr("尝试恢复可读取的记录"); enabled: !root.busy; clicked => { root.action(RecoveryAction.salvage); } }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Action { width: 216px; text: @tr("在新目录建立空数据集"); enabled: !root.busy; clicked => { root.action(2); } }
+                            Action { width: 216px; text: @tr("在新目录建立空数据集"); enabled: !root.busy; clicked => { root.action(RecoveryAction.create-empty); } }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Action { width: 224px; text: @tr("重新检查并打开原位置"); enabled: !root.busy; clicked => { root.action(5); } }
+                            Action { width: 224px; text: @tr("重新检查并打开原位置"); enabled: !root.busy; clicked => { root.action(RecoveryAction.recheck); } }
                             Rectangle { horizontal-stretch: 1; }
                         }
                     }
@@ -160,13 +161,13 @@ export component RecoveryWindow inherits Window {
                 ScrollView {
                     horizontal-stretch: 1;
                     horizontal-scrollbar-policy: always-off;
-                    Note { x: 0px; y: 0px; width: parent.width; text: root.busy ? @tr("正在处理，请稍候…") : root.status != "" ? root.status : @tr("准备就绪。请选择上方操作。"); color: Theme.ink; }
+                    Note { x: 0px; y: 0px; width: parent.width; text: root.status != "" ? root.status : root.busy ? @tr("正在处理，请稍候…") : @tr("准备就绪。请选择上方操作。"); color: Theme.ink; }
                 }
             }
         }
         if !root.upgrade || root.ready : HorizontalLayout {
             spacing: 16px;
-            Action { width: 232px; text: @tr("使用已校验的新数据集"); accent: root.ready; enabled: root.ready && !root.busy; clicked => { root.action(4); } }
+            Action { width: 232px; text: @tr("使用已校验的新数据集"); accent: root.ready; enabled: root.ready && !root.busy; clicked => { root.action(RecoveryAction.use-candidate); } }
             Note { text: root.ready ? @tr("将切换到状态区中已校验的新位置。") : @tr("恢复并校验完成后，可在这里切换。"); vertical-alignment: center; }
         }
         Note { text: @tr("关闭此窗口即可退出；原始文件仍保留在原位置。"); }

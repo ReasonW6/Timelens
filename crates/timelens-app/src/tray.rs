@@ -1,6 +1,8 @@
 use crate::i18n::tr;
 use crate::{
-    AppWindow, CollectionAction, CollectionState, ShellState, SnapshotState, status_ui::show_status,
+    AppWindow, CollectionAction, CollectionState, ShellState, SnapshotState, heavy_task,
+    status_ui::{seen, show_failure, show_failure_anywhere, show_progress},
+    storage_errors::error_text,
 };
 use anyhow::{Result, anyhow};
 use slint::ComponentHandle;
@@ -75,6 +77,8 @@ enum Event {
     Quit {
         shutdown: bool,
     },
+    /// Quitting waits for other work on the data to finish.
+    QuitWaiting,
     QuitReady,
     QuitFailed(String),
     /// A system setting such as the light or dark theme changed.
@@ -93,7 +97,7 @@ fn emit(event: Event) {
                 // allows this process to take foreground focus.
                 let _ = sink.window.upgrade_in_event_loop(move |w| {
                     if let Err(error) = crate::window_chrome::show_and_activate(&w) {
-                        show_status(&w, tr!("打开窗口失败：{}", error));
+                        show_failure(&w, tr!("打开窗口失败：{}", error));
                     }
                 });
             }
@@ -260,7 +264,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
         WM_TIMECHANGE | WM_SETTINGCHANGE => {
             crate::snapshot::wake_scheduler();
-            crate::history::invalidate();
+            // Any setting of any program arrives here; only another time or time
+            // zone makes the loaded days read differently.
+            if time_zone_changed() || message == WM_TIMECHANGE {
+                crate::history::invalidate();
+            }
             emit(Event::SettingChanged);
             // SAFETY: Passes the window procedure's own arguments on unchanged.
             unsafe { DefWindowProcW(hwnd, message, w, l) }
@@ -374,9 +382,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         _ => {
-            // SAFETY: The temporary wide string is NUL-terminated and outlives the call.
-            let restart = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
-            if message == restart {
+            if message == taskbar_created() {
                 add_icon(hwnd);
                 0
             } else {
@@ -386,11 +392,56 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
     }
 }
+/// The message Explorer broadcasts when the taskbar (re)starts.
+fn taskbar_created() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: The temporary wide string is NUL-terminated and outlives the call.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+/// Whether local times read differently than when last asked: the offsets from
+/// UTC over the past two years, month by month, tell time zones apart.
+fn time_zone_changed() -> bool {
+    use chrono::{Duration, Offset, TimeZone};
+    static OFFSETS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let now = chrono::Utc::now();
+    let offsets = (0..24)
+        .map(|month| {
+            let at = now - Duration::days(month * 30);
+            chrono::Local
+                .offset_from_utc_datetime(&at.naive_utc())
+                .fix()
+                .local_minus_utc()
+        })
+        .collect::<Vec<_>>();
+    let mut known = OFFSETS.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = !known.is_empty() && *known != offsets;
+    *known = offsets;
+    changed
+}
+/// Whether the icon was taken away for good, as Timelens quits.
+static ICON_REMOVED: Mutex<bool> = Mutex::new(false);
+/// Takes the icon out of the notification area at once. Left to the tray
+/// window's end, it would outlive the process until the pointer passes over it.
+fn remove_icon() {
+    let mut removed = ICON_REMOVED.lock().unwrap_or_else(|e| e.into_inner());
+    *removed = true;
+    let hwnd = WINDOW.load(std::sync::atomic::Ordering::Acquire) as HWND;
+    if !hwnd.is_null() {
+        // SAFETY: The notification data is a temporary that outlives the call; the window handle only names the icon.
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &notification_data(hwnd));
+        }
+    }
+}
 /// Adds the tray icon. Until that succeeds a timer retries with growing delays
 /// for a while; Explorer's TaskbarCreated broadcast also adds it again whenever
 /// the taskbar (re)starts.
 fn add_icon(hwnd: HWND) {
     use std::sync::atomic::Ordering;
+    let removed = ICON_REMOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if *removed {
+        return;
+    }
     let data = notification_data(hwnd);
     // SAFETY: The notification data is a local that outlives the calls. A busy
     // Explorer can report a failed add that did take effect; then the icon is
@@ -432,6 +483,53 @@ fn write_stop_request(stop: &std::path::Path, shutdown: bool) -> std::io::Result
         },
     )?;
     std::fs::rename(&pending, stop)
+}
+
+/// How long quitting waits for other work on the data before it says so.
+const QUIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long the collector has to hand over what it holds and stop.
+const COLLECTOR_STOP_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Has the collector stop, then puts the database in order for the next start.
+fn finish_recording(storage: &Mutex<timelens_storage::Storage>, shutdown: bool) -> Result<()> {
+    let stop = storage
+        .lock()
+        .map_err(|_| anyhow!("storage lock poisoned"))?
+        .control_directory()
+        .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE);
+    write_stop_request(&stop, shutdown)?;
+    let stopped = collector_stops(COLLECTOR_STOP_TIME);
+    // Left behind, it would stop a collector that Timelens, not quitting after
+    // all, goes on recording with.
+    let _ = std::fs::remove_file(stop);
+    if !stopped {
+        return Err(anyhow!(tr!("采集器未能完成停止，请重试")));
+    }
+    // Everything is committed; folding the log in only tidies up and also happens
+    // at the next start, so it never keeps Timelens from quitting.
+    if let Err(error) = storage
+        .lock()
+        .map_err(|_| anyhow!("storage lock poisoned"))?
+        .maintenance()
+        .checkpoint()
+    {
+        eprintln!("the database log is left for the next start: {error}");
+    }
+    Ok(())
+}
+
+/// Waits until no collector runs, for `patience` at most.
+fn collector_stops(patience: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if timelens_ipc::SingleInstanceGuard::acquire_collector().is_ok() {
+            return true;
+        }
+        if start.elapsed() > patience {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 pub fn activate_existing(stop: bool) -> bool {
@@ -515,6 +613,8 @@ pub fn install(
             return;
         }
         WINDOW.store(hwnd as isize, std::sync::atomic::Ordering::Release);
+        // Remembers the time zone the days are first read in.
+        time_zone_changed();
         // The notification area may not be ready yet, as at sign-in: Timelens
         // keeps running and the icon follows once it can be added.
         add_icon(hwnd);
@@ -588,58 +688,40 @@ pub fn install(
                     }
                     quitting.set(true);
                     crate::collector_task::suspend();
-                    show_status(&w, tr!("正在保存并退出 Timelens…"));
+                    show_progress(&w, tr!("正在保存并退出 Timelens…"));
                     let storage = Arc::clone(&storage);
                     thread::spawn(move || {
-                        let result: Result<()> = crate::snapshot::run_heavy_task(|| {
-                            let stop = {
-                                let s = storage
-                                    .lock()
-                                    .map_err(|_| anyhow!("storage lock poisoned"))?;
-                                s.control_directory()
-                                    .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE)
-                            };
-                            write_stop_request(&stop, shutdown)?;
-                            let start = std::time::Instant::now();
-                            loop {
-                                if let Ok(_collector) =
-                                    timelens_ipc::SingleInstanceGuard::acquire_collector()
-                                {
-                                    break;
-                                }
-                                if start.elapsed() > std::time::Duration::from_secs(15) {
-                                    return Err(anyhow!(tr!("采集器未能完成停止，请重试")));
-                                }
-                                thread::sleep(std::time::Duration::from_millis(50));
-                            }
-                            let _ = std::fs::remove_file(stop);
-                            // Everything is committed; folding the log in only tidies up
-                            // and also happens at the next start, so it never keeps
-                            // Timelens from quitting.
-                            if let Err(error) = storage
-                                .lock()
-                                .map_err(|_| anyhow!("storage lock poisoned"))?
-                                .maintenance()
-                                .checkpoint()
-                            {
-                                eprintln!("the database log is left for the next start: {error}");
-                            }
-                            Ok(())
+                        let turn = heavy_task::TURN.take_within(QUIT_PATIENCE);
+                        let turn = turn.unwrap_or_else(|| {
+                            emit(Event::QuitWaiting);
+                            heavy_task::TURN.take()
                         });
-                        match result {
-                            Ok(()) => emit(Event::QuitReady),
-                            Err(e) => emit(Event::QuitFailed(e.to_string())),
+                        match finish_recording(&storage, shutdown) {
+                            Ok(()) => {
+                                // Nothing starts on the data any more.
+                                std::mem::forget(turn);
+                                emit(Event::QuitReady);
+                            }
+                            Err(e) => emit(Event::QuitFailed(error_text(&e))),
                         }
                     });
                 }
+                Event::QuitWaiting => {
+                    let text = tr!("正在处理数据，完成后会自动退出…");
+                    show_progress(&w, text);
+                    if !seen(&w) {
+                        show_message("Timelens", text.into(), true);
+                    }
+                }
                 Event::QuitReady => {
+                    remove_icon();
                     SHUTDOWN_READY.store(true, std::sync::atomic::Ordering::Release);
                     let _ = slint::quit_event_loop();
                 }
                 Event::QuitFailed(error) => {
                     quitting.set(false);
                     crate::collector_task::resume();
-                    show_status(&w, tr!("退出未完成：{}", error));
+                    show_failure_anywhere(&w, tr!("退出未完成：{}", error));
                 }
                 Event::SettingChanged => crate::appearance::follow_system(&w),
             }
@@ -671,6 +753,36 @@ mod tests {
             timelens_ipc::COLLECTOR_STOP_SHUTDOWN
         );
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_another_time_zone_makes_days_read_differently() {
+        time_zone_changed();
+        assert!(!time_zone_changed());
+    }
+
+    #[test]
+    fn a_quit_that_fails_leaves_no_request_to_stop_behind() {
+        timelens_ipc::use_instance_scope("tray-quit");
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Mutex::new(timelens_storage::Storage::open(directory.path()).unwrap());
+        let stop = directory
+            .path()
+            .join(timelens_ipc::COLLECTOR_STOP_REQUEST_FILE);
+        finish_recording(&storage, false).unwrap();
+        assert!(!stop.exists());
+        let (holding, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let collector = thread::spawn(move || {
+            let _guard = timelens_ipc::SingleInstanceGuard::acquire_collector().unwrap();
+            holding.send(()).unwrap();
+            let _ = released.recv();
+        });
+        held.recv().unwrap();
+        assert!(!collector_stops(std::time::Duration::from_millis(60)));
+        drop(release);
+        collector.join().unwrap();
+        assert!(collector_stops(std::time::Duration::from_millis(60)));
     }
 
     #[test]

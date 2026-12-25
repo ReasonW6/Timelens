@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use timelens_storage::{ExportFormat, Storage, TimelineApplication, TimelineSnapshot};
 
 use crate::background::Actions;
@@ -19,9 +19,14 @@ use crate::i18n::{tr, trn};
 use crate::state::{AppsScope, AppsState, Coverage, UiState};
 use crate::{
     AppRow, AppWindow, Page, SegmentRow, SettingsState, ShellState, StatsFormat, StatsState,
-    StatsTab, WindowRow, app_icon, data_ui, format_duration, gap_reason_label, grouped_count,
-    history, live_input, moment_label, ratio, short_apps, span_label, status_ui::show_status,
-    storage_lock::lock_storage, timeline_ui, timeline_view, ui_model, unix_time_ms,
+    StatsTab, WindowRow, app_icon,
+    file_dialog::{self, Owner},
+    format_duration, gap_reason_label, grouped_count, history, live_input, moment_label, ratio,
+    short_apps, span_label,
+    status_ui::show_failure,
+    storage_errors::error_text,
+    storage_lock::lock_storage,
+    timeline_ui, timeline_view, ui_model, unix_time_ms,
 };
 
 /// The application list's own callbacks: choosing an application, by row or
@@ -82,6 +87,47 @@ pub(crate) fn install(
         }
         true
     });
+}
+
+/// Shows application names and icons that were still being read when the totals
+/// were shown. Only those: the selection may since have moved, with the range,
+/// to an application these totals do not have.
+pub(crate) fn names_arrived(window: &AppWindow, ui_state: &Rc<RefCell<UiState>>) {
+    let state = ui_state.borrow();
+    let Some((_, snapshot)) = &state.apps.shown else {
+        return;
+    };
+    let stats = window.global::<StatsState>();
+    let rows = stats.get_apps();
+    let selected = stats.get_selected_index();
+    for (index, mut row) in rows.iter().enumerate() {
+        let Some(application) = snapshot
+            .applications
+            .iter()
+            .find(|application| application.identity == row.identity.as_str())
+        else {
+            continue;
+        };
+        let was = row.clone();
+        row.name = app_icon::display_name(&application.identity, &application.display_name).into();
+        row.icon = app_icon::for_identity(&application.identity);
+        row.tint = app_icon::tint(&application.identity);
+        if index as i32 == selected {
+            stats.set_selected_name(row.name.clone());
+            stats.set_selected_icon(row.icon.clone());
+            stats.set_selected_tint(row.tint);
+            let segments = stats.get_segments();
+            for (index, mut segment) in segments.iter().enumerate() {
+                segment.tint = row.tint;
+                segments.set_row_data(index, segment);
+            }
+        }
+        if row != was {
+            rows.set_row_data(index, row);
+        }
+    }
+    drop(state);
+    timeline_ui::filter_apps(window);
 }
 
 /// Shows the totals already on screen again, for another selection or rule,
@@ -523,7 +569,7 @@ fn render_application(
         tint,
     })
     .collect::<Vec<_>>();
-    stats.set_segments(ModelRc::new(VecModel::from(segments)));
+    stats.set_segments(ui_model::sync(stats.get_segments(), segments, |_, _| true));
 }
 
 /// How much of the chosen range was observed, and the stretches it is missing.
@@ -564,7 +610,7 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
         note.push(tr!("未观察 {}", format_duration(unobserved)));
     }
     if gap_count > 0 {
-        note.push(trn!(gap_count, "明确缺口 {} 段", gap_count));
+        note.push(trn!(gap_count, "记录缺口 {} 段", gap_count));
     }
     if cleaned_count > 0 {
         note.push(trn!(cleaned_count, "已清理 {} 段", cleaned_count));
@@ -600,7 +646,7 @@ fn render_coverage(window: &AppWindow, coverage: Option<Coverage>) {
         }
         .into(),
     );
-    stats.set_gaps(ModelRc::new(VecModel::from(rows)));
+    stats.set_gaps(ui_model::sync(stats.get_gaps(), rows, |a, b| a == b));
 }
 
 /// Exports the statistics of the chosen range: each application's time and
@@ -621,36 +667,66 @@ pub(crate) fn install_export_callback(
             StatsFormat::Json => ("json", ExportFormat::Json),
             StatsFormat::Csv => ("csv", ExportFormat::Csv),
         };
-        let path = match data_ui::choose_file(true, extension) {
-            Ok(Some(path)) => path,
-            Ok(None) => return,
-            Err(error) => {
-                show_status(&window, tr!("无法选择位置：{}", error));
+        let owner = Owner::of(window.window());
+        let actions = actions.clone();
+        let weak = weak.clone();
+        thread::spawn(move || {
+            let path = match file_dialog::choose_file(owner, true, extension) {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = weak.upgrade_in_event_loop(move |window| {
+                        show_failure(&window, tr!("无法选择位置：{}", error_text(&error)));
+                    });
+                    return;
+                }
+            };
+            // Other work may have started while the user chose.
+            let Some(action) = actions.begin_or_report() else {
                 return;
-            }
-        };
-        let Some(action) = actions.begin() else {
-            return;
-        };
-        let saved = path.clone();
-        action.run(
-            false,
-            move |storage| {
-                let now = unix_time_ms();
-                let range = stats_range(storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
-                Ok(storage.backup().export_range(range, now, &path, format)?)
-            },
-            move |result| match result {
-                Ok(()) => tr!("统计已导出到 {}", saved.display()),
-                Err(error) => tr!("导出失败：{}", error),
-            },
-        );
+            };
+            let saved = path.clone();
+            action.run(
+                false,
+                move |storage| {
+                    let now = unix_time_ms();
+                    let range =
+                        stats_range(storage, scope, now)?.context(tr!("还没有可导出的记录"))?;
+                    Ok(storage.backup().export_range(range, now, &path, format)?)
+                },
+                move |result| match result {
+                    Ok(()) => Ok(tr!("统计已导出到 {}", saved.display())),
+                    Err(error) => Err(tr!("导出失败：{}", error_text(&error))),
+                },
+            );
+        });
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_comes_in_leaves_the_selection_alone() {
+        let drawn = crate::window_tests::Drawn::new();
+        let mut snapshot = history::tests::history_fixture(1_700_001_500_000);
+        snapshot.applications[0].opened_ms = 1_500_000;
+        let shown = Some((AppsScope::All, Arc::new(snapshot)));
+        let state = Rc::new(RefCell::new(UiState::recent_hours(24)));
+        state.borrow_mut().apps.shown = shown.clone();
+        rerender_shown(&drawn.window, &state, shown);
+        let stats = drawn.window.global::<StatsState>();
+        assert_eq!(stats.get_apps().row_count(), 1);
+        // Chosen on the timeline with a range these totals are not for.
+        state.borrow_mut().selected_identity = Some("elsewhere".into());
+        names_arrived(&drawn.window, &state);
+        assert_eq!(
+            state.borrow().selected_identity.as_deref(),
+            Some("elsewhere")
+        );
+        assert_eq!(stats.get_apps().row_data(0).unwrap().name, "Fixture");
+    }
 
     #[test]
     fn many_stretches_become_at_most_one_run_per_cell() {

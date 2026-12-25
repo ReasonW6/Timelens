@@ -69,3 +69,18 @@ export enum RestoreConfirm { none, replace, recovery-tool }
 
 // How far moving the data has come.
 export enum MovePhase { idle, moving, moved, failed }
+
+// What the recovery window asks the Rust side to do.
+export enum RecoveryAction {
+    // Upgrade the dataset where it is and open it.
+    upgrade,
+    restore-backup,
+    create-empty,
+    // Copy what can still be read into a new dataset.
+    salvage,
+    // Switch to the new dataset checked before.
+    use-candidate,
+    // Check the original again and open it if it can be.
+    recheck,
+    choose-archive,
+}

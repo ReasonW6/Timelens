@@ -21,10 +21,11 @@ use crate::background::Actions;
 use crate::i18n::{tr, trn};
 use crate::state::{SnapshotUiState, UiState};
 use crate::{
-    AppWindow, SnapshotRow, SnapshotState, StatsState, clock_label, format_bytes, grouped_count,
-    moment_label, snapshot, snapshot_grid, snapshot_policy_label, snapshot_reason_label,
-    snapshot_time_label, span_label,
-    status_ui::show_status,
+    AppWindow, SnapshotRow, SnapshotState, StatsState, StatusKind, clock_label, format_bytes,
+    grouped_count, moment_label, snapshot, snapshot_grid, snapshot_policy_label,
+    snapshot_reason_label, snapshot_time_label, span_label,
+    status_ui::{self, show_failure, show_result},
+    storage_errors::error_text,
     storage_lock::{lock_storage, lock_storage_now, try_lock_storage},
     timeline_ui, tray, ui_model, unix_time_ms, window_chrome,
 };
@@ -56,7 +57,7 @@ pub(crate) fn install(
 }
 
 /// Refreshes the list when the page opens.
-fn install_opened(
+pub(crate) fn install_opened(
     window: &AppWindow,
     storage: &Arc<Mutex<Storage>>,
     ui_state: &Rc<RefCell<UiState>>,
@@ -68,11 +69,13 @@ fn install_opened(
     let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
     snapshots.on_opened(move || {
+        // What the grid shows stays as it is: the page may be open already, and a
+        // grid made anew says so itself.
         if let Some(window) = weak.upgrade()
             && let Err(error) =
                 refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state)
         {
-            show_status(&window, tr!("快照列表刷新失败：{}", error));
+            show_failure(&window, tr!("快照列表刷新失败：{}", error_text(&error)));
         }
     });
 }
@@ -258,7 +261,7 @@ fn finish_delete_selected(
             if still_selected && next.is_none() {
                 clear_snapshot_preview(window);
             }
-            show_status(
+            show_result(
                 window,
                 match postponed {
                     Some(error) => tr!("已删除所选快照；旧加密数据稍后清理：{}", error),
@@ -266,15 +269,15 @@ fn finish_delete_selected(
                 },
             );
             if let Err(error) = refresh_snapshot_panel(window, storage, ui_state, snapshot_state) {
-                show_status(window, tr!("列表刷新失败：{}", error));
+                show_failure(window, tr!("列表刷新失败：{}", error_text(&error)));
             }
             let index = window.global::<SnapshotState>().get_selected_index();
             if still_selected && index >= 0 {
                 window.global::<SnapshotState>().invoke_row_selected(index);
             }
         }
-        Ok((false, _)) => show_status(window, tr!("所选记录没有可删除的图片")),
-        Err(error) => show_status(window, tr!("快照删除失败：{}", error)),
+        Ok((false, _)) => show_failure(window, tr!("所选记录没有可删除的图片")),
+        Err(error) => show_failure(window, tr!("快照删除失败：{}", error)),
     }
 }
 
@@ -390,9 +393,9 @@ fn install_delete_checked(
                     if let Some(error) = deletion.cleanup_pending {
                         message.push_str(&tr!("；旧加密数据稍后清理：{}", error));
                     }
-                    message
+                    Ok(message)
                 }
-                Err(error) => tr!("批量删除失败：{}", error),
+                Err(error) => Err(tr!("批量删除失败：{}", error_text(&error))),
             },
         );
     });
@@ -437,14 +440,28 @@ fn install_capture(
                 thread::spawn(move || {
                     let result = snapshot::capture_now(&storage, &data_directory);
                     drop(action);
-                    let (message, slot) = match result {
-                        Ok(summary) => (capture_message(&summary), summary.slot_utc_ms),
-                        Err(error) => (tr!("拍摄失败：{}", error), 0),
+                    let (kind, message, slot) = match result {
+                        Ok(summary) => (
+                            if summary.missing == 0 {
+                                StatusKind::Result
+                            } else {
+                                StatusKind::Failure
+                            },
+                            capture_message(&summary),
+                            summary.slot_utc_ms,
+                        ),
+                        Err(error) => (
+                            StatusKind::Failure,
+                            tr!("拍摄失败：{}", error_text(&error)),
+                            0,
+                        ),
                     };
                     let _ = weak.upgrade_in_event_loop(move |window| {
-                        window
-                            .global::<SnapshotState>()
-                            .invoke_captured(message.into(), slot.to_string().into());
+                        window.global::<SnapshotState>().invoke_captured(
+                            kind,
+                            message.into(),
+                            slot.to_string().into(),
+                        );
                     });
                 });
             },
@@ -454,21 +471,21 @@ fn install_capture(
     let storage = Arc::clone(storage);
     let ui_state = Rc::clone(ui_state);
     let snapshot_state = Rc::clone(snapshot_state);
-    snapshots.on_captured(move |message, slot| {
+    snapshots.on_captured(move |kind, message, slot| {
         let Some(window) = weak.upgrade() else {
             return;
         };
         if restore_after.take() {
             let _ = window_chrome::show_and_activate(&window);
-        } else if !window.window().is_visible() {
-            // Taken from the tray: the hidden window cannot show the result.
+        } else if !status_ui::seen(&window) {
+            // Taken from the tray: the window out of sight cannot show the result.
             tray::show_message(
                 tr!("Timelens 快照"),
                 message.to_string(),
                 slot.as_str() != "0",
             );
         }
-        show_status(&window, message);
+        status_ui::show(&window, kind, message);
         let Ok(slot) = slot.parse::<i64>() else {
             return;
         };
@@ -487,7 +504,7 @@ fn install_capture(
             snapshot_state.borrow_mut().pending_select = Some(slot);
         }
         if let Err(error) = refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state) {
-            show_status(&window, tr!("快照列表刷新失败：{}", error));
+            show_failure(&window, tr!("快照列表刷新失败：{}", error_text(&error)));
         }
     });
 }
@@ -524,17 +541,17 @@ fn install_exclusion(
             })
         })();
         if let Some(window) = weak.upgrade() {
-            show_status(
-                &window,
-                result
-                    .as_ref()
-                    .map_or_else(|error| tr!("排除设置失败：{}", error), Clone::clone),
-            );
+            match &result {
+                Ok(message) => show_result(&window, message.as_str()),
+                Err(error) => {
+                    show_failure(&window, tr!("排除设置失败：{}", error_text(error)));
+                }
+            }
             if result.is_ok()
                 && let Err(error) =
                     refresh_snapshot_panel(&window, &storage, &ui_state, &snapshot_state)
             {
-                show_status(&window, tr!("快照设置刷新失败：{}", error));
+                show_failure(&window, tr!("快照设置刷新失败：{}", error_text(&error)));
             }
         }
     });
@@ -582,8 +599,8 @@ fn update_snapshot_policy(actions: &Actions, update: fn(&mut SnapshotPolicy, i32
             Ok(())
         },
         |result| match result {
-            Ok(()) => tr!("快照策略已更新；固定周期从现在重新开始").to_owned(),
-            Err(error) => tr!("快照策略失败：{}", error),
+            Ok(()) => Ok(tr!("快照策略已更新；固定周期从现在重新开始").to_owned()),
+            Err(error) => Err(tr!("快照策略失败：{}", error_text(&error))),
         },
     );
 }
@@ -603,7 +620,7 @@ pub(crate) fn refresh_snapshot_panel(
             state.selected_identity.clone(),
         )
     };
-    let (policy, exclusions, listed, (saved, unsaved)) = {
+    let (policy, exclusions, mut listed, (saved, unsaved)) = {
         let Some(storage) = try_lock_storage(storage)? else {
             return Ok(false);
         };
@@ -612,13 +629,15 @@ pub(crate) fn refresh_snapshot_panel(
             storage.snapshots().exclusions()?,
             storage
                 .snapshots()
-                .list_slots(range_started, range_ended, SNAPSHOTS_LISTED)?,
+                .list_slots(range_started, range_ended, SNAPSHOTS_LISTED + 1)?,
             storage
                 .snapshots()
                 .count_slots(range_started, range_ended)?,
         )
     };
-    let truncated = listed.len() >= SNAPSHOTS_LISTED;
+    // One more than listed was asked for, to tell a full list from one cut short.
+    let truncated = listed.len() > SNAPSHOTS_LISTED;
+    listed.truncate(SNAPSHOTS_LISTED);
     // Omissions repeat every interval while locked or asleep; a run of the
     // same reason on the same display is one tile. With several displays the
     // rows interleave by time, so each display keeps its own open run.
@@ -729,7 +748,7 @@ pub(crate) fn refresh_snapshot_panel(
                     "缺失 · {}",
                     slot.missing_reason
                         .map(snapshot_reason_label)
-                        .unwrap_or(tr!("未知原因"))
+                        .unwrap_or(tr!("原因未知"))
                 )
                 .into()
             },
