@@ -370,6 +370,16 @@ mod tests {
                 (Some(0), 10 * DAY + YEAR, 11 * DAY, 10 * DAY),
             ],
         );
+        // So a first wrong time is believed once the clock wakes a day past it, however
+        // soon that is: it cannot be told from a long sleep.
+        check(
+            "a year ahead, then wakes two days further ahead",
+            &[
+                (None, 0, 0, 0),
+                (Some(1), YEAR, DAY, 0),
+                (Some(2 * DAY), YEAR + 2 * DAY, YEAR + DAY, YEAR),
+            ],
+        );
         // The time since the start cannot go back, so then it leaves the sleep out, and
         // the right time is doubted for a day, to no effect.
         check(
@@ -384,6 +394,14 @@ mod tests {
         check(
             "wakes less than a day ahead",
             &[(None, 0, 0, 0), (Some(23), 23, 23, 23)],
+        );
+        check(
+            "wakes just over a day ahead",
+            &[
+                (None, 0, 0, 0),
+                (Some(25), 25, DAY, 0),
+                (Some(1), 26, 26, 0),
+            ],
         );
         // It may as well have slept that long, and is caught up with within a day.
         check(
@@ -467,7 +485,7 @@ mod tests {
             // Every other time it slept first, and woke to any time within two years.
             let slept = (round % 2) * (1_441 + random(730 * 1_440)) * 60_000;
             for minute in 1..20 * 60 {
-                // The time it woke to or started with, or any within a year of it.
+                // The time it woke to or started with, or any within three years of it.
                 let wrong = random(4) * (random(730 * 1_440) - 365 * 1_440) * 60_000;
                 let expiry = watch.read(
                     &mut readings,
