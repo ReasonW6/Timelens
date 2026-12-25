@@ -48,7 +48,7 @@ pub struct SnapshotDisplay {
 impl SnapshotDisplay {
     pub fn session() -> Self {
         Self {
-            key: "session".to_owned(),
+            key: SESSION_DISPLAY.to_owned(),
             x: 0,
             y: 0,
             width: 0,
@@ -57,6 +57,9 @@ impl SnapshotDisplay {
         }
     }
 }
+
+/// Stands for the display where an omission belongs to no one display.
+pub(crate) const SESSION_DISPLAY: &str = "session";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotTrigger {
@@ -219,9 +222,9 @@ impl Storage {
         self.data_directory.join(SNAPSHOT_DIRECTORY)
     }
 
-    /// The slot already recorded with an image, or with one since cleaned up. An
-    /// omission does not count: it was recorded while the clock was ahead, and
-    /// the image taken now that the slot's time has come takes its place.
+    /// The slot already recorded, unless as slept through: an image taken for it
+    /// now shows that the clock was ahead when that was recorded, and takes its
+    /// place. Any other omission tells what happened then and stays.
     fn stored_slot_id(
         &self,
         slot_started_utc_ms: i64,
@@ -232,7 +235,7 @@ impl Storage {
             .query_row(
                 "SELECT slot_id FROM snapshot_slots
                  WHERE slot_started_utc_ms = ?1 AND display_key = ?2 AND trigger = ?3
-                   AND result != 'missing'",
+                   AND NOT (result = 'missing' AND missing_reason = 'sleep')",
                 params![slot_started_utc_ms, display_key, trigger.as_str()],
                 |row| row.get(0),
             )
@@ -712,6 +715,66 @@ mod tests {
         assert_eq!(snapshots.store(&request(2)).unwrap(), stored);
         assert_eq!(snapshots.load_image(stored).unwrap().webp, image.webp);
         assert_eq!(snapshots.count_slots(slot, slot + 120_000).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn an_image_replaces_only_what_was_put_down_to_sleep() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let snapshots = storage.snapshots();
+        let slot = 1_700_000_100_000;
+        let minute = 60_000;
+        let store = |slot| {
+            snapshots
+                .store(&SnapshotStoreRequest {
+                    slot_started_utc_ms: slot,
+                    captured_at_utc_ms: slot + 10,
+                    display: display(),
+                    pixel_width: 32,
+                    pixel_height: 24,
+                    trigger: SnapshotTrigger::Scheduled,
+                    webp: test_webp(32, 24, 1),
+                })
+                .unwrap()
+        };
+        let record = |slot, display: &SnapshotDisplay, reason| {
+            snapshots
+                .record_missing(slot, display, SnapshotTrigger::Scheduled, reason)
+                .unwrap()
+                .unwrap()
+        };
+        let count = |slot| snapshots.count_slots(slot, slot + 1).unwrap();
+
+        // Recorded for no one display, as is usual, and for another one.
+        let other = SnapshotDisplay {
+            key: r"\\.\DISPLAY2".to_owned(),
+            ..display()
+        };
+        let session = SnapshotDisplay::session();
+        record(slot, &session, SnapshotMissingReason::Sleep);
+        record(slot, &other, SnapshotMissingReason::Sleep);
+        store(slot);
+        assert_eq!(count(slot), (1, 1));
+
+        // Any other reason stays, for the display and for none.
+        for (step, reason) in [
+            SnapshotMissingReason::PrivacyExclusion,
+            SnapshotMissingReason::BackupOmitted,
+            SnapshotMissingReason::RecoveryCorruption,
+            SnapshotMissingReason::CaptureFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slot = slot + (step as i64 + 1) * minute;
+            let there = record(slot, &display(), reason);
+            assert_eq!(store(slot), there);
+            assert_eq!(count(slot), (0, 1), "{reason:?}");
+            let slot = slot + 10 * minute;
+            record(slot, &session, reason);
+            store(slot);
+            assert_eq!(count(slot), (1, 1), "{reason:?}");
+        }
     }
 
     #[test]

@@ -235,6 +235,9 @@ pub(crate) fn decode_thumbnail(webp: &[u8]) -> Result<slint::SharedPixelBuffer<s
 /// How far clocks may drift apart, or the wall clock be corrected, without
 /// meaning anything.
 const CLOCK_SLACK_MS: i64 = 5_000;
+/// How long after waking a clock put forward is taken for the hardware clock
+/// being put right, in time awake.
+const JUST_WOKE_MS: i64 = 5 * 60_000;
 
 /// The clocks at one moment, in milliseconds. Between two moments they tell
 /// sleep and a changed wall clock apart, which the wall clock alone cannot.
@@ -242,7 +245,11 @@ const CLOCK_SLACK_MS: i64 = 5_000;
 /// They tell whether the computer slept, not reliably for how long: on waking
 /// Windows takes that from the hardware clock and moves the wall clock and the
 /// interrupt time on by the same amount, so a wrong hardware clock moves both.
-/// `Scheduler::take_back_sleep` mends that once the clock is put right.
+/// Both ways are mended once the clock is put right: if it was ahead,
+/// `Scheduler::take_back_sleep` takes back what never came, and if it was
+/// behind, `Scheduler::skip_to` records what is missing. Not covered is a
+/// hardware clock so far behind that no sleep shows at all, or one put right
+/// later than `JUST_WOKE_MS`.
 #[derive(Clone, Copy, Debug)]
 struct Clocks {
     wall_utc_ms: i64,
@@ -273,6 +280,12 @@ impl Clocks {
             > CLOCK_SLACK_MS
     }
 
+    fn put_back_since(&self, before: &Self) -> bool {
+        (self.interrupt_ms - before.interrupt_ms)
+            .saturating_sub(self.wall_utc_ms.saturating_sub(before.wall_utc_ms))
+            > CLOCK_SLACK_MS
+    }
+
     /// What the wall clock would say had it not been put forward since.
     fn wall_by(&self, before: &Self) -> i64 {
         let passed = before
@@ -295,6 +308,7 @@ struct Scheduler {
     last: Clocks,
     /// The latest sleep with omissions recorded: when it began, and its last slot.
     slept: Option<(i64, i64)>,
+    skipping: Option<Skipping>,
     /// `SLOT_GRACE`, shorter in tests.
     grace: Duration,
 }
@@ -312,22 +326,36 @@ impl Scheduler {
             next_slot_utc_ms: 0,
             last: Clocks::now(),
             slept: None,
+            skipping: None,
             grace: SLOT_GRACE,
         }
     }
 
     fn tick(&mut self) -> Result<()> {
+        self.tick_by(Clocks::now)
+    }
+
+    fn tick_by(&mut self, mut clocks: impl FnMut() -> Clocks) -> Result<()> {
         // A long task may hold the storage for minutes. What went by until now
         // may have been sleep; that wait is not.
-        let asked = Clocks::now();
+        let asked = clocks();
         let policy = lock_storage(&self.storage)?.snapshots().policy()?;
-        self.tick_at(&policy, asked, Clocks::now())
+        self.tick_at(&policy, asked, clocks())
     }
 
     /// One look at the schedule: `asked` before waiting for the storage, `now`
     /// once it was there.
     fn tick_at(&mut self, policy: &SnapshotPolicy, asked: Clocks, now: Clocks) -> Result<()> {
         let last = std::mem::replace(&mut self.last, now);
+        if asked.slept_since(&last) || now.slept_since(&asked) {
+            self.skipping = Some(Skipping::JustWoke {
+                slept_from_utc_ms: last.wall_utc_ms,
+                woke_awake_ms: asked.awake_ms,
+            });
+        } else if now.put_back_since(&last) {
+            self.skipping
+                .take_if(|skipping| matches!(skipping, Skipping::JustWoke { .. }));
+        }
         self.take_back_sleep(now.wall_utc_ms)?;
         if !policy.enabled {
             self.schedule_key = None;
@@ -347,14 +375,16 @@ impl Scheduler {
             return Ok(());
         }
         // Only slots whose time went by are due. Those a clock put forward
-        // skipped never came, and may yet, once it is put right.
+        // skipped never came, and may yet, once it is put right; `skip_to`
+        // knows the exceptions.
         let reached = now.wall_by(&last);
         let put_forward = reached != now.wall_utc_ms;
         if reached < self.next_slot_utc_ms {
-            if put_forward {
-                self.next_slot_utc_ms = anew;
-            }
-            return Ok(());
+            return if put_forward {
+                self.skip_to(anew, policy, &last, &now)
+            } else {
+                Ok(())
+            };
         }
 
         let latest_due = self.next_slot_utc_ms.saturating_add(
@@ -372,28 +402,87 @@ impl Scheduler {
         // Whatever happens to these slots, the schedule moves on: retrying the
         // same slot would capture the screen again every second.
         let outcome = self.run_due_slots(policy, latest_due, &slept, now.wall_utc_ms);
-        self.next_slot_utc_ms = if put_forward {
-            anew
+        self.next_slot_utc_ms = latest_due.saturating_add(interval_ms);
+        if put_forward {
+            outcome.and(self.skip_to(anew, policy, &last, &now))
         } else {
-            latest_due.saturating_add(interval_ms)
+            outcome
+        }
+    }
+
+    /// Goes on from the slot `next` after the clock was put forward. What it
+    /// skipped is recorded only where the computer is known to have slept.
+    /// It happened between the looks `last` and `now`, which can be a whole
+    /// interval apart.
+    fn skip_to(
+        &mut self,
+        next: i64,
+        policy: &SnapshotPolicy,
+        last: &Clocks,
+        now: &Clocks,
+    ) -> Result<()> {
+        let first = std::mem::replace(&mut self.next_slot_utc_ms, next);
+        let (after, until) = match self.skipping {
+            Some(Skipping::JustWoke {
+                slept_from_utc_ms,
+                woke_awake_ms,
+            }) if last.awake_ms - woke_awake_ms <= JUST_WOKE_MS => (
+                slept_from_utc_ms,
+                // By the clock now put right, awake since then.
+                now.wall_utc_ms - (now.awake_ms - woke_awake_ms),
+            ),
+            Some(Skipping::TakenBack {
+                after_utc_ms,
+                until_utc_ms,
+            }) => (after_utc_ms, until_utc_ms),
+            _ => return Ok(()),
         };
-        outcome
+        let mut skipped = missed_slots(
+            first,
+            next.min(until.saturating_add(1)),
+            i64::from(policy.interval_minutes) * 60_000,
+        );
+        skipped.retain(|slot| *slot > after);
+        let Some(last) = skipped.last() else {
+            return Ok(());
+        };
+        if lock_storage(&self.storage)?.is_quarantined() {
+            return Ok(());
+        }
+        // Should this clock be the wrong one, they can be taken back again.
+        self.slept = Some((after, *last));
+        self.record_missed_slots(
+            &skipped,
+            policy.capture_all_displays,
+            SnapshotMissingReason::Sleep,
+        )
     }
 
     /// Takes back omissions of the latest sleep whose time has not come after
     /// all: the clock was wrong on waking and has since been put right. A clock
     /// set to before that sleep began is itself wrong and takes nothing back.
     fn take_back_sleep(&mut self, now: i64) -> Result<()> {
-        if let Some((_, last)) = self
-            .slept
-            .take_if(|(from, last)| *from <= now && now < *last)
-        {
-            // Those slots are still to come, so plan anew.
-            self.schedule_key = None;
-            lock_storage(&self.storage)?
-                .snapshots()
-                .forget_sleep_omissions(now, last)?;
+        let Some((from, last)) = self.slept else {
+            return Ok(());
+        };
+        if now < from || last <= now {
+            return Ok(());
         }
+        {
+            let storage = lock_storage(&self.storage)?;
+            if storage.is_quarantined() {
+                return Ok(());
+            }
+            storage.snapshots().forget_sleep_omissions(now, last)?;
+        }
+        // Only now, so that a failure is tried again.
+        self.slept = None;
+        self.skipping = Some(Skipping::TakenBack {
+            after_utc_ms: now,
+            until_utc_ms: last,
+        });
+        // Those slots are still to come, so plan anew.
+        self.schedule_key = None;
         Ok(())
     }
 
@@ -519,6 +608,23 @@ impl Scheduler {
         }
         Ok(())
     }
+}
+
+/// Why slots skipped by a clock put forward may have been slept through.
+#[derive(Clone, Copy)]
+enum Skipping {
+    /// The hardware clock may have been behind on waking, and with it all that
+    /// tells how long the sleep was.
+    JustWoke {
+        slept_from_utc_ms: i64,
+        woke_awake_ms: i64,
+    },
+    /// The omissions of a sleep, up to and including the last, were taken back
+    /// when the clock was put back. It may have been right before.
+    TakenBack {
+        after_utc_ms: i64,
+        until_utc_ms: i64,
+    },
 }
 
 /// Whether the computer slept before the storage was asked for, and while
@@ -1747,6 +1853,10 @@ mod tests {
         );
     }
 
+    /// A slot a minute falls 40 seconds after it.
+    const START: i64 = 1_700_000_000_001;
+    const HOUR: i64 = 3_600_000;
+
     /// What one look finds after so many seconds in turn: awake, asleep, then
     /// waiting for the storage awake and asleep, and how far the wall clock was
     /// put forward (or back) before the storage was asked for.
@@ -1757,14 +1867,13 @@ mod tests {
         waiting: i64,
         asleep_waiting: i64,
         put_forward: i64,
-        /// The reasons recorded, for one slot a minute from half a minute on.
+        /// The reasons recorded, for one slot a minute.
         sleep: usize,
         failed: usize,
     }
 
     #[test]
     fn every_way_time_goes_by_is_told_apart() {
-        const START: i64 = 1_700_000_000_001;
         const DAY: i64 = 86_400;
         let none = Went {
             what: "",
@@ -1833,7 +1942,7 @@ mod tests {
                 what: "asleep, and the clock put forward",
                 asleep: 300,
                 put_forward: DAY,
-                sleep: 5,
+                sleep: 5 + 1_440,
                 ..none
             },
             Went {
@@ -1860,7 +1969,7 @@ mod tests {
                 awake_ms: 40_000_000,
             };
             scheduler.last = start;
-            scheduler.next_slot_utc_ms = START + 30_000;
+            scheduler.next_slot_utc_ms = START + 40_000;
             let after = |from: Clocks, awake: i64, asleep: i64| Clocks {
                 wall_utc_ms: from.wall_utc_ms + (awake + asleep) * 1_000,
                 interrupt_ms: from.interrupt_ms + (awake + asleep) * 1_000,
@@ -1916,14 +2025,13 @@ mod tests {
         end: i64,
     ) -> Vec<Option<SnapshotMissingReason>> {
         let storage = storage.lock().unwrap();
-        let slots = storage.snapshots().list_slots(1, end, 100).unwrap();
+        let slots = storage.snapshots().list_slots(1, end, 2_000).unwrap();
         assert!(slots.iter().all(|slot| !slot.success));
         slots.iter().map(|slot| slot.missing_reason).collect()
     }
 
     #[test]
     fn a_clock_wrong_on_waking_takes_its_omissions_back_once_put_right() {
-        const START: i64 = 1_700_000_000_001;
         // Asleep for five minutes, but the hardware clock says over an hour,
         // or one minute too many.
         for minutes in [65, 6] {
@@ -1936,14 +2044,13 @@ mod tests {
                 awake_ms: 40_000_000,
             };
             scheduler.last = start;
-            scheduler.next_slot_utc_ms = START + 30_000;
+            scheduler.next_slot_utc_ms = START + 40_000;
             let woken = Clocks {
                 wall_utc_ms: START + minutes * 60_000,
                 interrupt_ms: start.interrupt_ms + minutes * 60_000,
                 awake_ms: start.awake_ms,
             };
             scheduler.tick_at(&policy, woken, woken).unwrap();
-            let asleep = |count: usize| vec![Some(SnapshotMissingReason::Sleep); count];
             assert_eq!(
                 missing_reasons(&storage, i64::MAX - 1),
                 asleep(minutes as usize)
@@ -1970,6 +2077,132 @@ mod tests {
             assert!(scheduler.next_slot_utc_ms > right.wall_utc_ms);
             assert!(scheduler.next_slot_utc_ms <= right.wall_utc_ms + 60_000);
         }
+    }
+
+    /// A scheduler that slept for an hour by the clock, from `START` on, and the
+    /// clocks so many seconds after it woke.
+    fn slept_for_an_hour(
+        storage: &Arc<Mutex<Storage>>,
+    ) -> (Scheduler, SnapshotPolicy, impl Fn(i64, i64) -> Clocks) {
+        let (mut scheduler, policy) = minute_scheduler(storage);
+        let start = Clocks {
+            wall_utc_ms: START,
+            interrupt_ms: 50_000_000,
+            awake_ms: 40_000_000,
+        };
+        scheduler.last = start;
+        scheduler.next_slot_utc_ms = START + 40_000;
+        let clocks = move |wall_utc_ms, awake: i64| Clocks {
+            wall_utc_ms,
+            interrupt_ms: start.interrupt_ms + HOUR + awake * 1_000,
+            awake_ms: start.awake_ms + awake * 1_000,
+        };
+        let woken = clocks(START + HOUR, 0);
+        scheduler.tick_at(&policy, woken, woken).unwrap();
+        assert_eq!(missing_reasons(storage, i64::MAX - 1), asleep(60));
+        (scheduler, policy, clocks)
+    }
+
+    fn asleep(count: usize) -> Vec<Option<SnapshotMissingReason>> {
+        vec![Some(SnapshotMissingReason::Sleep); count]
+    }
+
+    #[test]
+    fn a_clock_behind_on_waking_has_the_rest_of_the_sleep_recorded_once_put_right() {
+        // Put right soon after waking, just within the time for it (five slots
+        // had come by then), and long after.
+        for (before, awake, recorded) in [(9, 10, 480), (290, 330, 475), (599, 600, 60)] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+            let (mut scheduler, policy, clocks) = slept_for_an_hour(&storage);
+            // Eight hours in truth.
+            scheduler.last = clocks(START + HOUR + before * 1_000, before);
+            scheduler.next_slot_utc_ms = START + HOUR + (awake + 20) / 60 * 60_000 + 40_000;
+            let right = clocks(START + 8 * HOUR + awake * 1_000, awake);
+            scheduler.tick_at(&policy, right, right).unwrap();
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(recorded));
+            assert!(scheduler.next_slot_utc_ms > right.wall_utc_ms);
+            assert!(scheduler.next_slot_utc_ms <= right.wall_utc_ms + 60_000);
+        }
+    }
+
+    #[test]
+    fn a_clock_put_back_into_a_sleep_and_forward_again_loses_none_of_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, policy, clocks) = slept_for_an_hour(&storage);
+        // More than once, and long after waking.
+        for awake in [600, 1_200] {
+            let back = clocks(START + HOUR / 2, awake);
+            scheduler.tick_at(&policy, back, back).unwrap();
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(30));
+            let again = clocks(START + HOUR + awake * 1_000 + 1_000, awake + 1);
+            scheduler.tick_at(&policy, again, again).unwrap();
+            // The minutes awake since waking are no sleep.
+            assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(60));
+        }
+    }
+
+    #[test]
+    fn a_clock_put_back_and_forward_after_waking_makes_no_more_sleep() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, policy, clocks) = slept_for_an_hour(&storage);
+        let back = clocks(START - HOUR, 130);
+        scheduler.tick_at(&policy, back, back).unwrap();
+        let again = clocks(START + HOUR + 131_000, 131);
+        scheduler.tick_at(&policy, again, again).unwrap();
+        assert_eq!(missing_reasons(&storage, i64::MAX - 1), asleep(60));
+    }
+
+    #[test]
+    fn the_clocks_are_read_before_and_after_waiting_for_the_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let (mut scheduler, _) = minute_scheduler(&storage);
+        let start = Clocks {
+            wall_utc_ms: START,
+            interrupt_ms: 50_000_000,
+            awake_ms: 40_000_000,
+        };
+        scheduler.last = start;
+        scheduler.next_slot_utc_ms = START + 40_000;
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let long_task = thread::spawn({
+            let storage = Arc::clone(&storage);
+            move || {
+                let _storage = storage.lock().unwrap();
+                holding.send(()).unwrap();
+                // Given up on should the clocks be read only after the wait.
+                let _ = released.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        held.recv().unwrap();
+        // Three minutes asleep, then two awake while the long task goes on.
+        let mut reads = 0;
+        let busy = Arc::clone(&storage);
+        scheduler
+            .tick_by(|| {
+                reads += 1;
+                assert_eq!(busy.try_lock().is_err(), reads == 1, "read {reads}");
+                let waited = if reads == 1 { 0 } else { 2 * 60_000 };
+                if reads == 1 {
+                    release.send(()).unwrap();
+                }
+                Clocks {
+                    wall_utc_ms: START + 3 * 60_000 + waited,
+                    interrupt_ms: start.interrupt_ms + 3 * 60_000 + waited,
+                    awake_ms: start.awake_ms + waited,
+                }
+            })
+            .unwrap();
+        long_task.join().unwrap();
+        assert_eq!(reads, 2);
+        let reasons = missing_reasons(&storage, i64::MAX - 1);
+        let count = |reason| reasons.iter().filter(|r| **r == Some(reason)).count();
+        assert_eq!(count(SnapshotMissingReason::Sleep), 3);
+        assert_eq!(count(SnapshotMissingReason::CaptureFailed), 2);
     }
 
     #[test]
