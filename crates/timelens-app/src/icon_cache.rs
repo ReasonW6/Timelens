@@ -1,26 +1,30 @@
+//! The application icons in memory, each with the sizes it is drawn at.
+
 use slint::Image;
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
-    time::{Duration, Instant},
 };
 
 pub(crate) const ICON_CACHE_BYTES: usize = 12 * 1024 * 1024;
-const MAX_ALIASES: usize = 256;
+/// What an icon is reduced to where there is no room for more: still enough for
+/// a list at usual scales.
+const SMALL: u32 = 48;
 
-struct Alias {
-    identity: String,
-    loaded: Instant,
-}
 struct Icon {
     source: Image,
     fingerprint: Option<u64>,
-    aliases: VecDeque<Alias>,
+    /// The applications with this icon. Without any, it is only a source that a
+    /// view still draws from.
+    aliases: Vec<String>,
     sizes: Vec<(u32, Image)>,
 }
 
-/// Original and DPI variants share one owner and one LRU byte budget.
+/// Originals and DPI variants share one budget. An application never loses its
+/// icon to another one: the page drawing both would have them read in turns for
+/// ever. Those used longest ago give up their variants, then their detail.
 pub(crate) struct IconCache {
+    /// The one used last first.
     icons: VecDeque<Icon>,
     budget: usize,
 }
@@ -48,135 +52,133 @@ fn fingerprint(image: &Image) -> Option<u64> {
     Some(hash.finish())
 }
 
+impl Icon {
+    fn bytes(&self) -> usize {
+        bytes(&self.source)
+            + self
+                .sizes
+                .iter()
+                .filter(|(_, image)| *image != self.source)
+                .map(|(_, image)| bytes(image))
+                .sum::<usize>()
+    }
+
+    /// Reduces the icon itself, unless it is small already.
+    fn shrink(&mut self) {
+        let size = self.source.size();
+        if size.width.max(size.height) <= SMALL {
+            return;
+        }
+        if let Some(pixels) = self.source.to_rgba8_premultiplied() {
+            self.source =
+                Image::from_rgba8_premultiplied(crate::app_icon::scaled_to(&pixels, SMALL));
+            self.fingerprint = fingerprint(&self.source);
+        }
+    }
+}
+
 impl IconCache {
     pub(crate) fn used_bytes(&self) -> usize {
-        self.icons
-            .iter()
-            .map(|icon| {
-                bytes(&icon.source)
-                    + icon
-                        .sizes
-                        .iter()
-                        .filter(|(_, image)| *image != icon.source)
-                        .map(|(_, image)| bytes(image))
-                        .sum::<usize>()
-            })
-            .sum()
+        self.icons.iter().map(Icon::bytes).sum()
     }
 
     fn enforce(&mut self) {
-        while self.used_bytes() > self.budget
-            || self
-                .icons
-                .iter()
-                .map(|icon| icon.aliases.len())
-                .sum::<usize>()
-                > MAX_ALIASES
-        {
-            if self.icons.len() == 1 && self.used_bytes() <= self.budget {
-                self.icons[0].aliases.pop_back();
-            } else {
-                self.icons.pop_back();
+        let mut used = self.used_bytes();
+        if used <= self.budget {
+            return;
+        }
+        self.icons.retain(|icon| !icon.aliases.is_empty());
+        used = self.used_bytes();
+        let give_ups: [fn(&mut Icon); 2] = [|icon| icon.sizes.clear(), Icon::shrink];
+        for give_up in give_ups {
+            for icon in self.icons.iter_mut().rev() {
+                if used <= self.budget {
+                    return;
+                }
+                let before = icon.bytes();
+                give_up(icon);
+                used = used - before + icon.bytes();
             }
         }
     }
 
-    pub(crate) fn invalidate(&mut self, identity: &str) {
-        self.icons.retain_mut(|icon| {
-            let found = icon.aliases.iter().any(|alias| alias.identity == identity);
-            icon.aliases.retain(|alias| alias.identity != identity);
-            !found || !icon.aliases.is_empty()
-        });
-    }
-
-    pub(crate) fn get(&mut self, identity: &str, now: Instant) -> Option<Image> {
-        let index = self
-            .icons
-            .iter()
-            .position(|icon| icon.aliases.iter().any(|alias| alias.identity == identity))?;
-        let mut icon = self.icons.remove(index)?;
-        let alias = icon
-            .aliases
-            .iter()
-            .position(|alias| alias.identity == identity)?;
-        if icon.source.size().width == 0
-            && now.duration_since(icon.aliases[alias].loaded) >= Duration::from_secs(30)
-        {
-            icon.aliases.remove(alias);
-            if !icon.aliases.is_empty() {
-                self.icons.push_front(icon);
-            }
-            return None;
-        }
-        let alias = icon.aliases.remove(alias)?;
-        icon.aliases.push_front(alias);
-        let image = icon.source.clone();
+    /// Takes the icon to the front, as the one used last.
+    fn touch(&mut self, index: usize) -> &mut Icon {
+        let icon = self.icons.remove(index).expect("an icon's own index");
         self.icons.push_front(icon);
-        Some(image)
+        &mut self.icons[0]
     }
 
-    fn source_index(&self, image: &Image, key: Option<u64>) -> Option<usize> {
-        self.icons.iter().position(|icon| {
-            icon.source == *image
-                || (key.is_some()
-                    && icon.fingerprint == key
-                    && icon.source.size() == image.size()
-                    && icon
-                        .source
-                        .to_rgba8_premultiplied()
-                        .zip(image.to_rgba8_premultiplied())
-                        .is_some_and(|(a, b)| a.as_bytes() == b.as_bytes()))
-        })
+    fn index_of(&self, identity: &str) -> Option<usize> {
+        self.icons
+            .iter()
+            .position(|icon| icon.aliases.iter().any(|alias| alias == identity))
     }
 
-    pub(crate) fn insert(&mut self, identity: &str, image: Image, now: Instant) -> Image {
-        self.invalidate(identity);
+    pub(crate) fn get(&mut self, identity: &str) -> Option<Image> {
+        let index = self.index_of(identity)?;
+        Some(self.touch(index).source.clone())
+    }
+
+    /// Keeps the application's icon, one for all that look the same. Returns
+    /// whether it differs from the one it had.
+    pub(crate) fn insert(&mut self, identity: &str, image: Image) -> bool {
         let key = fingerprint(&image);
-        let mut icon = self
-            .source_index(&image, key)
-            .and_then(|index| self.icons.remove(index))
-            .unwrap_or_else(|| Icon {
+        let same = self.icons.iter().position(|icon| {
+            key.is_some()
+                && icon.fingerprint == key
+                && icon
+                    .source
+                    .to_rgba8_premultiplied()
+                    .zip(image.to_rgba8_premultiplied())
+                    .is_some_and(|(a, b)| a.width() == b.width() && a.as_bytes() == b.as_bytes())
+        });
+        let had = self.index_of(identity);
+        if had.is_some() && had == same {
+            return false;
+        }
+        // The views may draw from what it had for a moment longer.
+        if let Some(had) = had {
+            self.icons[had].aliases.retain(|alias| alias != identity);
+        }
+        match same {
+            Some(index) => self.touch(index).aliases.push(identity.to_owned()),
+            None => self.icons.push_front(Icon {
                 source: image,
                 fingerprint: key,
-                aliases: VecDeque::new(),
+                aliases: vec![identity.to_owned()],
                 sizes: Vec::new(),
-            });
-        icon.aliases.push_front(Alias {
-            identity: identity.to_owned(),
-            loaded: now,
-        });
-        let image = icon.source.clone();
-        self.icons.push_front(icon);
+            }),
+        }
         self.enforce();
-        image
+        true
     }
 
     pub(crate) fn get_size(&mut self, source: &Image, size: u32) -> Option<Image> {
         let index = self.icons.iter().position(|icon| icon.source == *source)?;
-        let icon = self.icons.remove(index)?;
-        let image = icon
+        self.touch(index)
             .sizes
             .iter()
             .find(|(pixels, _)| *pixels == size)
-            .map(|(_, image)| image.clone());
-        self.icons.push_front(icon);
-        image
+            .map(|(_, image)| image.clone())
     }
 
     pub(crate) fn insert_size(&mut self, source: Image, size: u32, image: Image) {
-        let index = self.icons.iter().position(|icon| icon.source == source);
-        let mut icon = index
-            .and_then(|index| self.icons.remove(index))
-            .unwrap_or_else(|| Icon {
-                fingerprint: fingerprint(&source),
-                source,
-                aliases: VecDeque::new(),
-                sizes: Vec::new(),
-            });
+        let icon = match self.icons.iter().position(|icon| icon.source == source) {
+            Some(index) => self.touch(index),
+            None => {
+                self.icons.push_front(Icon {
+                    fingerprint: fingerprint(&source),
+                    source,
+                    aliases: Vec::new(),
+                    sizes: Vec::new(),
+                });
+                &mut self.icons[0]
+            }
+        };
         if !icon.sizes.iter().any(|(pixels, _)| *pixels == size) {
             icon.sizes.push((size, image));
         }
-        self.icons.push_front(icon);
         self.enforce();
     }
 }
@@ -197,52 +199,46 @@ mod tests {
     }
 
     #[test]
-    fn originals_and_dpi_variants_share_a_budget_and_evict_together() {
-        let now = Instant::now();
+    fn a_full_cache_gives_up_variants_then_detail_but_no_application() {
+        let whole = 64 * 64 * 4;
+        let small = (SMALL * SMALL * 4) as usize;
         let mut cache = IconCache {
-            budget: 9000,
+            budget: 2 * whole + small,
             ..Default::default()
         };
-        let first = cache.insert("first", image(32, 10), now);
-        cache.insert("second", image(32, 20), now);
-        assert!(cache.get("first", now).is_some());
+        cache.insert("first", image(64, 10));
+        cache.insert("second", image(64, 20));
+        let first = cache.get("first").unwrap();
         cache.insert_size(first.clone(), 16, image(16, 10));
-        assert!(cache.used_bytes() <= 9000);
-        assert!(cache.get("second", now).is_none());
         assert!(cache.get_size(&first, 16).is_some());
-        cache.invalidate("first");
-        assert_eq!(cache.used_bytes(), 0);
+        // Room for the third once the variant is gone and the icon used longest
+        // ago is smaller.
+        cache.insert("third", image(64, 30));
+        assert_eq!(cache.used_bytes(), cache.budget);
+        assert!(cache.get_size(&first, 16).is_none());
+        assert_eq!(cache.get("first").unwrap().size().width, 64);
+        assert_eq!(cache.get("third").unwrap().size().width, 64);
+        assert_eq!(cache.get("second").unwrap().size().width, SMALL);
+        // Reading it again puts it back in full.
+        assert!(cache.insert("second", image(64, 20)));
+        assert_eq!(cache.get("second").unwrap().size().width, 64);
     }
 
     #[test]
-    fn identical_rasters_are_deduplicated_and_failures_still_retry() {
-        let now = Instant::now();
+    fn identical_rasters_are_kept_once_and_only_a_different_icon_counts_as_one() {
         let mut cache = IconCache::default();
-        let first = cache.insert("one", image(32, 10), now);
-        let second = cache.insert("two", image(32, 10), now);
-        assert_eq!(first, second);
+        assert!(cache.insert("one", image(32, 10)));
+        assert!(cache.insert("two", image(32, 10)));
+        assert_eq!(cache.get("one"), cache.get("two"));
         assert_eq!(cache.used_bytes(), 32 * 32 * 4);
-        cache.insert("missing", Image::default(), now);
-        assert!(
-            cache
-                .get("missing", now + Duration::from_secs(29))
-                .is_some()
-        );
-        assert!(
-            cache
-                .get("missing", now + Duration::from_secs(30))
-                .is_none()
-        );
-        for index in 0..300 {
-            cache.insert(&format!("empty{index}"), Image::default(), now);
+        assert!(!cache.insert("one", image(32, 10)));
+        assert!(cache.insert("one", image(32, 90)));
+        assert_ne!(cache.get("one"), cache.get("two"));
+        // Hundreds of applications keep theirs.
+        for index in 0..=255 {
+            cache.insert(&format!("app{index}"), image(144, index));
         }
-        assert!(
-            cache
-                .icons
-                .iter()
-                .map(|icon| icon.aliases.len())
-                .sum::<usize>()
-                <= MAX_ALIASES
-        );
+        assert!((0..=255).all(|index| cache.get(&format!("app{index}")).is_some()));
+        assert!(cache.used_bytes() <= ICON_CACHE_BYTES);
     }
 }

@@ -14,7 +14,7 @@ use std::{
 
 use slint::ComponentHandle;
 
-use crate::{AppWindow, SettingsState, Theme, status_ui::show_status};
+use crate::{AppWindow, SettingsState, Theme, status_ui::show_failure};
 
 pub const FILE: &str = "language.txt";
 
@@ -182,7 +182,7 @@ pub fn install(window: &AppWindow, control: PathBuf, relabel: impl Fn(&AppWindow
         apply_interface(&window.global::<Theme>());
         relabel(&window);
         if let Err(error) = save(&control, choice) {
-            show_status(&window, tr!("语言设置未能保存：{}", error));
+            show_failure(&window, tr!("语言设置未能保存：{}", error));
         }
     });
 }
@@ -280,39 +280,6 @@ macro_rules! trn {
     };
 }
 pub(crate) use trn;
-
-/// Words that mark a failure in each language. A status that has one stays in
-/// the toast until dismissed, whichever language it was written in.
-const FAILURE_WORDS: [&[&str]; 5] = [
-    &["失败", "错误", "无法", "未能", "未完成", "请输入"],
-    &["失敗", "錯誤", "無法", "未能", "未完成", "請輸入"],
-    &[
-        "fail",
-        "error",
-        "cannot",
-        "could not",
-        "unable",
-        "incomplete",
-        "enter a valid",
-    ],
-    &[
-        "失敗",
-        "エラー",
-        "できません",
-        "できなかった",
-        "未完了",
-        "入力してください",
-    ],
-    &["실패", "오류", "수 없", "못했", "완료되지", "입력하세요"],
-];
-
-pub fn reads_as_failure(message: &str) -> bool {
-    let lower = message.to_lowercase();
-    FAILURE_WORDS
-        .iter()
-        .flat_map(|words| words.iter())
-        .any(|word| lower.contains(word))
-}
 
 #[cfg(test)]
 mod tests {
@@ -528,21 +495,14 @@ mod tests {
     }
 
     #[test]
-    fn failures_and_work_in_progress_read_alike_in_every_language() {
+    fn work_in_progress_ends_the_same_way_in_every_language() {
         let mut problems = Vec::new();
-        // Toasts show what Rust writes; a storage refusal is always part of a
-        // status that already says it failed.
-        for (file, catalog, text) in shown_texts() {
-            if file == "storage_errors.rs" || file.ends_with(".slint") {
-                continue;
-            }
+        for (_, catalog, text) in shown_texts() {
             let Ok(index) = catalog.binary_search_by(|(key, _)| (*key).cmp(text.as_str())) else {
                 continue;
             };
             for form in catalog[index].1.iter().flat_map(|forms| forms.iter()) {
-                if reads_as_failure(&text) != reads_as_failure(form)
-                    || text.ends_with('…') != form.ends_with('…')
-                {
+                if text.ends_with('…') != form.ends_with('…') {
                     problems.push(format!("{text:?} became {form:?}"));
                 }
             }

@@ -5,10 +5,11 @@ use crate::i18n::{tr, trn};
 use crate::timeline_view::{local_datetime_at, resolve_local_boundary};
 use crate::{
     AppWindow, AppsScope, Page, ShellState, StatsState, StatsTab, TrendBar, TrendCategory,
-    TrendPart, TrendState, UiState, status_ui::show_status,
+    TrendPart, TrendState, UiState, status_ui::show_read_failure, storage_errors::error_text,
+    ui_model,
 };
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Timelike};
-use slint::{Color, ComponentHandle, ModelRc, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -191,6 +192,7 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
         return;
     }
     let storage = Arc::clone(storage);
+    let read_from = Arc::clone(&storage);
     let weak = window.as_weak();
     std::thread::spawn(move || {
         let now = crate::unix_time_ms();
@@ -233,7 +235,11 @@ pub fn request(window: &AppWindow, storage: &Arc<Mutex<Storage>>, state: &UiStat
                     window.global::<TrendState>().set_loading(false);
                     render(&window, View::failed());
                     if !told {
-                        show_status(&window, tr!("读取趋势失败：{}", error));
+                        show_read_failure(
+                            &window,
+                            &read_from,
+                            tr!("读取趋势失败：{}", error_text(&error)),
+                        );
                     }
                 }
                 Err(_) => {}
@@ -742,22 +748,28 @@ fn view(scope: AppsScope, read: &Read) -> View {
     }
 }
 
-fn bar_model(bars: Vec<BarView>) -> ModelRc<TrendBar> {
-    ModelRc::new(VecModel::from(
-        bars.into_iter()
-            .map(|bar| TrendBar {
+/// The bars shown brought in line with `bars`: while the same stretches are
+/// refreshed, their rows stay, with whatever the pointer or the keyboard is on.
+fn sync_bars(shown: ModelRc<TrendBar>, bars: Vec<BarView>) -> ModelRc<TrendBar> {
+    let rows = bars
+        .into_iter()
+        .enumerate()
+        .map(|(index, bar)| {
+            let parts = bar
+                .parts
+                .into_iter()
+                .map(|(start, size, tint)| TrendPart { start, size, tint })
+                .collect();
+            let before = shown.row_data(index).map(|bar| bar.parts);
+            TrendBar {
                 label: bar.label.into(),
                 tip: bar.tip.into(),
                 value: bar.value.into(),
-                parts: ModelRc::new(VecModel::from(
-                    bar.parts
-                        .into_iter()
-                        .map(|(start, size, tint)| TrendPart { start, size, tint })
-                        .collect::<Vec<_>>(),
-                )),
-            })
-            .collect::<Vec<_>>(),
-    ))
+                parts: ui_model::sync(before.unwrap_or_default(), parts, |_, _| true),
+            }
+        })
+        .collect();
+    ui_model::sync(shown, rows, |a, b| a.tip == b.tip)
 }
 
 /// Hand a worked-out trend to the window.
@@ -770,29 +782,56 @@ fn render(window: &AppWindow, view: View) {
     trend.set_average(view.average.into());
     trend.set_step(view.step.into());
     trend.set_scope(view.scope.into());
-    trend.set_bars(bar_model(view.bars));
+    trend.set_bars(sync_bars(trend.get_bars(), view.bars));
     trend.set_bars_top(view.bars_top.into());
-    trend.set_hours(bar_model(view.hours));
+    trend.set_hours(sync_bars(trend.get_hours(), view.hours));
     trend.set_hours_top(view.hours_top.into());
-    trend.set_categories(ModelRc::new(VecModel::from(
-        view.categories
-            .into_iter()
-            .map(|row| TrendCategory {
-                name: row.name.into(),
-                tint: row.tint,
-                value: row.value.into(),
-                share: row.share.into(),
-                ratio: row.ratio,
-                apps: row.apps.into(),
-            })
-            .collect::<Vec<_>>(),
-    )));
+    let categories = view
+        .categories
+        .into_iter()
+        .map(|row| TrendCategory {
+            name: row.name.into(),
+            tint: row.tint,
+            value: row.value.into(),
+            share: row.share.into(),
+            ratio: row.ratio,
+            apps: row.apps.into(),
+        })
+        .collect();
+    trend.set_categories(ui_model::sync(
+        trend.get_categories(),
+        categories,
+        |a, b| a.name == b.name,
+    ));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::timeline_view::seasonal_zone::SeasonalZone;
+
+    #[test]
+    fn refreshed_bars_keep_their_rows_and_change_only_what_differs() {
+        let bar = |tip: &str, size: f32| BarView {
+            label: String::new(),
+            tip: tip.into(),
+            value: format!("{size}"),
+            parts: vec![(0.0, size, Color::default())],
+        };
+        let shown = sync_bars(ModelRc::default(), vec![bar("a", 0.1), bar("b", 0.2)]);
+        let parts = shown.row_data(1).unwrap().parts;
+        let refreshed = sync_bars(shown.clone(), vec![bar("a", 0.1), bar("b", 0.3)]);
+        assert_eq!(refreshed, shown);
+        let updated = shown.row_data(1).unwrap();
+        assert_eq!(updated.value, "0.3");
+        assert_eq!(updated.parts, parts);
+        assert_eq!(parts.row_data(0).unwrap().size, 0.3);
+        // Another stretch is another chart.
+        assert_ne!(
+            sync_bars(shown.clone(), vec![bar("c", 0.1), bar("d", 0.2)]),
+            shown
+        );
+    }
 
     #[test]
     fn only_running_ranges_of_a_day_or_less_follow_the_application_totals() {

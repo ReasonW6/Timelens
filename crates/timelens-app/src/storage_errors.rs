@@ -1,4 +1,5 @@
-//! Storage refusals in the interface language.
+//! Errors as the user reads them: storage refusals in the interface language,
+//! and why something failed down to its cause.
 
 use timelens_storage::{Refusal, SwitchFailure};
 
@@ -96,7 +97,7 @@ pub(crate) fn text(refusal: &Refusal) -> String {
         Refusal::DestinationInCloudRoot => tr!("目标位于已注册的云同步根目录").to_owned(),
         Refusal::DestinationUnresolvable => tr!("数据路径无法规范化").to_owned(),
         Refusal::DestinationOverlaps => tr!("新旧数据目录不能相同或互相包含").to_owned(),
-        Refusal::DestinationNotEmpty => tr!("目标目录必须为空；V1 不合并数据集").to_owned(),
+        Refusal::DestinationNotEmpty => tr!("目标目录必须为空；Timelens 不会合并数据").to_owned(),
         Refusal::DestinationNotWritable => {
             tr!("无法在这个位置创建目录。请选择有写入权限的位置，或先建好一个空目录再迁移")
                 .to_owned()
@@ -113,6 +114,19 @@ pub(crate) fn text(refusal: &Refusal) -> String {
     }
 }
 
+/// An error with every cause under it, so "cannot open the file" also says that
+/// access was denied. A cause an outer message already quotes is not repeated.
+pub(crate) fn error_text(error: &anyhow::Error) -> String {
+    let mut text = error.to_string();
+    for cause in error.chain().skip(1) {
+        let cause = cause.to_string();
+        if !cause.is_empty() && !text.contains(&cause) {
+            text = tr!("{}：{}", text, cause);
+        }
+    }
+    text
+}
+
 fn switch_failure(cause: SwitchFailure) -> &'static str {
     match cause {
         SwitchFailure::AccessDenied => tr!("没有权限写入数据位置记录。"),
@@ -120,5 +134,25 @@ fn switch_failure(cause: SwitchFailure) -> &'static str {
         SwitchFailure::DiskFull => tr!("磁盘空间不足。"),
         SwitchFailure::CopyUnusable => tr!("新位置的副本打不开。"),
         SwitchFailure::Other => tr!("无法更新数据位置记录。"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn an_error_names_each_cause_once() {
+        let denied = || std::io::Error::other("access denied");
+        assert_eq!(error_text(&denied().into()), "access denied");
+        let wrapped = Err::<(), _>(denied()).context("cannot open").unwrap_err();
+        assert_eq!(error_text(&wrapped), "cannot open：access denied");
+        // Storage errors already quote what caused them.
+        let storage = timelens_storage::StorageError::Io(denied());
+        let quoted = storage.to_string();
+        assert!(quoted.contains("access denied"));
+        let outer = anyhow::Error::from(storage).context("cannot save");
+        assert_eq!(error_text(&outer), format!("cannot save：{quoted}"));
     }
 }

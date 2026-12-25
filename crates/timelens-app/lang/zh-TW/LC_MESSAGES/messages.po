@@ -303,6 +303,10 @@ msgstr "不記錄的應用程式"
 msgid "不记录输入"
 msgstr "不記錄輸入"
 
+#: collector_link.rs
+msgid "与 Timelens 在同一目录"
+msgstr "與 Timelens 在同一目錄"
+
 #: data_ui.rs
 msgid "两次输入的备份密码不一致"
 msgstr "兩次輸入的備份密碼不一致"
@@ -342,6 +346,10 @@ msgstr "從左側選擇一張快照預覽"
 #: collection_ui.rs history.rs labels.rs
 msgid "会话断开"
 msgstr "工作階段中斷"
+
+#: collector_link.rs
+msgid "位于已登记的目录"
+msgstr "位於已登記的目錄"
 
 #: recovery.rs
 msgid "你可以检查原位置，或将数据恢复到另一个目录。"
@@ -789,6 +797,10 @@ msgstr "快照雜湊無效"
 msgid "快照已导出到 {}"
 msgstr "快照已匯出到 {}"
 
+#: labels.rs
+msgid "快照排除"
+msgstr "快照排除"
+
 #: snapshot_ui.rs
 msgid "快照策略失败：{}"
 msgstr "快照策略失敗：{}"
@@ -1006,6 +1018,10 @@ msgstr "無法檢查 Timelens 處理程序權限"
 msgid "无法确认启动设置是否完成，请重新打开常规查看状态"
 msgstr "無法確認啟動設定是否完成，請重新開啟一般查看狀態"
 
+#: data_ui.rs
+msgid "无法请求采集器暂停"
+msgstr "無法請求採集器暫停"
+
 #: storage_errors.rs
 msgid "无法读取原数据库的数据结构"
 msgstr "無法讀取原資料庫的資料結構"
@@ -1041,11 +1057,6 @@ msgstr "時間未知"
 #: pause.rs
 msgid "明天 {} 自动继续"
 msgstr "明天 {} 自動繼續"
-
-#: apps_ui.rs
-msgid "明确缺口 {} 段"
-msgid_plural "明确缺口 {} 段"
-msgstr[0] "明確缺口 {} 段"
 
 #: history.rs
 msgid "星期一"
@@ -1138,14 +1149,6 @@ msgstr "找不到 Timelens 啟動工作，請使用安裝版"
 msgid "未找到 Timelens 采集器启动任务，请重新安装"
 msgstr "找不到 Timelens 採集器啟動工作，請重新安裝"
 
-#: snapshot_ui.rs
-msgid "未知原因"
-msgstr "未知原因"
-
-#: recovery.rs
-msgid "未知恢复操作"
-msgstr "未知復原操作"
-
 #: apps_ui.rs
 msgid "未观察 {}"
 msgstr "未觀察 {}"
@@ -1178,6 +1181,14 @@ msgstr "正在準備…"
 #: data_ui.rs
 msgid "正在切换到新位置…"
 msgstr "正在切換到新位置…"
+
+#: tray.rs
+msgid "正在处理数据，完成后会自动退出…"
+msgstr "正在處理資料，完成後會自動結束…"
+
+#: recovery.rs
+msgid "正在处理数据，完成后才能关闭窗口。"
+msgstr "正在處理資料，完成後才能關閉視窗。"
 
 #: snapshot_ui.rs storage_lock.rs
 msgid "正在处理数据，请稍后再试"
@@ -1235,6 +1246,10 @@ msgstr "沒有拍攝：{}"
 msgid "没有缺失数据"
 msgstr "沒有缺失資料"
 
+#: pause.rs
+msgid "已暂停记录，但没能保存自动继续的时间，重新启动 Timelens 后不会自动继续：{}"
+msgstr "已暫停記錄，但無法儲存自動繼續的時間，重新啟動 Timelens 後不會自動繼續：{}"
+
 #: collection_ui.rs
 msgid "活动名单：{}\n输入名单：{}\n快照名单：{}"
 msgstr "活動名單：{}\n輸入名單：{}\n快照名單：{}"
@@ -1287,9 +1302,9 @@ msgstr "目標檔案已存在，請選擇新檔名"
 msgid "目标父目录不可用"
 msgstr "目標上層目錄不可用"
 
-#: storage_errors.rs
-msgid "目标目录必须为空；V1 不合并数据集"
-msgstr "目標目錄必須為空；V1 不合併資料集"
+#: qa.rs storage_errors.rs
+msgid "目标目录必须为空；Timelens 不会合并数据"
+msgstr "目標目錄必須為空；Timelens 不會合併資料"
 
 #: tray.rs
 msgid "直到手动继续"
@@ -1387,10 +1402,10 @@ msgstr "聚焦 {}"
 msgid "解密图片尺寸与元数据不一致"
 msgstr "解密圖片尺寸與中繼資料不一致"
 
-#: history.rs
-msgid "记录中断 {} 次"
-msgid_plural "记录中断 {} 次"
-msgstr[0] "記錄中斷 {} 次"
+#: apps_ui.rs history.rs
+msgid "记录缺口 {} 段"
+msgid_plural "记录缺口 {} 段"
+msgstr[0] "記錄缺口 {} 段"
 
 #: history.rs labels.rs
 msgid "记录过多，部分丢失"
@@ -1557,11 +1572,6 @@ msgstr "結束未完成：{}"
 msgid "退出（停止记录）…"
 msgstr "結束（停止記錄）…"
 
-#: timeline_ui.rs
-msgid "选中 {} · {} 个应用"
-msgid_plural "选中 {} · {} 个应用"
-msgstr[0] "選取 {} · {} 個應用程式"
-
 #: data_ui.rs
 msgid "选择 Timelens 备份"
 msgstr "選擇 Timelens 備份"
@@ -1621,10 +1631,6 @@ msgstr "鍵盤 {} · 左鍵 {} · 中鍵 {} · 右鍵 {}"
 #: apps_ui.rs
 msgid "键盘 {} · 鼠标 {}"
 msgstr "鍵盤 {} · 滑鼠 {}"
-
-#: labels.rs
-msgid "隐私排除"
-msgstr "隱私排除"
 
 #: recovery.rs
 msgid "需要将数据结构从版本 {} 升级到 {}。这会重建快照与缺失记录的约束，保留全部记录。升级期间会锁定数据库，并建立临时加密安全副本；检查成功后删除副本，失败自动回滚。"

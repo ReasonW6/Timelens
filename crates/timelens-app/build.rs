@@ -47,7 +47,8 @@ fn write_catalog(domain: &str, output: &Path) {
         println!("cargo:rerun-if-changed={path}");
         let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
         for (source, forms) in parse_po(&text) {
-            if !source.is_empty() && forms.iter().all(|form| !form.is_empty()) {
+            if !source.is_empty() && !forms.is_empty() && forms.iter().all(|form| !form.is_empty())
+            {
                 table.entry(source).or_default()[index] = forms;
             }
         }
@@ -74,13 +75,22 @@ fn parse_po(text: &str) -> Vec<(String, Vec<String>)> {
     let mut forms = Vec::<String>::new();
     // The string that continuation lines extend: the source, a form, or none.
     let mut target = Target::Skip;
-    let flush = |source: &mut Option<String>, forms: &mut Vec<String>, entries: &mut Vec<_>| {
+    // An entry a tool only guessed, marked "fuzzy" above it, counts as not
+    // translated: the source text shows, and the test for missing ones names it.
+    let mut fuzzy_next = false;
+    let mut fuzzy = false;
+    let mut flush = |source: &mut Option<String>, forms: &mut Vec<String>, next: &mut bool| {
         if let Some(source) = source.take() {
-            entries.push((source, std::mem::take(forms)));
+            let forms = std::mem::take(forms);
+            entries.push((source, if fuzzy { Vec::new() } else { forms }));
         }
         forms.clear();
+        fuzzy = std::mem::take(next);
     };
     for line in text.lines().map(str::trim) {
+        if line.starts_with("#,") && line.contains("fuzzy") {
+            fuzzy_next = true;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -93,12 +103,12 @@ fn parse_po(text: &str) -> Vec<(String, Vec<String>)> {
                 Target::Skip => {}
             }
         } else if keyword == "msgctxt" {
-            flush(&mut source, &mut forms, &mut entries);
+            flush(&mut source, &mut forms, &mut fuzzy_next);
             context = Some(unquote(rest));
             target = Target::Skip;
         } else if keyword == "msgid" {
             if context.is_none() {
-                flush(&mut source, &mut forms, &mut entries);
+                flush(&mut source, &mut forms, &mut fuzzy_next);
             }
             source = Some(match context.take() {
                 Some(context) => format!("{context}\u{4}{}", unquote(rest)),
@@ -121,7 +131,7 @@ fn parse_po(text: &str) -> Vec<(String, Vec<String>)> {
             panic!("unsupported line in a translation catalog: {line}");
         }
     }
-    flush(&mut source, &mut forms, &mut entries);
+    flush(&mut source, &mut forms, &mut fuzzy_next);
     entries
 }
 

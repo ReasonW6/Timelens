@@ -9,9 +9,10 @@ use std::{
 use anyhow::Result;
 use timelens_storage::{CoverageGap, SnapshotSlot, TimelineSnapshot};
 
-use crate::unix_time_ms;
+use crate::{StatusKind, unix_time_ms};
 
 pub(crate) struct ActionStatus {
+    pub(crate) kind: StatusKind,
     pub(crate) message: String,
     pub(crate) refresh: bool,
 }
@@ -32,6 +33,17 @@ pub(crate) struct SnapshotUiState {
     pub(crate) range: Option<(i64, i64)>,
     /// A slot to select once listed, such as one just captured.
     pub(crate) pending_select: Option<i64>,
+}
+
+impl SnapshotUiState {
+    /// Forgets what was listed, but not where the grid is scrolled: it stays
+    /// there and says so only once that changes.
+    pub(crate) fn forget_listed(&mut self) {
+        *self = Self {
+            visible: self.visible,
+            ..Self::default()
+        };
+    }
 }
 
 pub(crate) struct UiState {

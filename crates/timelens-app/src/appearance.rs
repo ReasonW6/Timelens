@@ -12,7 +12,7 @@ use windows::{
     core::w,
 };
 
-use crate::{AppWindow, SettingsState, Theme, status_ui::show_status, window_chrome};
+use crate::{AppWindow, SettingsState, Theme, status_ui::show_failure, window_chrome};
 
 pub const FILE: &str = "appearance.txt";
 
@@ -89,7 +89,7 @@ pub fn install(window: &AppWindow, control: PathBuf) {
         window.global::<Theme>().set_mode(mode);
         show(&window, dark(mode, system_dark()));
         if let Err(error) = save(&control, mode) {
-            show_status(&window, tr!("主题设置未能保存：{}", error));
+            show_failure(&window, tr!("主题设置未能保存：{}", error));
         }
     });
 }

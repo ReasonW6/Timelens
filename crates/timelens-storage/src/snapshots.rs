@@ -48,7 +48,7 @@ pub struct SnapshotDisplay {
 impl SnapshotDisplay {
     pub fn session() -> Self {
         Self {
-            key: "session".to_owned(),
+            key: SESSION_DISPLAY.to_owned(),
             x: 0,
             y: 0,
             width: 0,
@@ -57,6 +57,9 @@ impl SnapshotDisplay {
         }
     }
 }
+
+/// Stands for the display where an omission belongs to no one display.
+pub(crate) const SESSION_DISPLAY: &str = "session";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotTrigger {
@@ -219,7 +222,10 @@ impl Storage {
         self.data_directory.join(SNAPSHOT_DIRECTORY)
     }
 
-    fn existing_slot_id(
+    /// The slot already recorded, unless as slept through: an image taken for it
+    /// now shows that the clock was ahead when that was recorded, and takes its
+    /// place. Any other omission tells what happened then and stays.
+    fn stored_slot_id(
         &self,
         slot_started_utc_ms: i64,
         display_key: &str,
@@ -228,7 +234,8 @@ impl Storage {
         self.connection
             .query_row(
                 "SELECT slot_id FROM snapshot_slots
-                 WHERE slot_started_utc_ms = ?1 AND display_key = ?2 AND trigger = ?3",
+                 WHERE slot_started_utc_ms = ?1 AND display_key = ?2 AND trigger = ?3
+                   AND NOT (result = 'missing' AND missing_reason = 'sleep')",
                 params![slot_started_utc_ms, display_key, trigger.as_str()],
                 |row| row.get(0),
             )
@@ -454,6 +461,44 @@ impl Snapshots<'_> {
         Ok((inserted == 1).then(|| self.storage.connection.last_insert_rowid()))
     }
 
+    /// Forgets scheduled omissions put down to sleep that start after `after`, up
+    /// to and including `until`: the clock was ahead when they were recorded.
+    pub fn forget_sleep_omissions(&self, after: i64, until: i64) -> Result<()> {
+        self.storage.ensure_writable()?;
+        self.storage.connection.execute(
+            "DELETE FROM snapshot_slots
+             WHERE slot_started_utc_ms > ?1 AND slot_started_utc_ms <= ?2
+               AND trigger = 'scheduled' AND result = 'missing' AND missing_reason = 'sleep'",
+            params![after, until],
+        )?;
+        Ok(())
+    }
+
+    /// Records an omission of every slot on every display, all of them or none.
+    /// Returns how many were not recorded yet.
+    pub fn record_missing_slots(
+        &self,
+        slots_started_utc_ms: &[i64],
+        displays: &[SnapshotDisplay],
+        trigger: SnapshotTrigger,
+        reason: SnapshotMissingReason,
+    ) -> Result<usize> {
+        let transaction = self.storage.connection.unchecked_transaction()?;
+        let mut recorded = 0;
+        for slot in slots_started_utc_ms {
+            for display in displays {
+                if self
+                    .record_missing(*slot, display, trigger, reason)?
+                    .is_some()
+                {
+                    recorded += 1;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(recorded)
+    }
+
     pub fn store(&self, request: &SnapshotStoreRequest) -> Result<i64> {
         validate_slot(
             request.slot_started_utc_ms,
@@ -470,7 +515,7 @@ impl Snapshots<'_> {
                 "snapshot image request is invalid",
             ));
         }
-        if let Some(existing) = self.storage.existing_slot_id(
+        if let Some(existing) = self.storage.stored_slot_id(
             request.slot_started_utc_ms,
             &request.display.key,
             request.trigger,
@@ -636,6 +681,128 @@ mod tests {
         assert!(!policy.capture_all_displays);
         assert_eq!(policy.retention_days, Some(7));
         assert_eq!(policy.max_bytes, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn an_image_takes_the_place_of_an_omission_but_of_no_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let snapshots = storage.snapshots();
+        let slot = 1_700_000_100_000;
+        let request = |marker| SnapshotStoreRequest {
+            slot_started_utc_ms: slot,
+            captured_at_utc_ms: slot + 10,
+            display: display(),
+            pixel_width: 32,
+            pixel_height: 24,
+            trigger: SnapshotTrigger::Scheduled,
+            webp: test_webp(32, 24, marker),
+        };
+        // Recorded while the clock was ahead, before the slot's time came.
+        snapshots
+            .record_missing_slots(
+                &[slot, slot + 60_000],
+                &[display()],
+                SnapshotTrigger::Scheduled,
+                SnapshotMissingReason::Sleep,
+            )
+            .unwrap();
+        let stored = snapshots.store(&request(1)).unwrap();
+        let slots = snapshots.list_slots(slot, slot + 120_000, 10).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.iter().filter(|slot| slot.success).count(), 1);
+        let image = snapshots.load_image(stored).unwrap();
+        assert_eq!(snapshots.store(&request(2)).unwrap(), stored);
+        assert_eq!(snapshots.load_image(stored).unwrap().webp, image.webp);
+        assert_eq!(snapshots.count_slots(slot, slot + 120_000).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn an_image_replaces_only_what_was_put_down_to_sleep() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let snapshots = storage.snapshots();
+        let slot = 1_700_000_100_000;
+        let minute = 60_000;
+        let store = |slot| {
+            snapshots
+                .store(&SnapshotStoreRequest {
+                    slot_started_utc_ms: slot,
+                    captured_at_utc_ms: slot + 10,
+                    display: display(),
+                    pixel_width: 32,
+                    pixel_height: 24,
+                    trigger: SnapshotTrigger::Scheduled,
+                    webp: test_webp(32, 24, 1),
+                })
+                .unwrap()
+        };
+        let record = |slot, display: &SnapshotDisplay, reason| {
+            snapshots
+                .record_missing(slot, display, SnapshotTrigger::Scheduled, reason)
+                .unwrap()
+                .unwrap()
+        };
+        let count = |slot| snapshots.count_slots(slot, slot + 1).unwrap();
+
+        // Recorded for no one display, as is usual, and for another one.
+        let other = SnapshotDisplay {
+            key: r"\\.\DISPLAY2".to_owned(),
+            ..display()
+        };
+        let session = SnapshotDisplay::session();
+        record(slot, &session, SnapshotMissingReason::Sleep);
+        record(slot, &other, SnapshotMissingReason::Sleep);
+        store(slot);
+        assert_eq!(count(slot), (1, 1));
+
+        // Any other reason stays, for the display and for none.
+        for (step, reason) in [
+            SnapshotMissingReason::PrivacyExclusion,
+            SnapshotMissingReason::BackupOmitted,
+            SnapshotMissingReason::RecoveryCorruption,
+            SnapshotMissingReason::CaptureFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slot = slot + (step as i64 + 1) * minute;
+            let there = record(slot, &display(), reason);
+            assert_eq!(store(slot), there);
+            assert_eq!(count(slot), (0, 1), "{reason:?}");
+            let slot = slot + 10 * minute;
+            record(slot, &session, reason);
+            store(slot);
+            assert_eq!(count(slot), (1, 1), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn missing_slots_are_recorded_once_each_and_all_or_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        let snapshots = storage.snapshots();
+        let first = 1_700_000_100_000;
+        let record = |slots: &[i64]| {
+            snapshots.record_missing_slots(
+                slots,
+                &[display()],
+                SnapshotTrigger::Scheduled,
+                SnapshotMissingReason::Sleep,
+            )
+        };
+        let listed = || {
+            snapshots
+                .list_slots(first - 1, first + 1_000_000, 100)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(record(&[first, first + 300_000]).unwrap(), 2);
+        assert_eq!(record(&[first + 300_000, first + 600_000]).unwrap(), 1);
+        assert_eq!(listed(), 3);
+        // One that is no slot takes the others back with it.
+        assert!(record(&[first + 900_000, -1]).is_err());
+        assert_eq!(listed(), 3);
     }
 
     #[test]

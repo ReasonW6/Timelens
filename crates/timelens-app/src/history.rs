@@ -23,9 +23,10 @@ use crate::{
     AppWindow, DayAnchor, HistoryItem, ItemAction, Page, Participant, RangeOrigin, SegmentRow,
     ShareSlice, ShellState, StackApp, TimelineState, UiState, app_icon, format_duration,
     grouped_count, refresh_timeline,
-    status_ui::show_status,
+    status_ui::{show_failure, show_read_failure},
+    storage_errors::error_text,
     timeline_view::{self, ActivityEntry, ParticipantRole, Unrecorded},
-    unix_time_ms,
+    ui_model, unix_time_ms,
 };
 #[path = "history_cache.rs"]
 mod paging;
@@ -83,7 +84,10 @@ struct Day {
 }
 
 /// The selected activity's own times, read off the UI thread.
-type DetailJob = (String, mpsc::Receiver<anyhow::Result<TimelineSnapshot>>);
+type DetailJob = (
+    Arc<DayEntry>,
+    mpsc::Receiver<anyhow::Result<TimelineSnapshot>>,
+);
 
 pub struct HistoryState {
     days: BTreeMap<i32, Arc<Day>>,
@@ -96,6 +100,9 @@ pub struct HistoryState {
     generation: u64,
     paging: paging::Paging,
     detail_job: Option<DetailJob>,
+    /// What the detail pane shows: the activity as it was when selected, and its
+    /// times read for it then. A running activity has grown in the list since.
+    detail: Option<(Arc<DayEntry>, TimelineSnapshot)>,
 }
 
 impl HistoryState {
@@ -110,6 +117,7 @@ impl HistoryState {
             generation: GENERATION.load(Ordering::Acquire),
             paging: paging::Paging::default(),
             detail_job: None,
+            detail: None,
         }
     }
 }
@@ -250,7 +258,8 @@ fn build_day(
     }
 }
 
-/// The day of the week of `date`, in words.
+/// The day of the week of `date` in full, for where it stands on its own;
+/// `timeline_view::weekday_name` is the short one beside a date in a title.
 pub(crate) fn weekday(date: NaiveDate) -> &'static str {
     [
         tr!("星期一"),
@@ -383,7 +392,7 @@ fn matches_query(entry: &DayEntry, query: &str) -> bool {
 
 fn unrecorded_title(span: &Unrecorded) -> String {
     let why = if span.count > 1 {
-        trn!(span.count, "记录中断 {} 次", span.count)
+        trn!(span.count, "记录缺口 {} 段", span.count)
     } else {
         match span.reason.as_str() {
             "collector_restart" => tr!("采集器未运行"),
@@ -824,6 +833,38 @@ pub fn reset(state: &Rc<RefCell<HistoryState>>) {
     paging::reset(&mut state);
     state.loaded = -1;
     state.selected = None;
+    state.detail = None;
+}
+
+/// Shows application names and icons that were still being read when the rows,
+/// a search over them or the detail pane were made. `renamed` once all names
+/// there are to come have, if any changed.
+pub fn names_arrived(
+    window: &AppWindow,
+    storage: &Arc<Mutex<Storage>>,
+    state: &Rc<RefCell<HistoryState>>,
+    renamed: bool,
+) {
+    paging::names_arrived(window, storage, state, renamed);
+    let state = state.borrow();
+    let Some(key) = &state.selected else {
+        return;
+    };
+    if let Some((entry, span)) = state.detail.as_ref().filter(|(entry, _)| entry.key == *key) {
+        show_application(window, entry);
+        show_detail(window, entry, span);
+    } else if let Some(entry) = find(&state, key) {
+        show_application(window, &entry);
+    }
+}
+
+/// The detail pane's application.
+fn show_application(window: &AppWindow, entry: &DayEntry) {
+    let timeline = window.global::<TimelineState>();
+    let identity = entry.entry.identity.as_deref().unwrap_or_default();
+    timeline.set_detail_name(app_icon::display_name(identity, &entry.entry.name).into());
+    timeline.set_detail_icon(app_icon::for_identity(identity));
+    timeline.set_detail_tint(app_icon::tint(identity));
 }
 
 fn find(state: &HistoryState, key: &str) -> Option<Arc<DayEntry>> {
@@ -851,15 +892,12 @@ fn select(
     s.selected = Some(key.to_owned());
     timeline.set_selected(key.into());
     let (start, end) = (entry.entry.started_utc_ms, entry.entry.ended_utc_ms);
-    let identity = entry.entry.identity.as_deref().unwrap_or_default();
     let date = Local
         .timestamp_millis_opt(start)
         .single()
         .map(|d| d.format(tr!("%-m月%-d日")).to_string())
         .unwrap_or_default();
-    timeline.set_detail_name(app_icon::display_name(identity, &entry.entry.name).into());
-    timeline.set_detail_icon(app_icon::for_identity(identity));
-    timeline.set_detail_tint(app_icon::tint(identity));
+    show_application(window, &entry);
     timeline.set_detail_when(format!("{date} · {}–{}", clock(start), clock(end)).into());
     timeline.set_detail_duration(format_duration(entry.entry.duration_ms).into());
     timeline.set_detail_loading(true);
@@ -870,7 +908,8 @@ fn select(
     timeline.set_detail_mouse("—".into());
     timeline.set_detail_open(true);
     let (sender, receiver) = mpsc::channel();
-    s.detail_job = Some((key.to_owned(), receiver));
+    s.detail = None;
+    s.detail_job = Some((entry, receiver));
     let storage = Arc::clone(storage);
     let weak = window.as_weak();
     thread::spawn(move || {
@@ -1011,8 +1050,18 @@ fn show_detail(window: &AppWindow, entry: &DayEntry, span: &TimelineSnapshot) {
     }
     timeline.set_detail_note(note.into());
     timeline.set_detail_main(main);
-    timeline.set_detail_interleaved(ModelRc::new(VecModel::from(interleaved)));
-    timeline.set_detail_same_screen(ModelRc::new(VecModel::from(same_screen)));
+    // Selecting empties both lists, so rows still there are the same activity's
+    // and stay as they are, unfolded or not.
+    timeline.set_detail_interleaved(ui_model::sync(
+        timeline.get_detail_interleaved(),
+        interleaved,
+        |_, _| true,
+    ));
+    timeline.set_detail_same_screen(ui_model::sync(
+        timeline.get_detail_same_screen(),
+        same_screen,
+        |_, _| true,
+    ));
     timeline.set_detail_keyboard(grouped_count(span.keyboard_count).into());
     timeline.set_detail_mouse(
         grouped_count(
@@ -1076,7 +1125,7 @@ fn focus_range(
         state.selected_identity = entry.entry.identity.clone();
     }
     if let Err(error) = refresh_timeline(window, storage, ui_state) {
-        show_status(window, tr!("刷新失败：{}", error));
+        show_failure(window, tr!("刷新失败：{}", error_text(&error)));
     }
 }
 
@@ -1105,7 +1154,11 @@ pub fn install(
             if let Some(window) = weak.upgrade()
                 && let Err(error) = paging::refresh(&window, &storage, &state)
             {
-                show_status(&window, tr!("读取历史失败：{}", error));
+                show_read_failure(
+                    &window,
+                    &storage,
+                    tr!("读取历史失败：{}", error_text(&error)),
+                );
             }
         });
     }
@@ -1147,25 +1200,25 @@ pub fn install(
                 return;
             };
             let mut s = state.borrow_mut();
-            let Some((key, receiver)) = s.detail_job.take() else {
+            let Some((entry, receiver)) = s.detail_job.take() else {
                 return;
             };
             let result = match receiver.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Empty) => {
-                    s.detail_job = Some((key, receiver));
+                    s.detail_job = Some((entry, receiver));
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return,
             };
-            if s.selected.as_deref() != Some(key.as_str()) {
+            if s.selected.as_deref() != Some(entry.key.as_str()) {
                 return;
             }
-            let Some(entry) = find(&s, &key) else {
-                return;
-            };
             match result {
-                Ok(span) => show_detail(&window, &entry, &span),
+                Ok(span) => {
+                    show_detail(&window, &entry, &span);
+                    s.detail = Some((entry, span));
+                }
                 Err(error) => {
                     let timeline = window.global::<TimelineState>();
                     timeline.set_detail_loading(false);
@@ -1225,17 +1278,17 @@ pub fn install(
                 return;
             };
             let Ok(date) = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d") else {
-                show_status(&window, tr!("请输入有效日期，格式为 YYYY-MM-DD"));
+                show_failure(&window, tr!("请输入有效日期，格式为 YYYY-MM-DD"));
                 return;
             };
             let offset = (Local::now().date_naive() - date).num_days();
             if offset < 0 {
-                show_status(&window, tr!("日期不能晚于今天"));
+                show_failure(&window, tr!("日期不能晚于今天"));
                 return;
             }
             let s = state.borrow();
             if offset as i32 > s.horizon {
-                show_status(&window, tr!("这一天早于最早的记录"));
+                show_failure(&window, tr!("这一天早于最早的记录"));
                 return;
             }
             drop(s);
@@ -1288,11 +1341,43 @@ pub fn install(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use timelens_storage::{TimelineApplication, TimelineSegment};
 
-    pub(super) fn history_fixture(end: i64) -> TimelineSnapshot {
+    #[test]
+    fn a_name_that_comes_in_keeps_the_detail_as_it_was_read() {
+        let drawn = crate::window_tests::Drawn::new();
+        let window = &drawn.window;
+        let timeline = window.global::<TimelineState>();
+        let mut span = history_fixture(1_700_001_500_000);
+        let grown = history_fixture(span.range_ended_utc_ms + 600_000);
+        let date = Local::now().date_naive();
+        let last = |day: &Day| Arc::clone(day.entries.last().unwrap());
+        let entry = last(&build_day(0, date, &span, None));
+        let today = build_day(0, date, &grown, None);
+        let now = last(&today);
+        assert_eq!(entry.key, now.key);
+        assert!(now.entry.duration_ms > entry.entry.duration_ms);
+        span.applications[0].focused_ms = entry.entry.duration_ms;
+        show_detail(window, &now, &span);
+        let wrong = timeline.get_detail_note();
+        show_detail(window, &entry, &span);
+        let read = timeline.get_detail_note();
+        assert_ne!(read, wrong);
+
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Mutex::new(Storage::open(directory.path()).unwrap()));
+        let mut state = HistoryState::new();
+        state.days.insert(0, Arc::new(today));
+        state.loaded = 0;
+        state.selected = Some(entry.key.clone());
+        state.detail = Some((entry, span));
+        names_arrived(window, &storage, &Rc::new(RefCell::new(state)), false);
+        assert_eq!(timeline.get_detail_note(), read);
+    }
+
+    pub(crate) fn history_fixture(end: i64) -> TimelineSnapshot {
         let start = 1_700_000_000_000;
         let spans = [(start, start + 300_000), (start + 900_000, end)];
         TimelineSnapshot {

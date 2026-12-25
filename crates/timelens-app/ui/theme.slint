@@ -66,6 +66,12 @@ export global Theme {
     // and the toast; one step lighter than the layers in the dark scheme.
     out property <color> tooltip: dark ? #3a3e49 : #1b2130;
     out property <color> on-tooltip: dark ? #eef0f4 : #ffffff;
+    out property <color> on-tooltip-2: #ffffffb3;
+    out property <color> on-tooltip-danger: #ffb4a8;
+    // A button on a toast, resting and hovered, and one without a fill hovered.
+    out property <color> tooltip-fill: #ffffff1a;
+    out property <color> tooltip-fill-hover: #ffffff2e;
+    out property <color> tooltip-hover: #ffffff1f;
     out property <color> toast: dark ? #3a3e49f5 : #1b2130f2;
 
     // Off switch track, its hover, and outlines drawn around illustrations.
@@ -79,6 +85,18 @@ export global Theme {
     out property <color> heat-hot: dark ? #7d83ea : #4a50c8;
     out property <color> heat-line: dark ? #7d83ea59 : #b6baf0;
 
+    // The photo viewer: its backdrop and what floats over it stay dark in both
+    // themes, as photos read best there.
+    out property <color> viewer-bg: #0b0e16;
+    out property <color> viewer-scrim: #00000059;
+    out property <color> viewer-fill: #ffffff14;
+    out property <color> viewer-hover: #ffffff26;
+    out property <color> viewer-press: #ffffff3d;
+    out property <color> viewer-ink: #ffffffe6;
+    out property <color> viewer-ink-2: #ffffffd9;
+    out property <color> viewer-ink-3: #ffffff8c;
+    out property <color> viewer-ink-4: #ffffff47;
+    out property <color> viewer-danger: #ff9b94;
     // Behind screenshots, which are mostly dark themselves.
     out property <color> photo-bg: dark ? #101217 : #141925;
     // A flat tint: the software renderer fills a gradient past rounded corners.
@@ -498,6 +516,7 @@ export component SettingExpander inherits Rectangle {
         accessible-expandable: true;
         accessible-expanded: root.expanded;
         accessible-action-default => { root.expanded = !root.expanded; }
+        accessible-action-expand => { root.expanded = !root.expanded; }
         header-layout := HorizontalLayout {
             padding-left: 16px; padding-right: 16px; padding-top: 11px; padding-bottom: 11px;
             spacing: 14px;

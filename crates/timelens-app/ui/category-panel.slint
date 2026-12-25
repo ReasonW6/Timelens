@@ -7,8 +7,6 @@ export struct CategoryItem { id: int, name: string, tint: color, folders: [strin
 export global CategoryState {
     in-out property <[CategoryItem]> items;
     in-out property <bool> busy: false;
-    // A finished action's result, shown as a toast.
-    in-out property <string> status;
     // The name being typed for a new category.
     in-out property <string> new-name;
     // The category whose deletion waits for a second click; -1 for none.
@@ -42,6 +40,7 @@ component CategoryRow inherits Rectangle {
         accessible-expandable: true;
         accessible-expanded: root.expanded;
         accessible-action-default => { root.expanded = !root.expanded; }
+        accessible-action-expand => { root.expanded = !root.expanded; }
         header-layout := HorizontalLayout {
             padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 10px;
             spacing: 14px;

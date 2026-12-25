@@ -17,10 +17,12 @@ use crate::collector_link::{self, CollectorStatus};
 use crate::i18n::tr;
 use crate::state::{ActionStatus, AppsState, SnapshotUiState, UiState};
 use crate::{
-    AppWindow, CategoryState, CollectionState, DataState, Page, SettingsState, SettingsTab,
-    ShellState, SnapshotState, StatsState, StatsTab, Theme, apps_ui, collection_ui, data_ui,
-    history, live_input, snapshot_ui, status_ui::show_status, timeline_ui, tray, trend_ui,
-    ui_refresh, window_chrome,
+    AppWindow, CollectionState, DataState, Page, SettingsState, SettingsTab, ShellState,
+    SnapshotState, StatsState, StatsTab, Theme, app_icon, apps_ui, collection_ui, data_ui, history,
+    live_input, snapshot_ui,
+    status_ui::{self, show_failure},
+    storage_errors::error_text,
+    timeline_ui, tray, trend_ui, ui_refresh, window_chrome,
 };
 
 /// How often the UI timer runs while the main window can be seen, and while it
@@ -54,8 +56,15 @@ pub(crate) struct UiTick {
     data_generation: u64,
     started: Instant,
     collector_seen: Option<Instant>,
-    /// The native window exists only once shown, possibly later from the tray.
-    chrome_applied: bool,
+    /// The last connection's outcome, to say it again in another language.
+    collector_status: Option<CollectorStatus>,
+    /// Whether clearing all data pauses the collector, and when that was looked up.
+    collector_reset: Option<(Instant, bool)>,
+    /// When to show names that came in on the rules page, which reads storage.
+    rule_names_due: Option<Instant>,
+    /// The native window whose caption was styled. It exists only once shown,
+    /// possibly later from the tray, and another one may take its place.
+    chrome_applied: Option<isize>,
 }
 
 impl UiTick {
@@ -86,7 +95,10 @@ impl UiTick {
             data_generation: data_ui::data_generation(),
             started: Instant::now(),
             collector_seen: None,
-            chrome_applied: false,
+            collector_status: None,
+            collector_reset: None,
+            rule_names_due: None,
+            chrome_applied: None,
         }
     }
 
@@ -96,6 +108,7 @@ impl UiTick {
     pub(crate) fn start(mut self, window: &AppWindow, background: bool) -> Rc<Timer> {
         let weak = window.as_weak();
         let release_storage = Arc::clone(&self.storage);
+        let memory_storage = Arc::clone(&self.storage);
         let timer = Rc::new(Timer::default());
         timer.start(TimerMode::Repeated, interval(!background), {
             let weak = weak.clone();
@@ -115,26 +128,25 @@ impl UiTick {
                 window.global::<ShellState>().set_window_shown(shown);
             }
             if !shown {
-                let weak = weak.clone();
-                let storage = Arc::clone(&release_storage);
-                Timer::single_shot(RELEASE_AFTER, move || {
-                    if let Some(window) = weak.upgrade()
-                        && (!window.window().is_visible() || window.window().is_minimized())
-                    {
-                        release_hidden_memory(&storage);
-                    }
-                });
+                // The next tick may be seconds away, and nobody sees the keys.
+                live_input::set_wanted(false, false);
+                release_memory_later(&weak, &release_storage);
             }
         });
+        // Started in the background, the window never goes out of sight, yet
+        // starting up read as much as showing it does.
+        if background {
+            release_memory_later(&window.as_weak(), &memory_storage);
+        }
         timer
     }
 
     fn tick(&mut self, window: &AppWindow) {
-        if !self.chrome_applied && window.window().is_visible() {
-            self.chrome_applied =
-                window_chrome::apply(window.window(), window.global::<Theme>().get_dark());
+        let native = window_chrome::native_id(window.window());
+        if native != self.chrome_applied && window.window().is_visible() {
+            window_chrome::apply(window.window(), window.global::<Theme>().get_dark());
+            self.chrome_applied = native;
         }
-        show_page_statuses(window);
         window
             .global::<ShellState>()
             .set_action_busy(self.actions.running());
@@ -142,10 +154,7 @@ impl UiTick {
         self.follow_live_input(window, ui_active);
         if ui_active {
             self.gather_statistics(window);
-        }
-        if !self.recovery_shown && self.stopped_by(Quarantine::Damaged) {
-            self.recovery_shown = true;
-            show_recovery_needed(window);
+            self.show_arrived_names(window);
         }
         self.show_collector(window);
         let mut refresh_requested = self.follow_data_change(window);
@@ -157,6 +166,11 @@ impl UiTick {
             .due(ui_active, self.actions.running(), Instant::now())
         {
             self.refresh_pages(window);
+        }
+        // Last, as it is said only once and nothing may take its place.
+        if !self.recovery_shown && self.stopped_by(Quarantine::Damaged) {
+            self.recovery_shown = true;
+            show_recovery_needed(window);
         }
     }
 
@@ -179,7 +193,11 @@ impl UiTick {
         apps_ui::request_apps(window, &self.storage, &self.ui_state);
         trend_ui::request(window, &self.storage, &self.ui_state.borrow());
         if let Err(error) = apps_ui::poll_apps(window, &self.ui_state) {
-            show_status(window, tr!("读取应用统计失败：{}", error));
+            status_ui::show_read_failure(
+                window,
+                &self.storage,
+                tr!("读取应用统计失败：{}", error_text(&error)),
+            );
         }
         let state = self.ui_state.borrow();
         let scope = apps_ui::apps_scope(window, &state);
@@ -194,27 +212,55 @@ impl UiTick {
         );
     }
 
+    /// Draws again what waited for an application's name or icon.
+    fn show_arrived_names(&mut self, window: &AppWindow) {
+        let now = Instant::now();
+        if let Some(arrived) = app_icon::take_arrived(now) {
+            apps_ui::names_arrived(window, &self.ui_state);
+            history::names_arrived(window, &self.storage, &self.history_state, arrived.renamed);
+            self.rule_names_due = Some(now);
+        }
+        if self.rule_names_due.is_some_and(|due| due <= now) {
+            self.rule_names_due = None;
+            let settings = window.global::<SettingsState>();
+            // Opening the page reads them anyway. Open, it may have to wait for
+            // the storage, and tries again by itself.
+            if settings.get_open()
+                && settings.get_tab() == SettingsTab::Rules
+                && !collection_ui::names_arrived(window)
+            {
+                self.rule_names_due = Some(now + Duration::from_secs(1));
+            }
+        }
+    }
+
+    /// Whether clearing all data pauses the collector now. The marker files say
+    /// so; looking once a second is plenty.
+    fn collector_reset(&mut self) -> bool {
+        match self.collector_reset {
+            Some((looked, resetting)) if looked.elapsed() < Duration::from_secs(1) => resetting,
+            _ => {
+                let resetting = collector_link::collector_reset_active(&self.control_directory);
+                self.collector_reset = Some((Instant::now(), resetting));
+                resetting
+            }
+        }
+    }
+
     fn show_collector(&mut self, window: &AppWindow) {
         let shell = window.global::<ShellState>();
+        let resetting = self.collector_reset();
         while let Ok(status) = self.collector_statuses.try_recv() {
-            match status {
-                CollectorStatus::Connected(message) => {
-                    self.collector_seen = Some(Instant::now());
-                    shell.set_collector_status(message.into());
-                }
-                CollectorStatus::Failed(error) => {
-                    if collector_link::collector_reset_active(&self.control_directory) {
-                        shell.set_collector_status(tr!("正在安全暂停采集器…").into());
-                    } else {
-                        shell.set_collector_status(tr!("握手失败：{}", error).into());
-                    }
-                }
+            if matches!(status, CollectorStatus::Connected(..)) {
+                self.collector_seen = Some(Instant::now());
             }
+            shell.set_collector_status(status.text(resetting).into());
+            self.collector_status = Some(status);
         }
         shell.set_collector_state(collector_link::collector_state(
             self.started.elapsed(),
             self.collector_seen.map(|seen| seen.elapsed()),
-            collector_link::collector_reset_active(&self.control_directory),
+            resetting,
         ));
     }
 
@@ -226,7 +272,7 @@ impl UiTick {
             return false;
         }
         self.data_generation = data_ui::data_generation();
-        *self.snapshot_state.borrow_mut() = SnapshotUiState::default();
+        self.snapshot_state.borrow_mut().forget_listed();
         snapshot_ui::clear_snapshot_preview(window);
         snapshots.set_selected_index(-1);
         snapshots.set_detail(tr!("数据已变更，请重新选择快照").into());
@@ -241,12 +287,21 @@ impl UiTick {
         if !self.relabel_pending.take() {
             return false;
         }
-        *self.snapshot_state.borrow_mut() = SnapshotUiState::default();
+        self.snapshot_state.borrow_mut().forget_listed();
         snapshots.set_selected_index(-1);
         snapshots.set_detail("".into());
         // The trend's words and preset names follow the language too.
         self.forget_gathered();
         settings.invoke_general_opened();
+        window.global::<ShellState>().set_collector_status(
+            self.collector_status
+                .as_ref()
+                .map_or_else(
+                    || tr!("等待受信采集器事件…").to_owned(),
+                    |status| status.text(false),
+                )
+                .into(),
+        );
         if settings.get_open() && settings.get_tab() == SettingsTab::Rules {
             window.global::<CollectionState>().invoke_opened();
         }
@@ -257,7 +312,7 @@ impl UiTick {
     fn show_action_results(&self, window: &AppWindow) -> bool {
         let mut refresh_requested = false;
         while let Ok(status) = self.action_statuses.try_recv() {
-            show_status(window, status.message);
+            status_ui::show(window, status.kind, status.message);
             if status.refresh {
                 // Cleaning or clearing may have removed earlier days' records.
                 self.forget_gathered();
@@ -295,10 +350,11 @@ impl UiTick {
             Ok(true) => self.ui_refresh.refreshed(Instant::now()),
             // Storage is busy with a long task; try again on a later tick.
             Ok(false) => {}
-            // Until the restart it was told to do, nothing may read; saying so
-            // every time would only cover that up.
-            Err(_) if self.stopped_by(Quarantine::KeyUnconfirmed) => {}
-            Err(error) => show_status(window, tr!("刷新失败：{}", error)),
+            Err(error) => status_ui::show_read_failure(
+                window,
+                &self.storage,
+                tr!("刷新失败：{}", error_text(&error)),
+            ),
         }
     }
 
@@ -309,36 +365,29 @@ impl UiTick {
     }
 }
 
-/// Data and collection actions report through their own status; show it in
-/// the toast wherever the action was started. Taking the message lets the
-/// same one show again next time.
-fn show_page_statuses(window: &AppWindow) {
-    let data = window.global::<DataState>();
-    let collection = window.global::<CollectionState>();
-    let categories = window.global::<CategoryState>();
-    for status in [
-        data.get_status(),
-        collection.get_status(),
-        categories.get_status(),
-    ] {
-        if !status.is_empty() {
-            show_status(window, status);
-        }
-    }
-    data.set_status("".into());
-    collection.set_status("".into());
-    categories.set_status("".into());
-}
-
 fn show_recovery_needed(window: &AppWindow) {
     let settings = window.global::<SettingsState>();
     window.global::<DataState>().set_open(true);
     settings.set_open(true);
     settings.set_tab(SettingsTab::Data);
     window.global::<DataState>().set_recovery_needed(true);
-    window.global::<DataState>().set_status(
-        tr!("发现数据损坏，已停止写入。请进入恢复界面，保留原件并恢复到新目录。").into(),
+    show_failure(
+        window,
+        tr!("发现数据损坏，已停止写入。请进入恢复界面，保留原件并恢复到新目录。"),
     );
+}
+
+/// Gives memory back once the window has stayed out of sight for a while.
+fn release_memory_later(window: &slint::Weak<AppWindow>, storage: &Arc<Mutex<Storage>>) {
+    let window = window.clone();
+    let storage = Arc::clone(storage);
+    Timer::single_shot(RELEASE_AFTER, move || {
+        if let Some(window) = window.upgrade()
+            && (!window.window().is_visible() || window.window().is_minimized())
+        {
+            release_hidden_memory(&storage);
+        }
+    });
 }
 
 /// Drops read caches and returns free heap pages, then trims the working set,

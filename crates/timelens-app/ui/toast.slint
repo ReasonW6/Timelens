@@ -14,15 +14,17 @@ export component Toast inherits Rectangle {
     // A result fades after a while unless the pointer rests on it; progress and
     // failures stay until something replaces or dismisses them.
     function arm() {
-        if ShellState.action-status != "" && ShellState.status-kind(ShellState.action-status) == StatusKind.result && !root.hovered {
+        if ShellState.action-status != "" && ShellState.status-kind == StatusKind.result && !root.hovered {
             timer.restart();
         } else {
             timer.stop();
         }
     }
+    private property <StatusKind> status-kind: ShellState.status-kind;
     changed status => { root.hovered = false; root.arm(); }
+    changed status-kind => { root.arm(); }
     if ShellState.action-status != "" : box := Rectangle {
-        private property <StatusKind> kind: ShellState.status-kind(ShellState.action-status);
+        private property <StatusKind> kind: ShellState.status-kind;
         private property <string> path: ShellState.status-path(ShellState.action-status);
         x: parent.width - self.width - 24px;
         y: parent.height - self.height - 24px;
@@ -42,13 +44,13 @@ export component Toast inherits Rectangle {
                 Image {
                     width: 16px; height: 16px;
                     source: box.kind == StatusKind.failure ? @image-url("icons/alert-triangle.svg") : box.kind == StatusKind.progress ? @image-url("icons/clock.svg") : @image-url("icons/check.svg");
-                    colorize: box.kind == StatusKind.failure ? #ffb4a8 : #ffffffb3;
+                    colorize: box.kind == StatusKind.failure ? Theme.on-tooltip-danger : Theme.on-tooltip-2;
                 }
             }
             Text { text: ShellState.action-status; color: Theme.on-tooltip; font-size: 13px; vertical-alignment: center; wrap: word-wrap; max-width: 520px; }
             if box.path != "" : Rectangle {
                 width: open-label.preferred-width + 20px; height: 30px; border-radius: 8px;
-                background: open-touch.has-hover ? #ffffff2e : #ffffff1a;
+                background: open-touch.has-hover ? Theme.tooltip-fill-hover : Theme.tooltip-fill;
                 accessible-role: button;
                 accessible-label: @tr("打开文件夹");
                 accessible-action-default => { ShellState.open-folder(box.path); }
@@ -57,11 +59,11 @@ export component Toast inherits Rectangle {
             }
             Rectangle {
                 width: 30px; height: 30px; border-radius: 8px;
-                background: dismiss.has-hover ? #ffffff1f : transparent;
+                background: dismiss.has-hover ? Theme.tooltip-hover : transparent;
                 accessible-role: button;
                 accessible-label: @tr("关闭提示");
                 accessible-action-default => { ShellState.action-status = ""; }
-                Image { width: 14px; height: 14px; source: @image-url("icons/x.svg"); colorize: #ffffffb3; }
+                Image { width: 14px; height: 14px; source: @image-url("icons/x.svg"); colorize: Theme.on-tooltip-2; }
                 dismiss := TouchArea { mouse-cursor: pointer; clicked => { ShellState.action-status = ""; } }
             }
         }

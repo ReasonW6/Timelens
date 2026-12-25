@@ -27,7 +27,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{AppWindow, SettingsState, status_ui::show_status, window_chrome};
+use crate::{AppWindow, SettingsState, status_ui::show_failure, window_chrome};
 
 pub const FILE: &str = "ui-scale.txt";
 
@@ -265,7 +265,7 @@ pub fn install(window: &AppWindow, control: PathBuf) {
         // settings close button unanswered; let the dropdown finish first.
         let _ = slint::invoke_from_event_loop(refresh);
         if let Err(error) = save(&control, choice) {
-            show_status(&window, tr!("界面缩放设置未能保存：{}", error));
+            show_failure(&window, tr!("界面缩放设置未能保存：{}", error));
         }
     });
 }

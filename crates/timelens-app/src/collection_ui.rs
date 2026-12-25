@@ -1,4 +1,6 @@
 use crate::i18n::{tr, trn};
+use crate::status_ui::{self, show_failure, show_result};
+use crate::storage_errors::error_text;
 use crate::storage_lock::{lock_storage, lock_storage_now};
 use crate::{
     AppWindow, ButtonHeat, CollectionAction, CollectionConfirm, CollectionState, ItemAction,
@@ -31,7 +33,12 @@ struct Data {
     /// The category list's entry in effect for that application.
     category_index: i32,
 }
+/// What the page lists, and where it is stored.
+type Listed = (Rc<RefCell<Data>>, Arc<Mutex<Storage>>);
+
 thread_local! {
+    /// Kept for when names come in after the page was shown.
+    static PAGE: RefCell<Option<Listed>> = const { RefCell::new(None) };
     /// The stretch an activity's menu asks to delete next; the statistics
     /// range otherwise.
     static NEXT_STRETCH: std::cell::Cell<Option<(i64, i64)>> = const { std::cell::Cell::new(None) };
@@ -155,6 +162,58 @@ fn refresh(w: &AppWindow, d: &mut Data, s: &Storage) -> Result<()> {
         .into(),
     );
     Ok(())
+}
+/// Lists the applications again under names that were still being read when they
+/// were listed, keeping every choice on the page. Returns false while storage is
+/// busy, to try again.
+pub(crate) fn names_arrived(w: &AppWindow) -> bool {
+    let g = w.global::<CollectionState>();
+    if g.get_busy() {
+        return false;
+    }
+    PAGE.with(|page| {
+        let page = page.borrow();
+        let Some((data, storage)) = &*page else {
+            return true;
+        };
+        let Ok(s) = storage.try_lock() else {
+            return false;
+        };
+        let mut d = data.borrow_mut();
+        let listed = |d: &Data, index: i32| {
+            let index = usize::try_from(index).ok()?;
+            d.apps.get(index).cloned()
+        };
+        let selected = d
+            .selected
+            .clone()
+            .and_then(|(id, _)| d.apps.iter().find(|(app, _)| *app == id).cloned());
+        let merge = listed(&d, g.get_merge_index());
+        if refresh(w, &mut d, &s).is_err() {
+            return true;
+        }
+        if let Some((id, name)) = selected {
+            // One picked by its file has no records yet, so storage does not list it.
+            let index = list(&g, &mut d, &id, &name);
+            g.set_app_index(index);
+            g.set_app_name(d.apps[index as usize].1.as_str().into());
+            d.selected = Some((id, index));
+        }
+        if let Some(index) = merge.and_then(|(id, _)| d.apps.iter().position(|(app, _)| *app == id))
+        {
+            g.set_merge_index(index as i32);
+        }
+        true
+    })
+}
+/// Where an application is listed, added at the end if it is not.
+fn list(g: &CollectionState, d: &mut Data, id: &str, name: &str) -> i32 {
+    let index = d.apps.iter().position(|(app, _)| app == id);
+    index.unwrap_or_else(|| {
+        d.apps.push((id.to_owned(), name.to_owned()));
+        g.set_apps(strings(d.apps.iter().map(|(_, name)| name.clone())));
+        d.apps.len() - 1
+    }) as i32
 }
 /// A switch shows a rule on when any application merged into the one chosen
 /// has it, as the collector leaves out what any of them is excluded from.
@@ -285,6 +344,7 @@ pub fn install(
 ) -> Result<()> {
     let data = Rc::new(RefCell::new(Data::default()));
     SOURCE.with(|source| *source.borrow_mut() = Some((storage.clone(), timeline.clone())));
+    PAGE.with(|page| *page.borrow_mut() = Some((data.clone(), storage.clone())));
     let (sender, receiver) =
         mpsc::channel::<(CollectionAction, String, Result<Option<String>, String>)>();
     // Whether the running rule change came from an application's menu.
@@ -338,7 +398,7 @@ pub fn install(
                     select(&w, &mut d, &s, index as i32)
                 })();
                 if let Err(e) = result {
-                    g.set_status(tr!("读取统计失败：{}", e).into());
+                    show_failure(&w, tr!("读取统计失败：{}", error_text(&e)));
                 } else if let Some((start, end)) = stretch {
                     data.borrow_mut().stretch = Some((start, end));
                     g.set_stretch(stretch_label(start, end).into());
@@ -404,8 +464,7 @@ pub fn install(
                     Ok::<_, anyhow::Error>(())
                 })();
                 if let Err(e) = result {
-                    w.global::<CollectionState>()
-                        .set_status(tr!("读取统计失败：{}", e).into());
+                    show_failure(&w, tr!("读取统计失败：{}", error_text(&e)));
                 }
             }
         });
@@ -447,8 +506,7 @@ pub fn install(
                     shown
                 })();
                 if let Err(e) = result {
-                    w.global::<CollectionState>()
-                        .set_status(tr!("保存失败：{}", e).into());
+                    show_failure(&w, tr!("保存失败：{}", error_text(&e)));
                 }
             });
     }
@@ -466,7 +524,7 @@ pub fn install(
                 if let Some((_, shown)) = &data.borrow().selected {
                     g.set_app_index(*shown);
                 }
-                g.set_status(tr!("读取统计失败：{}", e).into());
+                show_failure(&w, tr!("读取统计失败：{}", error_text(&e)));
             }
         });
     }
@@ -507,11 +565,12 @@ pub fn install(
         let storage = worker_storage.clone();
         let sender = sender.clone();
         let wake = w.as_weak();
+        let owner = crate::file_dialog::Owner::of(w.window());
         g.set_busy(true);
         std::thread::spawn(move || {
             let result: Result<Option<String>> = (|| {
                 if action == CollectionAction::ChooseApp {
-                    let Some(path) = crate::data_ui::choose_file(false, "exe")? else {
+                    let Some(path) = crate::file_dialog::choose_file(owner, false, "exe")? else {
                         return Ok(None);
                     };
                     return Ok(Some(format!(
@@ -519,7 +578,7 @@ pub fn install(
                         path.to_string_lossy().replace('/', "\\").to_lowercase()
                     )));
                 }
-                crate::snapshot::run_heavy_task(|| {
+                crate::heavy_task::run(|| {
                     let _collector = if action == CollectionAction::DeleteHistory {
                         let control = lock_storage(&storage)?.control_directory().to_path_buf();
                         Some(crate::data_ui::pause_collector(&control)?)
@@ -607,7 +666,7 @@ pub fn install(
                     Ok(None)
                 })
             })();
-            let _ = sender.send((action, name, result.map_err(|e| e.to_string())));
+            let _ = sender.send((action, name, result.map_err(|e| error_text(&e))));
             let _ = wake.upgrade_in_event_loop(|w| {
                 w.global::<CollectionState>().invoke_updates_ready();
             });
@@ -621,6 +680,11 @@ pub fn install(
         let g = w.global::<CollectionState>();
         while let Ok((action, name, result)) = receiver.try_recv() {
             g.set_busy(false);
+            let mut unsaved_end = None;
+            if action == CollectionAction::SetPaused {
+                crate::pause::look_again();
+                unsaved_end = crate::pause::take_unsaved_end();
+            }
             let menu = action == CollectionAction::SaveRules && from_menu.replace(false);
             if action != CollectionAction::ChooseApp
                 && let Ok(s) = storage.try_lock()
@@ -642,58 +706,60 @@ pub fn install(
                     } else {
                         tr!("保存失败")
                     };
-                    g.set_status(tr!("{}：{}", what, e).into());
+                    show_failure(&w, tr!("{}：{}", what, e));
                 }
                 Ok(None) if menu => {
-                    g.set_status(
+                    show_result(
+                        &w,
                         tr!(
                             "已不再记录「{}」的活动，已有记录保留，可在应用规则中恢复",
                             name
-                        )
-                        .into(),
+                        ),
                     );
                 }
                 Ok(None) if action == CollectionAction::SaveRules => {
-                    g.set_status(tr!("已更新「{}」的规则，立即生效，不影响已有记录", name).into());
+                    show_result(
+                        &w,
+                        tr!("已更新「{}」的规则，立即生效，不影响已有记录", name),
+                    );
                 }
                 Ok(None) if action == CollectionAction::Merge => {
-                    g.set_status(tr!("已合并「{}」，原始记录不改写", name).into())
+                    show_result(&w, tr!("已合并「{}」，原始记录不改写", name))
                 }
                 Ok(None) if action == CollectionAction::Unmerge => {
-                    g.set_status(tr!("已解除合并，恢复合并前的规则").into())
+                    show_result(&w, tr!("已解除合并，恢复合并前的规则"))
                 }
                 Ok(None) if action == CollectionAction::DeleteHistory => {
-                    g.set_status(tr!("已删除「{}」的历史", name).into())
+                    show_result(&w, tr!("已删除「{}」的历史", name))
                 }
                 Ok(None) if action == CollectionAction::DeleteStretch => {
-                    g.set_status(tr!("已删除「{}」的本次记录", name).into())
+                    show_result(&w, tr!("已删除「{}」的本次记录", name))
                 }
                 Ok(Some(_)) if action == CollectionAction::DeleteStretch => {
-                    g.set_status(tr!("这段时间没有可删除的记录").into())
+                    show_result(&w, tr!("这段时间没有可删除的记录"))
                 }
-                Ok(None) if action == CollectionAction::SetPaused => g.set_status(
+                Ok(None) if unsaved_end.is_some() => {
+                    status_ui::show_failure_anywhere(&w, unsaved_end.unwrap_or_default());
+                }
+                Ok(None) if action == CollectionAction::SetPaused => show_result(
+                    &w,
                     if g.get_paused() {
                         tr!("已暂停记录")
                     } else {
                         tr!("已继续记录，从现在开始记录")
-                    }
-                    .into(),
+                    },
                 ),
                 Ok(added) => {
                     if let Ok(s) = storage.try_lock() {
                         let mut d = data.borrow_mut();
                         let _ = refresh(&w, &mut d, &s);
                         if let Some(id) = added {
-                            if !d.apps.iter().any(|(i, _)| i == &id) {
-                                let name = std::path::Path::new(id.trim_start_matches("path:"))
-                                    .file_name()
-                                    .map_or(id.clone(), |s| s.to_string_lossy().into_owned());
-                                let name = crate::app_icon::display_name(&id, &name);
-                                d.apps.push((id.clone(), name));
-                                g.set_apps(strings(d.apps.iter().map(|(_, n)| n.clone())));
-                            }
-                            let index = d.apps.iter().position(|(i, _)| i == &id).unwrap_or(0);
-                            let _ = select(&w, &mut d, &s, index as i32);
+                            let name = std::path::Path::new(id.trim_start_matches("path:"))
+                                .file_name()
+                                .map_or(id.clone(), |s| s.to_string_lossy().into_owned());
+                            let name = crate::app_icon::display_name(&id, &name);
+                            let index = list(&g, &mut d, &id, &name);
+                            let _ = select(&w, &mut d, &s, index);
                         }
                     }
                 }
@@ -824,8 +890,7 @@ fn load_statistics(w: &AppWindow, storage: &Arc<Mutex<Storage>>, range: &UiState
     let (first, last, whole) = range_dates((!all).then_some(range));
     if first.is_empty() {
         if !quiet {
-            w.global::<CollectionState>()
-                .set_status(tr!("读取统计失败：{}", tr!("所选时段不可用")).into());
+            show_failure(w, tr!("读取统计失败：{}", tr!("所选时段不可用")));
         }
         return;
     }
@@ -863,8 +928,7 @@ fn load_statistics(w: &AppWindow, storage: &Arc<Mutex<Storage>>, range: &UiState
                         }
                     });
                     if !quiet {
-                        w.global::<CollectionState>()
-                            .set_status(tr!("读取统计失败：{}", e).into());
+                        show_failure(&w, tr!("读取统计失败：{}", error_text(&e)));
                     }
                 }
             }

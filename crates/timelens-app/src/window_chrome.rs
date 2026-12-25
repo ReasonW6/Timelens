@@ -5,7 +5,7 @@
 //! and the window menu; only its colors change. Older systems ignore the request.
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicIsize, Ordering},
     time::Duration,
 };
 
@@ -23,7 +23,7 @@ use windows::Win32::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
             IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-            WM_GETMINMAXINFO, WM_SHOWWINDOW, WM_SIZE,
+            WM_GETMINMAXINFO, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
         },
     },
 };
@@ -55,6 +55,11 @@ pub(crate) fn native_handle(window: &slint::Window) -> Option<HWND> {
         return None;
     };
     Some(HWND(handle.hwnd.get() as *mut _))
+}
+
+/// The native window behind `window`, if it has one, to tell it from another.
+pub(crate) fn native_id(window: &slint::Window) -> Option<isize> {
+    native_handle(window).map(|handle| handle.0 as isize)
 }
 
 /// Show, restore and activate the main window after an explicit user request.
@@ -89,7 +94,8 @@ struct Watch {
 thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
-static HOOKED: AtomicBool = AtomicBool::new(false);
+/// The native window listened to, or 0.
+static HOOKED: AtomicIsize = AtomicIsize::new(0);
 
 /// Calls `changed` on the UI thread whenever the main window starts or stops
 /// being seen: shown, hidden, minimized or restored. Nothing polls for it; the
@@ -125,7 +131,8 @@ pub fn hook(window: &AppWindow) {
         });
         return;
     };
-    if !HOOKED.swap(true, Ordering::AcqRel) {
+    let id = hwnd.0 as isize;
+    if HOOKED.swap(id, Ordering::AcqRel) != id {
         // SAFETY: The subclass procedure is a plain `extern "system"` function that lives for the whole program, installed on this thread's window.
         let _ = unsafe { SetWindowSubclass(hwnd, Some(subclass), 1, 0) };
     }
@@ -145,6 +152,10 @@ unsafe extern "system" fn subclass(
     if message == WM_SHOWWINDOW || message == WM_SIZE {
         // Look once the message is done and the window has its new state.
         let _ = slint::invoke_from_event_loop(seen_changed);
+    }
+    if message == WM_NCDESTROY {
+        // Its number may be given to the next window.
+        let _ = HOOKED.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
     }
     crate::ui_scale::observe(hwnd, message, w);
     // SAFETY: Passes the subclass procedure's own arguments on unchanged.
