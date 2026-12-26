@@ -19,6 +19,9 @@ pub struct TimelineSnapshot {
     pub range_started_utc_ms: i64,
     pub range_ended_utc_ms: i64,
     pub applications: Vec<TimelineApplication>,
+    /// The focus time of all applications together, where segments were joined
+    /// and so cover more than was focused. Otherwise the segments tell it.
+    pub joined_focus_ms: Option<u64>,
     pub keyboard_count: u64,
     pub left_click_count: u64,
     pub middle_click_count: u64,
@@ -545,6 +548,7 @@ impl Storage {
             range_started_utc_ms,
             range_ended_utc_ms,
             applications,
+            joined_focus_ms: None,
             keyboard_count: keyboard,
             left_click_count: left,
             middle_click_count: middle,

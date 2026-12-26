@@ -93,7 +93,8 @@ impl Timeline<'_> {
     /// Everything recorded up to `end`, with the totals [`Timeline::between`]
     /// would give. Only the segments differ: those of one kind too close together
     /// to tell apart across the whole history are joined, so there are never more
-    /// than a few thousand of an application.
+    /// than a few thousand of an application. What they covered before that is in
+    /// [`TimelineSnapshot::joined_focus_ms`].
     pub fn all_until(&self, end: i64) -> Result<TimelineSnapshot> {
         self.totals_between(FIRST_UTC_MS, end)
     }
@@ -182,6 +183,7 @@ impl Timeline<'_> {
         }
 
         let gap = (end - earliest) / SEGMENT_SHARES;
+        let mut focused_at_all = Union::default();
         let mut add = |instance: i64, interval: (i64, i64), displayed: bool, focused: bool| {
             // A state never outlives its window, so one without it is hidden.
             let Some(&(group, window)) = owners.get(&instance) else {
@@ -198,6 +200,7 @@ impl Timeline<'_> {
             if focused {
                 window.focused_ms = window.focused_ms.saturating_add(ms);
                 totals.focused.add(interval);
+                focused_at_all.add(interval);
             }
             let kind = if focused {
                 0
@@ -262,7 +265,10 @@ impl Timeline<'_> {
                 totals.finish(storage.application_display_name(&identity)?, identity)
             })
             .collect::<Result<Vec<_>>>()?;
-        storage.snapshot_of(start, end, applications)
+        Ok(TimelineSnapshot {
+            joined_focus_ms: Some(focused_at_all.total()),
+            ..storage.snapshot_of(start, end, applications)?
+        })
     }
 }
 
@@ -406,6 +412,7 @@ mod tests {
         assert_eq!(app.displayed_ms, 9_000_000_000);
         assert_eq!(app.focused_ms, 4_500_000_000);
         assert_eq!(app.windows[0].focused_ms, 4_500_000_000);
+        assert_eq!(all.joined_focus_ms, Some(4_500_000_000));
         assert!(app.segments.len() < 10, "{}", app.segments.len());
         // The pause is still there, and so is where the history starts.
         assert!(app.segments.iter().any(|segment| !segment.displayed

@@ -965,6 +965,18 @@ mod tests {
         assert_eq!(all.applications[0].focused_ms, 0);
     }
 
+    /// The time any application was focused, by its segments.
+    fn focus_ms(view: &TimelineSnapshot) -> u64 {
+        let focused = view
+            .applications
+            .iter()
+            .flat_map(|app| app.segments.iter())
+            .filter(|segment| segment.focused)
+            .map(|segment| (segment.started_utc_ms, segment.ended_utc_ms))
+            .collect::<Vec<_>>();
+        crate::timeline::union_duration_ms(&focused)
+    }
+
     /// Every way of reading the same records agrees, whatever happened and in
     /// whatever order it was looked at.
     #[test]
@@ -1037,6 +1049,7 @@ mod tests {
                 check(&s, at / 600_000 * 600_000, end.max(at) + 1);
                 let mut all = s.timeline().all_until(BASE + end + 1).unwrap();
                 let mut between = s.timeline().between(1, BASE + end + 1).unwrap();
+                assert_eq!(all.joined_focus_ms.take(), Some(focus_ms(&between)));
                 for app in all.applications.iter_mut().chain(&mut between.applications) {
                     app.segments = Vec::new().into();
                 }
@@ -1044,6 +1057,7 @@ mod tests {
                 let from = BASE + random(end + 1);
                 let mut totals = s.timeline().totals_between(from, BASE + end + 1).unwrap();
                 let mut between = s.timeline().between(from, BASE + end + 1).unwrap();
+                assert_eq!(totals.joined_focus_ms.take(), Some(focus_ms(&between)));
                 for app in totals
                     .applications
                     .iter_mut()

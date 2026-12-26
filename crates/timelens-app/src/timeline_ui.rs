@@ -563,6 +563,7 @@ mod tests {
                 windows: Default::default(),
                 segments: Default::default(),
             }],
+            joined_focus_ms: None,
             keyboard_count: 0,
             left_click_count: 0,
             middle_click_count: 0,

@@ -475,6 +475,9 @@ pub fn participants(snapshot: &TimelineSnapshot, row: &ActivityEntry) -> Vec<Par
 /// Total observed focus time, counting overlapping applications only once.
 /// Stored per-application summary counters are deliberately not summed.
 pub fn total_focus_ms(snapshot: &TimelineSnapshot) -> u64 {
+    if let Some(focused) = snapshot.joined_focus_ms {
+        return focused;
+    }
     let intervals = snapshot
         .applications
         .iter()
@@ -824,6 +827,7 @@ mod tests {
             range_started_utc_ms: started,
             range_ended_utc_ms: ended,
             applications,
+            joined_focus_ms: None,
             keyboard_count: 0,
             left_click_count: 0,
             middle_click_count: 0,
@@ -831,6 +835,17 @@ mod tests {
             recent_input_minutes: Default::default(),
             monitoring_gaps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn joined_segments_do_not_add_the_gaps_between_them_to_focus_time() {
+        let start = timestamp(2026, 9, 5, 9, 0);
+        let end = start + 60 * MINUTE;
+        let app = application("editor", &[(start, end)]);
+        let mut snapshot = snapshot(start, end, vec![app]);
+        assert_eq!(total_focus_ms(&snapshot), 60 * MINUTE as u64);
+        snapshot.joined_focus_ms = Some(45 * MINUTE as u64);
+        assert_eq!(total_focus_ms(&snapshot), 45 * MINUTE as u64);
     }
 
     #[test]
