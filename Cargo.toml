@@ -49,7 +49,7 @@ thiserror = "2"
 # Each crate names the windows and windows-sys features it uses itself, so an API that only
 # the app needs is not declared for the elevated collector as well.
 windows = "0.62.2"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 zeroize = "1.8.2"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
 
